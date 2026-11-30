@@ -688,7 +688,7 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             return { chatSDK, handlers, onAgentEndSession, finishClose: () => finishClose(), startEndChat };
         };
 
-        it('should re-check after a kept endChat when the last lookups fail with 401 during endChat', async () => {
+        it('should re-check after a kept endChat when endChat starts during the retry wait after a 401 lookup', async () => {
             const { chatSDK, handlers, onAgentEndSession, finishClose, startEndChat } = await agentEndSetupWithPendingClose();
             const getLWIDetails = jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockRejectedValue(unauthorizedError());
 
@@ -736,6 +736,68 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             await flushPromises();
 
             expect(onAgentEndSession).toHaveBeenCalledTimes(1);
+        });
+
+        const releaseWhileDeferredLookupInFlight = async (authTokenPreflight: any, keepError: () => any, secondEndChatParams: any = {}) => {
+            const token = createJwt(3600);
+            const chatSDK = await createChatSDK({ getAuthToken: jest.fn().mockResolvedValue(token), token, authTokenPreflight });
+            chatSDK["chatToken"] = { chatId: 'chat-id' };
+            const handlers: { onThreadUpdate: any } = { onThreadUpdate: null };
+            chatSDK.conversation = { registerOnThreadUpdate: jest.fn((h: any) => { handlers.onThreadUpdate = h; }), disconnect: jest.fn() };
+            const stopPolling = jest.spyOn(chatSDK, 'stopPolling').mockImplementation(() => undefined);
+            const onAgentEndSession = jest.fn();
+            await chatSDK.onAgentEndSession(onAgentEndSession);
+            let finishLookup: (details: any) => void = () => undefined;
+            const getLWIDetails = jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockImplementation(() => new Promise((resolve) => { finishLookup = resolve; }));
+            let finishClose: () => void = () => undefined;
+            const sessionClose = jest.spyOn(chatSDK.OCClient, 'sessionClose').mockImplementationOnce(() => new Promise<void>((_resolve, reject) => {
+                finishClose = () => reject(keepError());
+            }));
+
+            // The agent leaves while the first endChat() is running, so the check is deferred
+            const firstEndChat = chatSDK.endChat().then(() => 'resolved', (error: any) => error.message);
+            await flushPromises();
+            await handlers.onThreadUpdate(agentLeftEvent);
+            finishClose();
+            await firstEndChat;
+            await jest.advanceTimersByTimeAsync(0);
+            await flushPromises();
+            expect(getLWIDetails).toHaveBeenCalledTimes(1);
+
+            // The second endChat() releases the session while the deferred lookup is still in flight
+            sessionClose.mockResolvedValue(undefined);
+            expect(await chatSDK.endChat(secondEndChatParams).then(() => 'resolved', (error: any) => error.message)).toBe('resolved');
+            stopPolling.mockClear();
+
+            finishLookup({ State: 'Closed', ConversationId: 'conversation-id' });
+            await jest.advanceTimersByTimeAsync(5000);
+            await flushPromises();
+
+            return { onAgentEndSession, stopPolling, getLWIDetails };
+        };
+
+        it.each([
+            ['a successful endChat retry', {}],
+            ['endChat with isSessionEnded', { isSessionEnded: true }]
+        ])('should discard a deferred agent-end lookup that resolves after %s released the session', async (_name, secondEndChatParams) => {
+            const { onAgentEndSession, stopPolling, getLWIDetails } = await releaseWhileDeferredLookupInFlight(
+                { retainSessionOnRetryableCloseFailure: true },
+                () => Object.assign(new Error('HTTP 503'), { response: { status: 503 } }),
+                secondEndChatParams);
+
+            expect(onAgentEndSession).not.toHaveBeenCalled();
+            expect(stopPolling).not.toHaveBeenCalled();
+            expect(getLWIDetails).toHaveBeenCalledTimes(1);
+        });
+
+        it('should discard a deferred agent-end lookup that resolves after a session kept for an expired sign-in is released', async () => {
+            const { onAgentEndSession, stopPolling, getLWIDetails } = await releaseWhileDeferredLookupInFlight(
+                { retainSessionOnAuthExpired: true },
+                () => unauthorizedError());
+
+            expect(onAgentEndSession).not.toHaveBeenCalled();
+            expect(stopPolling).not.toHaveBeenCalled();
+            expect(getLWIDetails).toHaveBeenCalledTimes(1);
         });
 
         it('should re-check after a kept endChat when endChat starts during the retry wait after an active lookup', async () => {

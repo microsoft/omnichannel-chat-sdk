@@ -189,6 +189,8 @@ class OmnichannelChatSDK {
     private detailedDebugEnabled = false;
     private regexCompiledForDataMasking: RegExp[] = [];
     private isEndingChat = false;
+    // Incremented each time a chat session is released, so async work started for an earlier session can detect it.
+    private chatSessionGeneration = 0;
 
     constructor(omnichannelConfig: OmnichannelConfig, chatSDKConfig: ChatSDKConfig = defaultChatSDKConfig) {
         this.debug = false;
@@ -1249,6 +1251,7 @@ class OmnichannelChatSDK {
             this.endedChatSessionKey = { chatId: endedChatId, sessionId: endedSessionId };
         }
 
+        this.chatSessionGeneration++;
         this.conversation?.disconnect();
         this.conversation = null;
         this.pendingAgentEndCheck = null;
@@ -2663,6 +2666,10 @@ class OmnichannelChatSDK {
                 }
 
                 const requestId = this.requestId;
+                const sessionGeneration = this.chatSessionGeneration;
+                const chatId = this.chatToken?.chatId;
+                // A lookup can resolve after endChat() released this session; its result must be discarded.
+                const isSessionReleased = () => sessionGeneration !== this.chatSessionGeneration || chatId !== this.chatToken?.chatId;
                 // Retry: the backend conversation state may lag behind the ACS participantsRemoved event
                 const maxRetries = 3;
                 const retryDelayMs = 2000;
@@ -2674,6 +2681,10 @@ class OmnichannelChatSDK {
                             ? await this.fetchConversationDetails({}, true)
                             : await this.getConversationDetails();
                     } catch (error) {
+                        if (isSessionReleased()) {
+                            return;
+                        }
+
                         if (treatLookupFailureAsNonTerminal) {
                             this.scenarioMarker.singleRecord(TelemetryEvent.ConversationDetailsLookupFailed, {
                                 RequestId: this.requestId,
@@ -2686,6 +2697,10 @@ class OmnichannelChatSDK {
 
                         if (attempt < maxRetries) {
                             await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+
+                            if (isSessionReleased()) {
+                                return;
+                            }
 
                             if (this.isEndingChat) {
                                 this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
@@ -2704,7 +2719,7 @@ class OmnichannelChatSDK {
                                 this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
                             } else if (requestId === this.requestId) {
                                 this.retainPendingAgentEndCheck(requestId, () => {
-                                    if (agentEndSessionFired || this.isEndingChat) {
+                                    if (agentEndSessionFired || this.isEndingChat || isSessionReleased()) {
                                         return;
                                     }
                                     agentEndSessionFired = true;
@@ -2723,6 +2738,10 @@ class OmnichannelChatSDK {
                         liveWorkItemDetails = {} as LiveWorkItemDetails;
                     }
 
+                    if (isSessionReleased()) {
+                        return;
+                    }
+
                     if (Object.keys(liveWorkItemDetails).length === 0 || liveWorkItemDetails.state == LiveWorkItemState.WrapUp || liveWorkItemDetails.state == LiveWorkItemState.Closed) {
                         if (agentEndSessionFired) {
                             return;
@@ -2735,6 +2754,10 @@ class OmnichannelChatSDK {
 
                     if (attempt < maxRetries) {
                         await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+
+                        if (isSessionReleased()) {
+                            return;
+                        }
 
                         if (this.isEndingChat) {
                             this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
