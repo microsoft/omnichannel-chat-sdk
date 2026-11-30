@@ -671,6 +671,97 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             expect(chatSDK["deferredAgentEndSession"]).toBeNull();
         });
 
+        const agentEndSetupWithPendingClose = async () => {
+            const token = createJwt(3600);
+            const chatSDK = await createChatSDK({ getAuthToken: jest.fn().mockResolvedValue(token), token, authTokenPreflight: { retainSessionOnRetryableCloseFailure: true } });
+            chatSDK["chatToken"] = { chatId: 'chat-id' };
+            const handlers: { onThreadUpdate: any } = { onThreadUpdate: null };
+            chatSDK.conversation = { registerOnThreadUpdate: jest.fn((h: any) => { handlers.onThreadUpdate = h; }), disconnect: jest.fn() };
+            jest.spyOn(chatSDK, 'stopPolling').mockImplementation(() => undefined);
+            const onAgentEndSession = jest.fn();
+            await chatSDK.onAgentEndSession(onAgentEndSession);
+            let finishClose: () => void = () => undefined;
+            jest.spyOn(chatSDK.OCClient, 'sessionClose').mockImplementation(() => new Promise<void>((_resolve, reject) => {
+                finishClose = () => reject(Object.assign(new Error('HTTP 503'), { response: { status: 503 } }));
+            }));
+            const startEndChat = () => chatSDK.endChat().then(() => 'resolved', (error: any) => error.message);
+            return { chatSDK, handlers, onAgentEndSession, finishClose: () => finishClose(), startEndChat };
+        };
+
+        it('should re-check after a kept endChat when the last lookups fail with 401 during endChat', async () => {
+            const { chatSDK, handlers, onAgentEndSession, finishClose, startEndChat } = await agentEndSetupWithPendingClose();
+            const getLWIDetails = jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockRejectedValue(unauthorizedError());
+
+            const handled = handlers.onThreadUpdate(agentLeftEvent);
+            await flushPromises();
+            const endChatResult = startEndChat();
+            await flushPromises();
+            expect(chatSDK["isEndingChat"]).toBe(true);
+            await jest.advanceTimersByTimeAsync(5000);
+            await handled;
+            expect(getLWIDetails).toHaveBeenCalledTimes(1);
+
+            finishClose();
+            expect(await endChatResult).toBe(ChatSDKErrorName.ConversationClosureRetryable);
+            getLWIDetails.mockResolvedValue({ State: 'Closed', ConversationId: 'conversation-id' });
+            await jest.advanceTimersByTimeAsync(0);
+            await flushPromises();
+
+            expect(onAgentEndSession).toHaveBeenCalledTimes(1);
+        });
+
+        it('should re-check after a kept endChat when endChat starts during the final 401 lookup', async () => {
+            const { chatSDK, handlers, onAgentEndSession, finishClose, startEndChat } = await agentEndSetupWithPendingClose();
+            let failFinalLookup: () => void = () => undefined;
+            const getLWIDetails = jest.spyOn(chatSDK.OCClient, 'getLWIDetails')
+                .mockRejectedValueOnce(unauthorizedError())
+                .mockRejectedValueOnce(unauthorizedError())
+                .mockImplementationOnce(() => new Promise((_resolve, reject) => { failFinalLookup = () => reject(unauthorizedError()); }));
+
+            const handled = handlers.onThreadUpdate(agentLeftEvent);
+            await jest.advanceTimersByTimeAsync(4000);
+            await flushPromises();
+            expect(getLWIDetails).toHaveBeenCalledTimes(3);
+            const endChatResult = startEndChat();
+            await flushPromises();
+            expect(chatSDK["isEndingChat"]).toBe(true);
+            failFinalLookup();
+            await handled;
+            expect(chatSDK["pendingAgentEndCheck"]).toBeNull();
+
+            finishClose();
+            expect(await endChatResult).toBe(ChatSDKErrorName.ConversationClosureRetryable);
+            getLWIDetails.mockResolvedValue({ State: 'Closed', ConversationId: 'conversation-id' });
+            await jest.advanceTimersByTimeAsync(0);
+            await flushPromises();
+
+            expect(onAgentEndSession).toHaveBeenCalledTimes(1);
+        });
+
+        it('should re-check after a kept endChat when endChat starts during the retry wait after an active lookup', async () => {
+            const { chatSDK, handlers, onAgentEndSession, finishClose, startEndChat } = await agentEndSetupWithPendingClose();
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails')
+                .mockResolvedValueOnce({ State: 'Active', ConversationId: 'conversation-id' })
+                .mockResolvedValue({ State: 'Closed', ConversationId: 'conversation-id' });
+
+            const handled = handlers.onThreadUpdate(agentLeftEvent);
+            await flushPromises();
+            const endChatResult = startEndChat();
+            await flushPromises();
+            expect(chatSDK["isEndingChat"]).toBe(true);
+            await jest.advanceTimersByTimeAsync(2000);
+            await handled;
+            expect(onAgentEndSession).not.toHaveBeenCalled();
+
+            finishClose();
+            expect(await endChatResult).toBe(ChatSDKErrorName.ConversationClosureRetryable);
+            await jest.advanceTimersByTimeAsync(0);
+            await flushPromises();
+
+            expect(onAgentEndSession).toHaveBeenCalledTimes(1);
+            expect(onAgentEndSession).toHaveBeenCalledWith(agentLeftEvent);
+        });
+
         it('should give up after a bounded number of reconcile attempts', async () => {
             const token = createJwt(3600);
             const getAuthToken = jest.fn().mockResolvedValue(token);

@@ -2686,6 +2686,11 @@ class OmnichannelChatSDK {
 
                         if (attempt < maxRetries) {
                             await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+
+                            if (this.isEndingChat) {
+                                this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
+                                return;
+                            }
                             continue;
                         }
 
@@ -2695,7 +2700,9 @@ class OmnichannelChatSDK {
 
                         // Only an expired sign-in leaves the result unknown; keep checking until the token is renewed.
                         if (isUnauthorizedError(error)) {
-                            if (!this.isEndingChat && requestId === this.requestId) {
+                            if (this.isEndingChat) {
+                                this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
+                            } else if (requestId === this.requestId) {
                                 this.retainPendingAgentEndCheck(requestId, () => {
                                     if (agentEndSessionFired || this.isEndingChat) {
                                         return;
