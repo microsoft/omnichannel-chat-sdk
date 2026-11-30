@@ -10,6 +10,7 @@ import { defaultLocaleId, getLocaleStringFromId } from "../src/utils/locale";
 
 import { AWTLogManager } from "../src/external/aria/webjs/AriaSDK";
 import AriaTelemetry from "../src/telemetry/AriaTelemetry";
+import ScenarioMarker from "../src/telemetry/ScenarioMarker";
 import ChatAdapterProtocols from "../src/core/messaging/ChatAdapterProtocols";
 import ConversationMode from '../src/core/ConversationMode';
 import FileSharingProtocolType from "@microsoft/omnichannel-ic3core/lib/model/FileSharingProtocolType";
@@ -3168,6 +3169,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 sdk.isAMSClientAllowed = true;
                 sdk.getAMSClient = jest.fn().mockResolvedValue(amsClient);
                 sdk.scenarioMarker = {
+                    createScope: jest.fn().mockReturnThis(),
                     startScenario: jest.fn(),
                     completeScenario: jest.fn(),
                     failScenario: jest.fn()
@@ -3187,6 +3189,44 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 expect(amsClient.getView).toHaveBeenCalledWith(metadata, 'passed-view');
                 expect(sdk.scenarioMarker.completeScenario).toHaveBeenCalledTimes(1);
                 expect(sdk.scenarioMarker.failScenario).not.toHaveBeenCalled();
+            });
+
+            it.each([true, false])('retains both overlapping outcomes when the first download succeeds=%p', async (firstSucceeds) => {
+                const { sdk, amsClient, blob } = downloadFixture({ status: 'passed' });
+                sdk.scenarioMarker = new ScenarioMarker(omnichannelConfig);
+                sdk.scenarioMarker.setRuntimeId(sdk.runtimeId);
+                sdk.scenarioMarker.useTelemetry(AriaTelemetry);
+                const info = jest.spyOn(AriaTelemetry, 'info').mockImplementation(() => {});
+                const error = jest.spyOn(AriaTelemetry, 'error').mockImplementation(() => {});
+                let finishStatus!: (response: { view_location: string; scan: { status: string } }) => void;
+                amsClient.getViewStatus
+                    .mockResolvedValueOnce({ view_location: 'first-view', scan: { status: firstSucceeds ? 'passed' : 'malware' } })
+                    .mockImplementationOnce(() => new Promise((resolve) => { finishStatus = resolve; }));
+
+                try {
+                    const first = sdk.downloadFileAttachment(metadata, { requireScanVerdict: true }).catch((failure: unknown) => failure);
+                    const second = sdk.downloadFileAttachment(metadata, { requireScanVerdict: true }).catch((failure: unknown) => failure);
+                    const firstResult = await first;
+                    finishStatus({ view_location: 'second-view', scan: { status: firstSucceeds ? 'malware' : 'passed' } });
+                    const secondResult = await second;
+
+                    expect(firstSucceeds ? firstResult : secondResult).toBe(blob);
+                    expect(firstSucceeds ? secondResult : firstResult).toMatchObject({
+                        message: 'DownloadFileAttachmentFailed',
+                        reason: 'FileScanMalwareDetected'
+                    });
+                    expect(info.mock.calls.filter(([properties]) => properties?.Event === 'DownloadFileAttachmentCompleted')).toHaveLength(1);
+                    expect(error).toHaveBeenCalledTimes(1);
+                    expect(error).toHaveBeenCalledWith(expect.objectContaining({
+                        Event: 'DownloadFileAttachmentFailed',
+                        ChatSDKRuntimeId: sdk.runtimeId,
+                        ChatId: 'fixture-chat',
+                        ExceptionDetails: 'FileScanMalwareDetected'
+                    }), expect.anything());
+                } finally {
+                    info.mockRestore();
+                    error.mockRestore();
+                }
             });
 
             it.each(verdicts)('blocks scan %p without fetching file bytes', async (scan, reason) => {

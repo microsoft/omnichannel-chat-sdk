@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Preserve success and scan-failure telemetry for overlapping attachment downloads.
 - Retain renewed ACS chat tokens regardless of their expiry relative to the previous token.
 
 ### Added

@@ -2926,30 +2926,31 @@ class OmnichannelChatSDK {
 
     public async downloadFileAttachment(fileMetadata: FileMetadata | IFileMetadata, options: DownloadFileAttachmentOptions = {}): Promise<Blob> {
 
-        this.scenarioMarker.startScenario(TelemetryEvent.DownloadFileAttachment, {
+        const scenarioMarker = this.scenarioMarker.createScope();
+        scenarioMarker.startScenario(TelemetryEvent.DownloadFileAttachment, {
             RequestId: this.requestId,
             ChatId: this.chatToken.chatId as string
         });
 
         if (!this.isInitialized) {
-            exceptionThrowers.throwUninitializedChatSDK(this.scenarioMarker, TelemetryEvent.DownloadFileAttachment);
+            exceptionThrowers.throwUninitializedChatSDK(scenarioMarker, TelemetryEvent.DownloadFileAttachment);
         }
 
         if (this.liveChatVersion === LiveChatVersion.V2) {
             let scanFailureReason: FileScanFailureReasonValue | undefined;
             try {
                 if (this.isAMSClientAllowed === false) {
-                    this.scenarioMarker.failScenario(TelemetryEvent.DownloadFileAttachment, {
+                    scenarioMarker.failScenario(TelemetryEvent.DownloadFileAttachment, {
                         RequestId: this.requestId,
                         ChatId: this.chatToken.chatId as string,
                         ExceptionDetails: "AMSClient is disabled"
                     });
-                    exceptionThrowers.throwFeatureDisabled(this.scenarioMarker, TelemetryEvent.DownloadFileAttachment, "Enable support for attachment upload and receive in the widget configuration.");
+                    exceptionThrowers.throwFeatureDisabled(scenarioMarker, TelemetryEvent.DownloadFileAttachment, "Enable support for attachment upload and receive in the widget configuration.");
                 }
                 const amsClient = await this.getAMSClient();
 
                 if (amsClient === null || amsClient === undefined) {
-                    throwAMSLoadFailure(this.scenarioMarker, TelemetryEvent.DownloadFileAttachment, "Attachment handler is null, no action can be performed");
+                    throwAMSLoadFailure(scenarioMarker, TelemetryEvent.DownloadFileAttachment, "Attachment handler is null, no action can be performed");
                 }
 
                 const response: any = await amsClient?.getViewStatus(fileMetadata);  // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -2970,14 +2971,14 @@ class OmnichannelChatSDK {
                     throw cause;
                 }
                 const viewResponse: any = await amsClient?.getView(fileMetadata, view_location);  // eslint-disable-line @typescript-eslint/no-explicit-any
-                this.scenarioMarker.completeScenario(TelemetryEvent.DownloadFileAttachment, {
+                scenarioMarker.completeScenario(TelemetryEvent.DownloadFileAttachment, {
                     RequestId: this.requestId,
                     ChatId: this.chatToken.chatId as string
                 });
                 return viewResponse;
             } catch (ex){
                 console.error(`OmnichannelChatSDK/downloadFileAttachment/error: ${ex}`);
-                this.scenarioMarker.failScenario(TelemetryEvent.DownloadFileAttachment, {
+                scenarioMarker.failScenario(TelemetryEvent.DownloadFileAttachment, {
                     RequestId: this.requestId,
                     ChatId: this.chatToken.chatId as string,
                     ...(scanFailureReason ? { ExceptionDetails: scanFailureReason } : {})
@@ -2993,7 +2994,7 @@ class OmnichannelChatSDK {
             }
         } else {
             if (options.requireScanVerdict) {
-                this.scenarioMarker.failScenario(TelemetryEvent.DownloadFileAttachment, {
+                scenarioMarker.failScenario(TelemetryEvent.DownloadFileAttachment, {
                     RequestId: this.requestId,
                     ChatId: this.chatToken.chatId as string,
                     ExceptionDetails: FileScanFailureReason.VerdictMissing
@@ -3007,14 +3008,14 @@ class OmnichannelChatSDK {
             }
             try {
                 const downloadedFile = await (this.conversation as IConversation)!.downloadFile(fileMetadata as IFileMetadata);
-                this.scenarioMarker.completeScenario(TelemetryEvent.DownloadFileAttachment, {
+                scenarioMarker.completeScenario(TelemetryEvent.DownloadFileAttachment, {
                     RequestId: this.requestId,
                     ChatId: this.chatToken.chatId as string
                 });
                 return downloadedFile;
             } catch (error) {
                 console.error(`OmnichannelChatSDK/downloadFileAttachment/error: ${error}`);
-                this.scenarioMarker.failScenario(TelemetryEvent.DownloadFileAttachment, {
+                scenarioMarker.failScenario(TelemetryEvent.DownloadFileAttachment, {
                     RequestId: this.requestId,
                     ChatId: this.chatToken.chatId as string
                 });
