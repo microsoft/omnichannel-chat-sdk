@@ -6339,12 +6339,20 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
                 chatSDK.authenticatedUserToken = 'validToken';
                 chatSDK.OCClient = {
-                    getUnreadMessageCount: jest.fn().mockResolvedValue({ unreadMessageCount: 3, mostRecentUnreadMessage: null })
+                    getUnreadMessageCount: jest.fn().mockResolvedValue({
+                        unreadMessageCount: 3,
+                        mostRecentUnreadMessage: null,
+                        hasActiveConversation: true
+                    })
                 };
 
                 const result = await chatSDK.getUnreadMessageCount();
                 expect(chatSDK.OCClient.getUnreadMessageCount).toHaveBeenCalledWith('validToken');
-                expect(result).toEqual({ unreadMessageCount: 3, mostRecentUnreadMessage: null });
+                expect(result).toEqual({
+                    unreadMessageCount: 3,
+                    mostRecentUnreadMessage: null,
+                    hasActiveConversation: true
+                });
             });
 
             it('ChatSDK.getUnreadMessageCount() should throw UndefinedAuthToken when no auth token', async () => {
@@ -6384,7 +6392,95 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 } catch (error) {
                     expect(error).toBeInstanceOf(ChatSDKError);
                     expect((error as ChatSDKError).message).toBe(ChatSDKErrorName.InvalidConversation);
+                    expect((error as ChatSDKError).httpResponseStatusCode).toBe(404);
                 }
+            });
+
+            it('ChatSDK.getUnreadMessageCount() should throw UninitializedChatSDK before making a request', async () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.authenticatedUserToken = 'validToken';
+                const getUnreadMessageCount = jest.fn();
+                chatSDK.OCClient = { getUnreadMessageCount };
+
+                await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({
+                    message: 'UninitializedChatSDK'
+                });
+                expect(getUnreadMessageCount).not.toHaveBeenCalled();
+            });
+
+            it.each([401, 403])('ChatSDK.getUnreadMessageCount() should throw AuthenticationFailure on HTTP %i', async (statusCode) => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.getChatConfig = jest.fn();
+                await chatSDK.initialize();
+                chatSDK.authenticatedUserToken = 'validToken';
+
+                const axiosError = Object.assign(new Error('Request failed'), {
+                    isAxiosError: true,
+                    response: { status: statusCode, data: {} }
+                });
+                chatSDK.OCClient = {
+                    getUnreadMessageCount: jest.fn().mockRejectedValue(axiosError)
+                };
+
+                await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({
+                    message: 'AuthenticationFailure',
+                    httpResponseStatusCode: statusCode
+                });
+            });
+
+            it('ChatSDK.getUnreadMessageCount() should throw FeatureDisabled for the Unsupported 404 fault', async () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.getChatConfig = jest.fn();
+                await chatSDK.initialize();
+                chatSDK.authenticatedUserToken = 'validToken';
+
+                const axiosError = Object.assign(new Error('Request failed'), {
+                    isAxiosError: true,
+                    response: { status: 404, data: { error: { code: 'Unsupported' } } }
+                });
+                chatSDK.OCClient = {
+                    getUnreadMessageCount: jest.fn().mockRejectedValue(axiosError)
+                };
+
+                await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({
+                    message: 'FeatureDisabled',
+                    httpResponseStatusCode: 404
+                });
+            });
+
+            it.each([429, 503])('ChatSDK.getUnreadMessageCount() should keep retrieval failure for HTTP %i', async (statusCode) => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.getChatConfig = jest.fn();
+                await chatSDK.initialize();
+                chatSDK.authenticatedUserToken = 'validToken';
+
+                const axiosError = Object.assign(new Error('Request failed'), {
+                    isAxiosError: true,
+                    response: { status: statusCode, data: {} }
+                });
+                chatSDK.OCClient = {
+                    getUnreadMessageCount: jest.fn().mockRejectedValue(axiosError)
+                };
+
+                await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({
+                    message: 'UnreadMessageCountRetrievalFailure',
+                    httpResponseStatusCode: statusCode
+                });
+            });
+
+            it('ChatSDK.getUnreadMessageCount() should keep retrieval failure for a network error without a response', async () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.getChatConfig = jest.fn();
+                await chatSDK.initialize();
+                chatSDK.authenticatedUserToken = 'validToken';
+                chatSDK.OCClient = {
+                    getUnreadMessageCount: jest.fn().mockRejectedValue(new Error('Network Error'))
+                };
+
+                await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({
+                    message: 'UnreadMessageCountRetrievalFailure',
+                    httpResponseStatusCode: undefined
+                });
             });
         });
 

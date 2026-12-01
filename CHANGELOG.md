@@ -10,6 +10,10 @@ All notable changes to this project will be documented in this file.
 - For authenticated chats (unless `authTokenPreflight.disable` is set), a failure to look up conversation details after an agent-end-session event no longer ends the chat; the SDK records `ConversationDetailsLookupFailed` telemetry and keeps polling.
 - Added `authTokenPreflight.retainSessionOnRetryableCloseFailure` (default `false`). For authenticated chats that provide `getAuthToken` (unless `authTokenPreflight.disable` is set), when `endChat` fails to close the session with no response (network error or timeout; not a cancelled request or a bad request setup) or HTTP 401, 408, 424, 429, 499, 5xx, or HTTP 400 "Invalid public key configuration" (the service could not fetch or use the customer's public key; this can be temporary or a configuration error), it throws `ConversationClosureRetryable` and keeps the session, so `endChat` can be retried with the same request id. An HTTP 401 throws `AuthenticationExpired` instead when `retainSessionOnAuthExpired` is also set. Other failures still throw `ConversationClosureFailure` and release the session. If an agent leaves while that `endChat` is running and the session is kept, the SDK checks the conversation status again after `endChat` rejects and fires `onAgentEndSession` if the conversation is closed. Hosts must bound the retries; to stop, call `endChat({ isSessionEnded: true })`, which releases the session without another close request.
 
+### Changed
+
+- `getUnreadMessageCount` now checks SDK initialization, returns a typed result with `hasActiveConversation`, and distinguishes authentication failures and disabled features from missing conversations and other retrieval failures.
+
 ### Fixed
 
 - Retain renewed ACS chat tokens regardless of their expiry relative to the previous token.

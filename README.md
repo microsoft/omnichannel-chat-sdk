@@ -726,14 +726,28 @@ await chatSDK.sendReadReceipt(messageId: string);
 
 ### Get Unread Message Count
 
-Returns unread-message data for an authenticated user. An active chat session is not required. This call is **authenticated-only** — the user must be authenticated, otherwise an `UndefinedAuthToken` error is thrown.
+Returns `GetUnreadMessageCountResponse` data for an authenticated user. An active chat session is not required. When no active conversation exists, the SDK returns HTTP 200 with `{ unreadMessageCount: 0, mostRecentUnreadMessage: null, hasActiveConversation: false }`; hosts should show zero unread messages without treating this state as an error.
 
 ```ts
 const response = await chatSDK.getUnreadMessageCount();
 
-// response.unreadMessageCount: number — Number of unread messages in the conversation
-// response.mostRecentUnreadMessage: object | null — The most recent unread message, or null if there are none
+// response.unreadMessageCount: number
+// response.mostRecentUnreadMessage: object | null
+// response.hasActiveConversation: boolean
 ```
+
+The call is authenticated-only. Handle errors as follows:
+
+| Error name | Cause | Host action |
+| --- | --- | --- |
+| `UninitializedChatSDK` | The SDK has not been initialized. | Call `initialize()` before requesting the count. |
+| `UndefinedAuthToken` | No authenticated user token is set. | Authenticate the user and provide a token. |
+| `AuthenticationFailure` | The service rejected the token with HTTP 401 or 403. | Refresh or reacquire the token, then retry when authentication succeeds. |
+| `FeatureDisabled` | HTTP 404 with fault code `Unsupported`; unread counts are not enabled. | Do not retry; hide or disable the unread-count feature. |
+| `InvalidConversation` | HTTP 404 with another fault code. | Refresh or clear stale conversation context before retrying. |
+| `UnreadMessageCountRetrievalFailure` | Any other HTTP, timeout, or network failure. | Apply the host's network and retry policy; do not treat it as an authentication failure. |
+
+Each `ChatSDKError` includes `httpResponseStatusCode` when the service returned an HTTP response. It is `undefined` when no response status is available.
 
 ## Common Scenarios
 

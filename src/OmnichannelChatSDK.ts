@@ -3,6 +3,7 @@ import { ACSAdapterLogger, ACSClientLogger, AMSClientLogger, CallingSDKLogger, I
 import ACSClient, { ACSConversation } from "./core/messaging/ACSClient";
 import { AmsClient, ChatWidgetLanguage, DataMaskingInfo, LiveWSAndLiveChatEngJoin, VoiceVideoCallingOptionalParams } from "./types/config";
 import { ChatAdapter, GetAgentAvailabilityResponse, GetCurrentLiveChatContextResponse, GetLiveChatTranscriptResponse, GetMessagesResponse, GetPersistentChatHistoryResponse, GetPreChatSurveyResponse, GetVoiceVideoCallingResponse, MaskingRule, MaskingRules, UploadFileAttachmentResponse } from "./types/response";
+import type { GetUnreadMessageCountResponse } from "./types/response";
 import { ChatClient, ChatMessage } from "@azure/communication-chat";
 import { ChatMessageEditedEvent, ChatMessageReceivedEvent, ParticipantsRemovedEvent } from '@azure/communication-signaling';
 import { ChatSDKError, ChatSDKErrorName } from "./core/ChatSDKError";
@@ -2441,12 +2442,16 @@ class OmnichannelChatSDK {
      * Fetches unread message count for the authenticated user.
      * Auth-only — does not require an active chat session.
      */
-    public async getUnreadMessageCount(): Promise<object> {
+    public async getUnreadMessageCount(): Promise<GetUnreadMessageCountResponse> {
         const telemetryData = {
             RequestId: this.requestId || ""
         };
 
         this.scenarioMarker.startScenario(TelemetryEvent.GetUnreadMessageCount, telemetryData);
+
+        if (!this.isInitialized) {
+            exceptionThrowers.throwUninitializedChatSDK(this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount);
+        }
 
         if (!this.authenticatedUserToken) {
             exceptionThrowers.throwChatSDKError(
@@ -2463,19 +2468,32 @@ class OmnichannelChatSDK {
             const result = await this.withAuthTokenRetry("GetUnreadMessageCount", (authenticatedUserToken: string | null) => this.OCClient.getUnreadMessageCount(authenticatedUserToken as string));
 
             this.scenarioMarker.completeScenario(TelemetryEvent.GetUnreadMessageCount, telemetryData);
-            return result;
+            return result as GetUnreadMessageCountResponse;
         } catch (error) {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const statusCode = (error as any)?.response?.status;
+            const httpError = error as {
+                response?: {
+                    status?: number;
+                    data?: {
+                        error?: {
+                            code?: string;
+                        };
+                    };
+                };
+            };
+            const statusCode = httpError?.response?.status;
+            const faultCode = httpError?.response?.data?.error?.code;
+
+            if (statusCode === 401 || statusCode === 403) {
+                exceptionThrowers.throwChatSDKError(ChatSDKErrorName.AuthenticationFailure, error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData);
+            }
+            if (statusCode === 404 && faultCode === "Unsupported") {
+                exceptionThrowers.throwChatSDKError(ChatSDKErrorName.FeatureDisabled, error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData);
+            }
             if (statusCode === 404) {
                 exceptionThrowers.throwChatSDKError(ChatSDKErrorName.InvalidConversation, error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData, "Conversation not found");
             }
-            exceptionThrowers.throwUnreadMessageCountRetrievalFailure(error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData);
+            return exceptionThrowers.throwUnreadMessageCountRetrievalFailure(error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData);
         }
-
-        // Unreachable — throwUnreadMessageCountRetrievalFailure always throws.
-        // Required for TypeScript return type satisfaction.
-        return {};
     }
 
     /**
