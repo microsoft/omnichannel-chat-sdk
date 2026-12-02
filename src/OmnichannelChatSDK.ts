@@ -2474,14 +2474,12 @@ class OmnichannelChatSDK {
                 response?: {
                     status?: number;
                     data?: {
-                        error?: {
-                            code?: string;
-                        };
+                        code?: string;
                     };
                 };
             };
             const statusCode = httpError?.response?.status;
-            const faultCode = httpError?.response?.data?.error?.code;
+            const faultCode = httpError?.response?.data?.code;
 
             if (statusCode === 401 || statusCode === 403) {
                 exceptionThrowers.throwChatSDKError(ChatSDKErrorName.AuthenticationFailure, error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData);
@@ -2490,7 +2488,7 @@ class OmnichannelChatSDK {
                 exceptionThrowers.throwChatSDKError(ChatSDKErrorName.FeatureDisabled, error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData);
             }
             if (statusCode === 404) {
-                exceptionThrowers.throwChatSDKError(ChatSDKErrorName.InvalidConversation, error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData, "Conversation not found");
+                exceptionThrowers.throwChatSDKError(ChatSDKErrorName.InvalidConversation, error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData, "Chat configuration or unread-count endpoint unavailable");
             }
             return exceptionThrowers.throwUnreadMessageCountRetrievalFailure(error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData);
         }

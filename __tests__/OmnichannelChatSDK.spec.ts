@@ -6355,6 +6355,23 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 });
             });
 
+            it('ChatSDK.getUnreadMessageCount() should leave hasActiveConversation undefined when an older service omits it', async () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.getChatConfig = jest.fn();
+                await chatSDK.initialize();
+                chatSDK.authenticatedUserToken = 'validToken';
+                chatSDK.OCClient = {
+                    getUnreadMessageCount: jest.fn().mockResolvedValue({
+                        unreadMessageCount: 0,
+                        mostRecentUnreadMessage: null
+                    })
+                };
+
+                const result = await chatSDK.getUnreadMessageCount();
+
+                expect(result.hasActiveConversation).toBeUndefined();
+            });
+
             it('ChatSDK.getUnreadMessageCount() should throw UndefinedAuthToken when no auth token', async () => {
                 const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
                 chatSDK.getChatConfig = jest.fn();
@@ -6428,7 +6445,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 });
             });
 
-            it('ChatSDK.getUnreadMessageCount() should throw FeatureDisabled for the Unsupported 404 fault', async () => {
+            it('ChatSDK.getUnreadMessageCount() should throw FeatureDisabled for the flat Unsupported 404 fault', async () => {
                 const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
                 chatSDK.getChatConfig = jest.fn();
                 await chatSDK.initialize();
@@ -6436,7 +6453,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
                 const axiosError = Object.assign(new Error('Request failed'), {
                     isAxiosError: true,
-                    response: { status: 404, data: { error: { code: 'Unsupported' } } }
+                    response: { status: 404, data: { code: 'Unsupported' } }
                 });
                 chatSDK.OCClient = {
                     getUnreadMessageCount: jest.fn().mockRejectedValue(axiosError)

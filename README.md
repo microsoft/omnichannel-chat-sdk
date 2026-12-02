@@ -728,12 +728,14 @@ await chatSDK.sendReadReceipt(messageId: string);
 
 Returns `GetUnreadMessageCountResponse` data for an authenticated user. An active chat session is not required. When no active conversation exists, the SDK returns HTTP 200 with `{ unreadMessageCount: 0, mostRecentUnreadMessage: null, hasActiveConversation: false }`; hosts should show zero unread messages without treating this state as an error.
 
+Older MRT builds omit `hasActiveConversation`. An absent value means that the service version does not report conversation state, not that no conversation exists.
+
 ```ts
 const response = await chatSDK.getUnreadMessageCount();
 
 // response.unreadMessageCount: number
 // response.mostRecentUnreadMessage: object | null
-// response.hasActiveConversation: boolean
+// response.hasActiveConversation: boolean | undefined
 ```
 
 The call is authenticated-only. Handle errors as follows:
@@ -743,8 +745,8 @@ The call is authenticated-only. Handle errors as follows:
 | `UninitializedChatSDK` | The SDK has not been initialized. | Call `initialize()` before requesting the count. |
 | `UndefinedAuthToken` | No authenticated user token is set. | Authenticate the user and provide a token. |
 | `AuthenticationFailure` | The service rejected the token with HTTP 401 or 403. | Refresh or reacquire the token, then retry when authentication succeeds. |
-| `FeatureDisabled` | HTTP 404 with fault code `Unsupported`; unread counts are not enabled. | Do not retry; hide or disable the unread-count feature. |
-| `InvalidConversation` | HTTP 404 with another fault code. | Refresh or clear stale conversation context before retrying. |
+| `FeatureDisabled` | HTTP 404 with fault code `Unsupported`; unread counts are not available from this MRT response. | Hide the count for now and check again later, such as on the next page load. |
+| `InvalidConversation` | HTTP 404 without the `Unsupported` fault code. No active conversation returns HTTP 200; an empty 404 can mean missing chat or authentication settings, or an unavailable endpoint. | Do not retry. Check the widget's chat and authentication settings, and check that the MRT endpoint is available. |
 | `UnreadMessageCountRetrievalFailure` | Any other HTTP, timeout, or network failure. | Apply the host's network and retry policy; do not treat it as an authentication failure. |
 
 Each `ChatSDKError` includes `httpResponseStatusCode` when the service returned an HTTP response. It is `undefined` when no response status is available.

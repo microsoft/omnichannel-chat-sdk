@@ -66,7 +66,8 @@ export type GetLiveChatTranscriptResponse = GeneralResponse;
 export type GetUnreadMessageCountResponse = {
 	unreadMessageCount: number;
 	mostRecentUnreadMessage: object | null;
-	hasActiveConversation: boolean;
+	/** Older MRT builds omit this field. An absent value means unknown, not false. */
+	hasActiveConversation?: boolean;
 }
 export type DirectLineAdapter = ReturnType<typeof createDirectLine>;
 export type ACSAdapter = ReturnType<typeof createACSAdapter>;

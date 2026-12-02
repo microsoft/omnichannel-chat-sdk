@@ -12,7 +12,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- `getUnreadMessageCount` now checks SDK initialization, returns a typed result with `hasActiveConversation`, and distinguishes authentication failures and disabled features from missing conversations and other retrieval failures.
+- `getUnreadMessageCount` now requires initialization and returns a typed result with optional `hasActiveConversation`. Hosts that match error names must update their handlers. Calls before initialization change from `UnreadMessageCountRetrievalFailure` to `UninitializedChatSDK`. HTTP 401/403 changes from `UnreadMessageCountRetrievalFailure` to `AuthenticationFailure`. HTTP 404 with `Unsupported` changes from `InvalidConversation` to `FeatureDisabled`. Other failures keep their previous names.
 
 ### Fixed
 
