@@ -83,15 +83,27 @@ export enum ChatSDKErrorName {
     StreamingSubscriptionFailure = "StreamingSubscriptionFailure",
 }
 
+export interface ChatSDKErrorDiagnostics {
+    /** Bounded transport error identifier. Not intended for telemetry. */
+    code?: string;
+    /** Transport-provided retry delay in milliseconds; does not trigger a retry. */
+    retryAfterMs?: number;
+}
+
 export class ChatSDKError {
     public message: ChatSDKErrorName;
     public httpResponseStatusCode: number | undefined;
     public exceptionDetails: ChatSDKExceptionDetails | undefined;
+    public code: string | undefined;
+    public retryAfterMs: number | undefined;
 
-    constructor(message: ChatSDKErrorName, httpResponseStatusCode?: number, exceptionDetails?: ChatSDKExceptionDetails) {
+    constructor(message: ChatSDKErrorName, httpResponseStatusCode?: number, exceptionDetails?: ChatSDKExceptionDetails,
+        diagnostics?: ChatSDKErrorDiagnostics) {
         this.message = message;
         this.httpResponseStatusCode = httpResponseStatusCode;
         this.exceptionDetails = exceptionDetails;
+        this.code = diagnostics?.code;
+        this.retryAfterMs = diagnostics?.retryAfterMs;
     }
 
     toString(): string {

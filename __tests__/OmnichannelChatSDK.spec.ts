@@ -2512,6 +2512,124 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(chatSDK.conversation.getMessages).toHaveBeenCalledTimes(1);
         });
 
+        describe('send-error diagnostics', () => {
+            const createSendSDK = async (sendMessage: jest.Mock) => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+                chatSDK.getChatConfig = jest.fn();
+                chatSDK.getChatToken = jest.fn();
+                chatSDK["isAMSClientAllowed"] = true;
+                await chatSDK.initialize();
+                chatSDK.OCClient = { sessionInit: jest.fn(), createConversation: jest.fn() };
+                chatSDK.AMSClient = { initialize: jest.fn() };
+                jest.spyOn(chatSDK.ACSClient, 'initialize').mockResolvedValue(undefined);
+                jest.spyOn(chatSDK.ACSClient, 'joinConversation').mockResolvedValue({ sendMessage });
+                await chatSDK.startChat();
+                chatSDK.scenarioMarker.failScenario = jest.fn();
+                return chatSDK;
+            };
+
+            it.each([
+                [{ statusCode: 429, code: 'TooManyRequests', response: { headers: { 'retry-after': '2' } } }, 429, 'TooManyRequests', 2000],
+                [{ response: { status: 503, headers: { 'Retry-After': '1.5' } }, code: 'ServiceUnavailable' }, 503, 'ServiceUnavailable', 1500],
+                [{ status: 410, code: 'ClosedConversation' }, 410, 'ClosedConversation', undefined],
+                [{ httpResponseStatusCode: 401, errorCode: 'Unauthorized' }, 401, 'Unauthorized', undefined],
+                [{ httpStatusCode: '403' }, 403, undefined, undefined],
+                [{ statusCode: 500, response: { headers: { get: (name: string) => name === 'retry-after' ? '3' : undefined } } }, 500, undefined, 3000],
+                [{ statusCode: 429, retryAfterMs: 250 }, 429, undefined, 250],
+                [{ statusCode: 429, response: { headers: { 'x-ms-retry-after-ms': '125' } } }, 429, undefined, 125],
+                [{ statusCode: 503, code: 503, errorCode: 'ServiceUnavailable' }, 503, 'ServiceUnavailable', undefined],
+                [{ code: 'invalid code', errorCode: 'ERR_NETWORK' }, undefined, 'ERR_NETWORK', undefined],
+                [{ statusCode: 429, response: { headers: { 'retry-after-ms': '300', 'x-ms-retry-after-ms': '125' } } }, 429, undefined, 300],
+                [{ statusCode: 429, retryAfterMs: 1e300 }, 429, undefined, 2147483647],
+                [{ statusCode: 429, response: { headers: { 'retry-after': '99999999999' } } }, 429, undefined, 2147483647],
+                [{ statusCode: 429, response: { headers: { 'x-ms-retry-after-ms': '99999999999' } } }, 429, undefined, 2147483647],
+                [Object.assign(new TypeError('synthetic network failure'), { code: 'ERR_NETWORK' }), undefined, 'ERR_NETWORK', undefined]
+            ])('preserves structured transport diagnostics (case %#)', async (error, status, code, retryAfterMs) => {
+                const sendMessage = jest.fn().mockRejectedValue(error);
+                const chatSDK = await createSendSDK(sendMessage);
+                await expect(chatSDK.sendMessage({ content: 'synthetic message' })).rejects.toMatchObject({
+                    message: ChatSDKErrorName.ChatSDKSendMessageFailed,
+                    httpResponseStatusCode: status,
+                    code,
+                    retryAfterMs
+                });
+                expect(sendMessage).toHaveBeenCalledTimes(1);
+                expect(chatSDK.scenarioMarker.failScenario).toHaveBeenCalledTimes(1);
+                expect(chatSDK.scenarioMarker.failScenario).toHaveBeenCalledWith(
+                    expect.any(String), expect.objectContaining({ HttpStatus: String(status ?? 'None') })
+                );
+            });
+
+            it.each([
+                null,
+                undefined,
+                'synthetic rejection',
+                { statusCode: NaN, code: {}, retryAfterMs: Infinity },
+                { status: 700, code: 'not an error code', retryAfterMs: -1 },
+                { statusCode: 429.5, code: 'A'.repeat(129), response: { headers: { 'retry-after': 'invalid' } } },
+                { statusCode: Infinity, response: { headers: { 'retry-after': '-1' } } }
+            ])('keeps generic errors for unavailable or malformed diagnostics (case %#)', async error => {
+                const chatSDK = await createSendSDK(jest.fn().mockRejectedValue(error));
+                await expect(chatSDK.sendMessage({ content: 'synthetic message' })).rejects.toMatchObject({
+                    message: ChatSDKErrorName.ChatSDKSendMessageFailed,
+                    httpResponseStatusCode: undefined,
+                    code: undefined,
+                    retryAfterMs: undefined
+                });
+            });
+
+            it.each([
+                ['Tue, 01 Dec 2026 00:00:03 GMT', 3000],
+                ['Mon, 30 Nov 2026 23:59:59 GMT', 0],
+                ['Fri, 31 Dec 9999 23:59:59 GMT', 2147483647]
+            ])('converts Retry-After HTTP dates without retrying (%s)', async (retryAfter, expected) => {
+                const now = jest.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 11, 1));
+                try {
+                    const sendMessage = jest.fn().mockRejectedValue({ response: { status: 429, headers: { 'retry-after': retryAfter } } });
+                    const chatSDK = await createSendSDK(sendMessage);
+                    await expect(chatSDK.sendMessage({ content: 'synthetic message' })).rejects.toMatchObject({
+                        httpResponseStatusCode: 429,
+                        retryAfterMs: expected
+                    });
+                    expect(sendMessage).toHaveBeenCalledTimes(1);
+                } finally {
+                    now.mockRestore();
+                }
+            });
+
+            it('keeps raw transport data out of the wrapper and failure telemetry', async () => {
+                const error = Object.assign(new Error('synthetic private payload'), {
+                    statusCode: 503,
+                    code: 'ServiceUnavailable',
+                    request: { body: 'synthetic private payload' },
+                    response: { body: 'synthetic private payload', headers: { authorization: 'synthetic credential' } }
+                });
+                const chatSDK = await createSendSDK(jest.fn().mockRejectedValue(error));
+                const wrapped = await chatSDK.sendMessage({ content: 'synthetic message' }).catch((failure: unknown) => failure);
+                expect(wrapped).toBeInstanceOf(ChatSDKError);
+                expect(String(wrapped)).toBe(ChatSDKErrorName.ChatSDKSendMessageFailed);
+                expect(wrapped).not.toHaveProperty('cause');
+                expect(wrapped).not.toHaveProperty('request');
+                expect(wrapped).not.toHaveProperty('response');
+                expect(JSON.stringify(wrapped)).not.toContain('synthetic private payload');
+                expect(JSON.stringify(chatSDK.scenarioMarker.failScenario.mock.calls)).not.toContain('synthetic private payload');
+                expect(JSON.stringify(chatSDK.scenarioMarker.failScenario.mock.calls)).not.toContain('synthetic credential');
+                expect(chatSDK.scenarioMarker.failScenario).toHaveBeenCalledWith(
+                    expect.any(String), expect.objectContaining({ HttpStatus: '503' })
+                );
+                expect(JSON.stringify(chatSDK.scenarioMarker.failScenario.mock.calls)).not.toContain('ServiceUnavailable');
+            });
+
+            it('preserves successful sends without retrying', async () => {
+                const result = { id: 'synthetic-server-id' };
+                const sendMessage = jest.fn().mockResolvedValue(result);
+                const chatSDK = await createSendSDK(sendMessage);
+                await expect(chatSDK.sendMessage({ content: 'synthetic message' })).resolves.toBe(result);
+                expect(sendMessage).toHaveBeenCalledTimes(1);
+                expect(chatSDK.scenarioMarker.failScenario).not.toHaveBeenCalled();
+            });
+        });
+
         it('ChatSDK.sendMessage() should call conversation.sendMessage()', async() => {
             const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
             chatSDK.getChatConfig = jest.fn();
