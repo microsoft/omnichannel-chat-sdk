@@ -18,7 +18,7 @@ import ChatSDKExceptionDetails from "../core/ChatSDKExceptionDetails";
 import ScenarioMarker from "../telemetry/ScenarioMarker";
 import TelemetryEvent from "../telemetry/TelemetryEvent";
 
-export const throwChatSDKError = (chatSDKError: ChatSDKErrorName, e: unknown, scenarioMarker: ScenarioMarker, telemetryEvent: TelemetryEvent, telemetryData: { [key: string]: string } = {}, message?: string, diagnosticData?: { clientElapsedMs?: number; cancellationReason?: string; online?: boolean }): void => {
+export const throwChatSDKError = (chatSDKError: ChatSDKErrorName, e: unknown, scenarioMarker: ScenarioMarker, telemetryEvent: TelemetryEvent, telemetryData: { [key: string]: string } = {}, message?: string, diagnosticData?: { clientElapsedMs?: number; cancellationReason?: string; online?: boolean }): never => {
     const exceptionDetails: ChatSDKExceptionDetails = {
         response: chatSDKError,
         ...diagnosticData
@@ -169,8 +169,8 @@ export const throwSendReadReceiptInvalidParams = (scenarioMarker: ScenarioMarker
     throwChatSDKError(ChatSDKErrorName.SendReadReceiptInvalidParams, undefined, scenarioMarker, telemetryEvent, telemetryData, message);
 };
 
-export const throwUnreadMessageCountRetrievalFailure = (e: unknown, scenarioMarker: ScenarioMarker, telemetryEvent: TelemetryEvent, telemetryData: {[key: string]: string} = {}): void => {
-    throwChatSDKError(ChatSDKErrorName.UnreadMessageCountRetrievalFailure, e, scenarioMarker, telemetryEvent, telemetryData);
+export const throwUnreadMessageCountRetrievalFailure = (e: unknown, scenarioMarker: ScenarioMarker, telemetryEvent: TelemetryEvent, telemetryData: {[key: string]: string} = {}): never => {
+    return throwChatSDKError(ChatSDKErrorName.UnreadMessageCountRetrievalFailure, e, scenarioMarker, telemetryEvent, telemetryData);
 };
 
 export default {

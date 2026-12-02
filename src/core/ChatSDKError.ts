@@ -56,8 +56,10 @@ export enum ChatSDKErrorName {
     GetAuthTokenFailed = "GetAuthTokenFailed",
     /** AuthToken is undefined */
     UndefinedAuthToken = "UndefinedAuthToken",
-    /** The authenticated user token was rejected and a refreshed token from getAuthToken was rejected too */
+    /** endChat() received HTTP 401 and the host enabled session retention for a retry after sign-in */
     AuthenticationExpired = "AuthenticationExpired",
+    /** The service rejected an authenticated request with HTTP 401 or 403; this does not retain an endChat() session */
+    AuthenticationFailure = "AuthenticationFailure",
     /** Closing the session failed for a reason that may clear on retry; the session was kept so endChat() can be retried */
     ConversationClosureRetryable = "ConversationClosureRetryable",
 
