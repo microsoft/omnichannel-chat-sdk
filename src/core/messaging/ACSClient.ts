@@ -671,8 +671,7 @@ export class ACSConversation {
             }
         } catch (error) {
             const exceptionDetails = {
-                response: 'SendMessageFailed',
-                errorObject: `${error}`
+                response: 'SendMessageFailed'
             };
 
             this.logger?.failScenario(ACSClientEvent.SendMessage, {

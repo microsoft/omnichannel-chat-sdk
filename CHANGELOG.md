@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Preserve structured HTTP status, bounded transport error codes and retry-after delays on `sendMessage` failures without including raw error text in the wrapper or send-failure telemetry; no retries are added.
 - Retain renewed ACS chat tokens regardless of their expiry relative to the previous token.
 - When `startChat` cleans up after a conversation join failure, the session is now always released, even if the cleanup close fails with `AuthenticationExpired` or `ConversationClosureRetryable`. Previously a 401 during this cleanup with `retainSessionOnAuthExpired` kept the failed session's request id and chat token.
 

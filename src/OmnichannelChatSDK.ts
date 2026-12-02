@@ -113,6 +113,7 @@ import { ChatTokenUnauthorizedRecovery, createChatTokenUnauthorizedRecovery, Una
 import { authenticatedNonRetriableStatusCodes, ChatTokenRenewalStoppedDetails, createChatTokenRefresher, defaultNonRetriableStatusCodes, RenewedChatToken } from "./utils/chatTokenRenewal";
 import type { ChatTokenRefresher, ChatTokenRenewalStopReason } from "./utils/chatTokenRenewal";
 import { authTokenRefreshExpired, defaultAuthTokenRefreshMarginInMs, defaultAuthTokenRefreshTimeoutInMs, getAuthTokenRefreshFailureReason, getHttpStatusForTelemetry, getReturnedAuthTokenTelemetry, getSecondsToExpiryBucket, isAuthTokenNearExpiry, isRetryableCloseError, isUnauthorizedError, positiveOrDefault, withTimeout } from "./utils/authTokenPreflight";
+import { getSendErrorDiagnostics } from "./utils/sendErrorDiagnostics";
 import platform from "./utils/platform";
 import retrieveCollectorUri from "./telemetry/retrieveCollectorUri";
 import startPolling from "./commands/startPolling";
@@ -2251,8 +2252,7 @@ class OmnichannelChatSDK {
             return chatMessage;
         } catch (error) {
             const exceptionDetails: ChatSDKExceptionDetails = {
-                response: ChatSDKErrorName.ChatSDKSendMessageFailed,
-                errorObject: `${error}`
+                response: ChatSDKErrorName.ChatSDKSendMessageFailed
             };
             this.scenarioMarker.failScenario(TelemetryEvent.SendMessages, {
                 RequestId: this.requestId,
@@ -2260,10 +2260,9 @@ class OmnichannelChatSDK {
                 ExceptionDetails: JSON.stringify(exceptionDetails)
             });
 
-            throw new ChatSDKError(ChatSDKErrorName.ChatSDKSendMessageFailed, undefined, {
-                response: ChatSDKErrorName.ChatSDKSendMessageFailed,
-                errorObject: `${error}`
-            });
+            const diagnostics = getSendErrorDiagnostics(error);
+            throw new ChatSDKError(ChatSDKErrorName.ChatSDKSendMessageFailed,
+                diagnostics.httpResponseStatusCode, exceptionDetails, diagnostics);
         }
     }
 
