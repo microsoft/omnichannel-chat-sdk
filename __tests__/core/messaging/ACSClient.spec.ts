@@ -721,7 +721,7 @@ describe('ACSClient', () => {
         expect(chatMessage.timestamp).toBeDefined();
     });
 
-    it('ACSClient.sendMessage() failure should throw an error', async () => {
+    it.each([503, undefined])('ACSClient.sendMessage() preserves the failure and logs only its status (%s)', async statusCode => {
         const client: any = new ACSClient();
         const config = {
             token: 'token',
@@ -743,7 +743,7 @@ describe('ACSClient', () => {
                 done: jest.fn()
             })),
         }));
-        const failure = Object.assign(new Error('synthetic private payload'), { statusCode: 503, code: 'ServiceUnavailable' });
+        const failure = Object.assign(new Error('synthetic private payload'), { statusCode, code: 'ServiceUnavailable' });
         chatThreadClient.sendMessage = jest.fn().mockRejectedValue(failure);
 
         client.chatClient = {};
@@ -761,7 +761,11 @@ describe('ACSClient', () => {
         await expect(conversation.sendMessage({ content: 'message' })).rejects.toBe(failure);
         expect(chatThreadClient.sendMessage).toHaveBeenCalledTimes(1);
         expect(logger.failScenario).toHaveBeenCalledTimes(1);
+        expect(logger.failScenario).toHaveBeenCalledWith(
+            'SendMessage', expect.objectContaining({ HttpStatus: String(statusCode ?? 'None') })
+        );
         expect(JSON.stringify(logger.failScenario.mock.calls)).not.toContain('synthetic private payload');
+        expect(JSON.stringify(logger.failScenario.mock.calls)).not.toContain('ServiceUnavailable');
     });
 
     it('ACSClient.conversation.sendTyping() should call ChatThreadClient.sendTypingNotification()', async () => {

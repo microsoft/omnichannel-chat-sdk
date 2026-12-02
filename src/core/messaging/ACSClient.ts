@@ -23,6 +23,7 @@ import createOmnichannelMessage from "../../utils/createOmnichannelMessage";
 import createOmnichannelStreamingMessage from "../../utils/createOmnichannelStreamingMessage";
 import { defaultMessageTags } from "./MessageTags";
 import { getMessageVersion, isMessageEdited, isNewerMessageVersion, MessageUpdateTracker } from "../../utils/messageUpdates";
+import { getSendErrorDiagnostics } from "../../utils/sendErrorDiagnostics";
 
 enum ACSClientEvent {
     InitializeACSClient = 'InitializeACSClient',
@@ -670,11 +671,13 @@ export class ACSConversation {
                 });
             }
         } catch (error) {
+            const diagnostics = getSendErrorDiagnostics(error);
             const exceptionDetails = {
                 response: 'SendMessageFailed'
             };
 
             this.logger?.failScenario(ACSClientEvent.SendMessage, {
+                HttpStatus: String(diagnostics.httpResponseStatusCode ?? "None"),
                 ExceptionDetails: JSON.stringify(exceptionDetails)
             });
 

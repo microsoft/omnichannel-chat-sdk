@@ -2251,16 +2251,17 @@ class OmnichannelChatSDK {
 
             return chatMessage;
         } catch (error) {
+            const diagnostics = getSendErrorDiagnostics(error);
             const exceptionDetails: ChatSDKExceptionDetails = {
                 response: ChatSDKErrorName.ChatSDKSendMessageFailed
             };
             this.scenarioMarker.failScenario(TelemetryEvent.SendMessages, {
                 RequestId: this.requestId,
                 ChatId: this.chatToken.chatId as string,
+                HttpStatus: String(diagnostics.httpResponseStatusCode ?? "None"),
                 ExceptionDetails: JSON.stringify(exceptionDetails)
             });
 
-            const diagnostics = getSendErrorDiagnostics(error);
             throw new ChatSDKError(ChatSDKErrorName.ChatSDKSendMessageFailed,
                 diagnostics.httpResponseStatusCode, exceptionDetails, diagnostics);
         }

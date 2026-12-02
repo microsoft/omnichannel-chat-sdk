@@ -2537,6 +2537,12 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 [{ statusCode: 500, response: { headers: { get: (name: string) => name === 'retry-after' ? '3' : undefined } } }, 500, undefined, 3000],
                 [{ statusCode: 429, retryAfterMs: 250 }, 429, undefined, 250],
                 [{ statusCode: 429, response: { headers: { 'x-ms-retry-after-ms': '125' } } }, 429, undefined, 125],
+                [{ statusCode: 503, code: 503, errorCode: 'ServiceUnavailable' }, 503, 'ServiceUnavailable', undefined],
+                [{ code: 'invalid code', errorCode: 'ERR_NETWORK' }, undefined, 'ERR_NETWORK', undefined],
+                [{ statusCode: 429, response: { headers: { 'retry-after-ms': '300', 'x-ms-retry-after-ms': '125' } } }, 429, undefined, 300],
+                [{ statusCode: 429, retryAfterMs: 1e300 }, 429, undefined, 2147483647],
+                [{ statusCode: 429, response: { headers: { 'retry-after': '99999999999' } } }, 429, undefined, 2147483647],
+                [{ statusCode: 429, response: { headers: { 'x-ms-retry-after-ms': '99999999999' } } }, 429, undefined, 2147483647],
                 [Object.assign(new TypeError('synthetic network failure'), { code: 'ERR_NETWORK' }), undefined, 'ERR_NETWORK', undefined]
             ])('preserves structured transport diagnostics (case %#)', async (error, status, code, retryAfterMs) => {
                 const sendMessage = jest.fn().mockRejectedValue(error);
@@ -2549,6 +2555,9 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 });
                 expect(sendMessage).toHaveBeenCalledTimes(1);
                 expect(chatSDK.scenarioMarker.failScenario).toHaveBeenCalledTimes(1);
+                expect(chatSDK.scenarioMarker.failScenario).toHaveBeenCalledWith(
+                    expect.any(String), expect.objectContaining({ HttpStatus: String(status ?? 'None') })
+                );
             });
 
             it.each([
@@ -2571,7 +2580,8 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
             it.each([
                 ['Tue, 01 Dec 2026 00:00:03 GMT', 3000],
-                ['Mon, 30 Nov 2026 23:59:59 GMT', 0]
+                ['Mon, 30 Nov 2026 23:59:59 GMT', 0],
+                ['Fri, 31 Dec 9999 23:59:59 GMT', 2147483647]
             ])('converts Retry-After HTTP dates without retrying (%s)', async (retryAfter, expected) => {
                 const now = jest.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 11, 1));
                 try {
@@ -2604,6 +2614,10 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 expect(JSON.stringify(wrapped)).not.toContain('synthetic private payload');
                 expect(JSON.stringify(chatSDK.scenarioMarker.failScenario.mock.calls)).not.toContain('synthetic private payload');
                 expect(JSON.stringify(chatSDK.scenarioMarker.failScenario.mock.calls)).not.toContain('synthetic credential');
+                expect(chatSDK.scenarioMarker.failScenario).toHaveBeenCalledWith(
+                    expect.any(String), expect.objectContaining({ HttpStatus: '503' })
+                );
+                expect(JSON.stringify(chatSDK.scenarioMarker.failScenario.mock.calls)).not.toContain('ServiceUnavailable');
             });
 
             it('preserves successful sends without retrying', async () => {

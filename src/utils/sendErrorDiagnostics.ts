@@ -13,8 +13,13 @@ const toHttpStatus = (value: unknown): number | undefined => {
         ? status : undefined;
 };
 
+// Larger delays overflow browser and Node timers and can fire almost immediately.
+const maxRetryAfterMs = 2147483647;
 const toDelay = (value: unknown): number | undefined =>
-    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.min(value, maxRetryAfterMs) : undefined;
+
+const toTransportCode = (value: unknown): string | undefined =>
+    typeof value === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/.test(value) ? value : undefined;
 
 const readHeader = (headers: Record<string, unknown> | undefined, name: string, canonicalName: string): unknown => {
     if (typeof headers?.get === "function") {
@@ -38,10 +43,9 @@ export const getSendErrorDiagnostics = (error: unknown): SendErrorDiagnostics =>
     const httpResponseStatusCode = [
         record?.statusCode, response?.status, record?.httpResponseStatusCode, record?.status, record?.httpStatusCode
     ].map(toHttpStatus).find(status => status !== undefined);
-    const transportCode = record?.code ?? record?.errorCode;
-    const code = typeof transportCode === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/.test(transportCode)
-        ? transportCode : undefined;
+    const code = [record?.code, record?.errorCode].map(toTransportCode).find(value => value !== undefined);
     let retryAfterMs = toDelay(record?.retryAfterMs)
+        ?? toMilliseconds(readHeader(headers, "retry-after-ms", "Retry-After-Ms"), 1)
         ?? toMilliseconds(readHeader(headers, "x-ms-retry-after-ms", "X-Ms-Retry-After-Ms"), 1);
     if (retryAfterMs === undefined) {
         const retryAfter = readHeader(headers, "retry-after", "Retry-After");
@@ -50,7 +54,7 @@ export const getSendErrorDiagnostics = (error: unknown): SendErrorDiagnostics =>
             && /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(retryAfter)) {
             const retryAt = Date.parse(retryAfter);
             if (Number.isFinite(retryAt)) {
-                retryAfterMs = Math.max(0, retryAt - Date.now());
+                retryAfterMs = toDelay(Math.max(0, retryAt - Date.now()));
             }
         }
     }
