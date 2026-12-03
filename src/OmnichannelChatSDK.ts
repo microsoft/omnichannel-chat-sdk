@@ -3,6 +3,7 @@ import { ACSAdapterLogger, ACSClientLogger, AMSClientLogger, CallingSDKLogger, I
 import ACSClient, { ACSConversation } from "./core/messaging/ACSClient";
 import { AmsClient, ChatWidgetLanguage, DataMaskingInfo, LiveWSAndLiveChatEngJoin, VoiceVideoCallingOptionalParams } from "./types/config";
 import { ChatAdapter, GetAgentAvailabilityResponse, GetCurrentLiveChatContextResponse, GetLiveChatTranscriptResponse, GetMessagesResponse, GetPersistentChatHistoryResponse, GetPreChatSurveyResponse, GetVoiceVideoCallingResponse, MaskingRule, MaskingRules, UploadFileAttachmentResponse } from "./types/response";
+import type { GetUnreadMessageCountResponse } from "./types/response";
 import { ChatClient, ChatMessage } from "@azure/communication-chat";
 import { ChatMessageEditedEvent, ChatMessageReceivedEvent, ParticipantsRemovedEvent } from '@azure/communication-signaling';
 import { ChatSDKError, ChatSDKErrorName } from "./core/ChatSDKError";
@@ -115,6 +116,7 @@ import { ChatTokenUnauthorizedRecovery, createChatTokenUnauthorizedRecovery, Una
 import { authenticatedNonRetriableStatusCodes, ChatTokenRenewalStoppedDetails, createChatTokenRefresher, defaultNonRetriableStatusCodes, RenewedChatToken } from "./utils/chatTokenRenewal";
 import type { ChatTokenRefresher, ChatTokenRenewalStopReason } from "./utils/chatTokenRenewal";
 import { authTokenRefreshExpired, defaultAuthTokenRefreshMarginInMs, defaultAuthTokenRefreshTimeoutInMs, getAuthTokenRefreshFailureReason, getHttpStatusForTelemetry, getReturnedAuthTokenTelemetry, getSecondsToExpiryBucket, isAuthTokenNearExpiry, isRetryableCloseError, isUnauthorizedError, positiveOrDefault, withTimeout } from "./utils/authTokenPreflight";
+import { getSendErrorDiagnostics } from "./utils/sendErrorDiagnostics";
 import platform from "./utils/platform";
 import retrieveCollectorUri from "./telemetry/retrieveCollectorUri";
 import startPolling from "./commands/startPolling";
@@ -2252,20 +2254,19 @@ class OmnichannelChatSDK {
 
             return chatMessage;
         } catch (error) {
+            const diagnostics = getSendErrorDiagnostics(error);
             const exceptionDetails: ChatSDKExceptionDetails = {
-                response: ChatSDKErrorName.ChatSDKSendMessageFailed,
-                errorObject: `${error}`
+                response: ChatSDKErrorName.ChatSDKSendMessageFailed
             };
             this.scenarioMarker.failScenario(TelemetryEvent.SendMessages, {
                 RequestId: this.requestId,
                 ChatId: this.chatToken.chatId as string,
+                HttpStatus: String(diagnostics.httpResponseStatusCode ?? "None"),
                 ExceptionDetails: JSON.stringify(exceptionDetails)
             });
 
-            throw new ChatSDKError(ChatSDKErrorName.ChatSDKSendMessageFailed, undefined, {
-                response: ChatSDKErrorName.ChatSDKSendMessageFailed,
-                errorObject: `${error}`
-            });
+            throw new ChatSDKError(ChatSDKErrorName.ChatSDKSendMessageFailed,
+                diagnostics.httpResponseStatusCode, exceptionDetails, diagnostics);
         }
     }
 
@@ -2443,12 +2444,16 @@ class OmnichannelChatSDK {
      * Fetches unread message count for the authenticated user.
      * Auth-only — does not require an active chat session.
      */
-    public async getUnreadMessageCount(): Promise<object> {
+    public async getUnreadMessageCount(): Promise<GetUnreadMessageCountResponse> {
         const telemetryData = {
             RequestId: this.requestId || ""
         };
 
         this.scenarioMarker.startScenario(TelemetryEvent.GetUnreadMessageCount, telemetryData);
+
+        if (!this.isInitialized) {
+            exceptionThrowers.throwUninitializedChatSDK(this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount);
+        }
 
         if (!this.authenticatedUserToken) {
             exceptionThrowers.throwChatSDKError(
@@ -2465,19 +2470,30 @@ class OmnichannelChatSDK {
             const result = await this.withAuthTokenRetry("GetUnreadMessageCount", (authenticatedUserToken: string | null) => this.OCClient.getUnreadMessageCount(authenticatedUserToken as string));
 
             this.scenarioMarker.completeScenario(TelemetryEvent.GetUnreadMessageCount, telemetryData);
-            return result;
+            return result as GetUnreadMessageCountResponse;
         } catch (error) {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const statusCode = (error as any)?.response?.status;
-            if (statusCode === 404) {
-                exceptionThrowers.throwChatSDKError(ChatSDKErrorName.InvalidConversation, error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData, "Conversation not found");
-            }
-            exceptionThrowers.throwUnreadMessageCountRetrievalFailure(error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData);
-        }
+            const httpError = error as {
+                response?: {
+                    status?: number;
+                    data?: {
+                        code?: string;
+                    };
+                };
+            };
+            const statusCode = httpError?.response?.status;
+            const faultCode = httpError?.response?.data?.code;
 
-        // Unreachable — throwUnreadMessageCountRetrievalFailure always throws.
-        // Required for TypeScript return type satisfaction.
-        return {};
+            if (statusCode === 401 || statusCode === 403) {
+                exceptionThrowers.throwChatSDKError(ChatSDKErrorName.AuthenticationFailure, error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData);
+            }
+            if (statusCode === 404 && faultCode === "Unsupported") {
+                exceptionThrowers.throwChatSDKError(ChatSDKErrorName.FeatureDisabled, error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData);
+            }
+            if (statusCode === 404) {
+                exceptionThrowers.throwChatSDKError(ChatSDKErrorName.InvalidConversation, error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData, "Chat configuration or unread-count endpoint unavailable");
+            }
+            return exceptionThrowers.throwUnreadMessageCountRetrievalFailure(error, this.scenarioMarker, TelemetryEvent.GetUnreadMessageCount, telemetryData);
+        }
     }
 
     /**

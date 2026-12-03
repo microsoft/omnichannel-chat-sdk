@@ -55,7 +55,7 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
         const chatSDK = await createChatSDK({ getAuthToken, token: expiredToken, authTokenPreflight: { disable: true } });
         jest.spyOn(chatSDK.OCClient, 'getUnreadMessageCount').mockRejectedValue(unauthorizedError());
 
-        await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({ message: ChatSDKErrorName.UnreadMessageCountRetrievalFailure });
+        await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({ message: ChatSDKErrorName.AuthenticationFailure });
 
         expect(getAuthToken).not.toHaveBeenCalled();
         expect(chatSDK.OCClient.getUnreadMessageCount).toHaveBeenCalledTimes(1);
