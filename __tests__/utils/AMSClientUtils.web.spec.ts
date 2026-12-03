@@ -115,7 +115,7 @@ describe("AMSClientUtils", () => {
         }
     });
 
-    it("retrieveRegionBasedUrl() selects the regional path for capable AMS versions", () => {
+    it("retrieveRegionBasedUrl() selects the regional base for a capable AMS client", () => {
         const url = regionBasedSupportedUrls[0];
         Reflect.set(AMSFramedClient, "supportsRegionalVersionedIframe", true);
         for (const version of ['0.1.8', '0.1.10', '0.1.11', '0.1.12', '0.2.0']) {
