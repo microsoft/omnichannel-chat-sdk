@@ -645,6 +645,22 @@ fileReaderInstance.onload = () => {
 }
 ```
 
+For Live Chat V2, require a scan verdict before the SDK downloads file bytes:
+
+```ts
+const blobResponse = await chatsdk.downloadFileAttachment(message.fileMetadata, { requireScanVerdict: true });
+```
+
+The SDK uses the scan verdict and view URL from the same status response. Only `scan.status === 'passed'` permits the download. Malware, in-progress, absent, and unknown verdicts reject without a file request. The status read and file request are not atomic.
+
+The scan option does not check the file request's HTTP status. The pinned AMS 0.2.0 frameless client and older iframes can return an HTTP error body as a successful `Blob`. Before enabling guarded history downloads, deploy HTTP rejection in both AMS transports and update the SDK's AMS dependency. A scan verdict alone does not establish a successful file response.
+
+Live Chat V1 cannot provide this verdict. With `requireScanVerdict: true`, V1 rejects with message `DownloadFileAttachmentFailed` and reason `FileScanVerdictMissing` before downloading bytes.
+
+Failures keep the message `DownloadFileAttachmentFailed`. Scan failures also expose `reason`: `FileScanMalwareDetected`, `FileScanInProgress`, or `FileScanVerdictMissing`. The exported `FileScanFailureReason` const and `FileScanFailureReasonValue` type define these values.
+
+The exported `FileAttachmentDownloadError` interface describes the error. Its optional `cause` has type `unknown`, as in native `Error`. Scan failures contain a named Error cause. Other failures have no scan reason. Without `requireScanVerdict`, live download behavior does not change.
+
 ### Create Chat Adapter
 
 > :warning: Currently supported on web only

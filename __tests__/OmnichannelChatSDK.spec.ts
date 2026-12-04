@@ -10,6 +10,7 @@ import { defaultLocaleId, getLocaleStringFromId } from "../src/utils/locale";
 
 import { AWTLogManager } from "../src/external/aria/webjs/AriaSDK";
 import AriaTelemetry from "../src/telemetry/AriaTelemetry";
+import ScenarioMarker from "../src/telemetry/ScenarioMarker";
 import ChatAdapterProtocols from "../src/core/messaging/ChatAdapterProtocols";
 import ConversationMode from '../src/core/ConversationMode';
 import FileSharingProtocolType from "@microsoft/omnichannel-ic3core/lib/model/FileSharingProtocolType";
@@ -3261,6 +3262,207 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
             expect(chatSDK.AMSClient.getViewStatus).toHaveBeenCalledTimes(1);
             expect(chatSDK.AMSClient.getView).toHaveBeenCalledTimes(1);
+        });
+
+        describe('downloadFileAttachment scan verdict', () => {
+            const metadata = { id: 'file-id', type: 'image/png' };
+            const verdicts: [unknown, string][] = [
+                [{ status: 'malware' }, 'FileScanMalwareDetected'],
+                [{ status: 'in progress' }, 'FileScanInProgress'],
+                [undefined, 'FileScanVerdictMissing'],
+                [{ status: 'unknown' }, 'FileScanVerdictMissing'],
+                [{}, 'FileScanVerdictMissing']
+            ];
+
+            function downloadFixture(scan: unknown) {
+                const sdk = new OmnichannelChatSDK(omnichannelConfig);
+                const blob = new Blob(['image fixture'], { type: 'image/png' });
+                const amsClient = {
+                    getViewStatus: jest.fn().mockResolvedValue({ view_location: 'fixture-view', scan }),
+                    getView: jest.fn().mockResolvedValue(blob)
+                };
+                sdk.isInitialized = true;
+                sdk.liveChatVersion = LiveChatVersion.V2;
+                sdk.chatToken = { chatId: 'fixture-chat' };
+                sdk.isAMSClientAllowed = true;
+                sdk.getAMSClient = jest.fn().mockResolvedValue(amsClient);
+                sdk.scenarioMarker = {
+                    createScope: jest.fn().mockReturnThis(),
+                    startScenario: jest.fn(),
+                    completeScenario: jest.fn(),
+                    failScenario: jest.fn()
+                };
+                return { sdk, amsClient, blob };
+            }
+
+            it('uses the same passed status response to download the typed Blob', async () => {
+                const { sdk, amsClient, blob } = downloadFixture({ status: 'passed' });
+                amsClient.getViewStatus.mockResolvedValueOnce({ view_location: 'passed-view', scan: { status: 'passed' } })
+                    .mockResolvedValue({ view_location: 'later-view', scan: { status: 'malware' } });
+
+                await expect(sdk.downloadFileAttachment(metadata, { requireScanVerdict: true })).resolves.toBe(blob);
+
+                expect(blob.type).toBe('image/png');
+                expect(amsClient.getViewStatus).toHaveBeenCalledTimes(1);
+                expect(amsClient.getView).toHaveBeenCalledWith(metadata, 'passed-view');
+                expect(sdk.scenarioMarker.completeScenario).toHaveBeenCalledTimes(1);
+                expect(sdk.scenarioMarker.failScenario).not.toHaveBeenCalled();
+            });
+
+            it.each([true, false])('retains both overlapping outcomes when the first download succeeds=%p', async (firstSucceeds) => {
+                const { sdk, amsClient, blob } = downloadFixture({ status: 'passed' });
+                sdk.scenarioMarker = new ScenarioMarker(omnichannelConfig);
+                sdk.scenarioMarker.setRuntimeId(sdk.runtimeId);
+                sdk.scenarioMarker.useTelemetry(AriaTelemetry);
+                const info = jest.spyOn(AriaTelemetry, 'info').mockImplementation(() => {});
+                const error = jest.spyOn(AriaTelemetry, 'error').mockImplementation(() => {});
+                let finishStatus!: (response: { view_location: string; scan: { status: string } }) => void;
+                amsClient.getViewStatus
+                    .mockResolvedValueOnce({ view_location: 'first-view', scan: { status: firstSucceeds ? 'passed' : 'malware' } })
+                    .mockImplementationOnce(() => new Promise((resolve) => { finishStatus = resolve; }));
+
+                try {
+                    const first = sdk.downloadFileAttachment(metadata, { requireScanVerdict: true }).catch((failure: unknown) => failure);
+                    const second = sdk.downloadFileAttachment(metadata, { requireScanVerdict: true }).catch((failure: unknown) => failure);
+                    const firstResult = await first;
+                    finishStatus({ view_location: 'second-view', scan: { status: firstSucceeds ? 'malware' : 'passed' } });
+                    const secondResult = await second;
+
+                    expect(firstSucceeds ? firstResult : secondResult).toBe(blob);
+                    expect(firstSucceeds ? secondResult : firstResult).toMatchObject({
+                        message: 'DownloadFileAttachmentFailed',
+                        reason: 'FileScanMalwareDetected'
+                    });
+                    expect(info.mock.calls.filter(([properties]) => properties?.Event === 'DownloadFileAttachmentCompleted')).toHaveLength(1);
+                    expect(error).toHaveBeenCalledTimes(1);
+                    expect(error).toHaveBeenCalledWith(expect.objectContaining({
+                        Event: 'DownloadFileAttachmentFailed',
+                        ChatSDKRuntimeId: sdk.runtimeId,
+                        ChatId: 'fixture-chat',
+                        ExceptionDetails: 'FileScanMalwareDetected'
+                    }), expect.anything());
+                } finally {
+                    info.mockRestore();
+                    error.mockRestore();
+                }
+            });
+
+            it.each(verdicts)('blocks scan %p without fetching file bytes', async (scan, reason) => {
+                const { sdk, amsClient } = downloadFixture(scan);
+
+                const error = await sdk.downloadFileAttachment(metadata, { requireScanVerdict: true }).catch((failure: unknown) => failure);
+
+                expect(error).toBeInstanceOf(Error);
+                expect(error).toMatchObject({
+                    message: 'DownloadFileAttachmentFailed',
+                    reason,
+                    cause: expect.objectContaining({ name: reason })
+                });
+                expect(error.cause).toBeInstanceOf(Error);
+                expect(amsClient.getViewStatus).toHaveBeenCalledTimes(1);
+                expect(amsClient.getView).not.toHaveBeenCalled();
+                expect(sdk.scenarioMarker.failScenario).toHaveBeenCalledTimes(1);
+                expect(sdk.scenarioMarker.failScenario).toHaveBeenCalledWith('DownloadFileAttachment', {
+                    RequestId: sdk.requestId,
+                    ChatId: 'fixture-chat',
+                    ExceptionDetails: reason
+                });
+                expect(sdk.scenarioMarker.completeScenario).not.toHaveBeenCalled();
+            });
+
+            it.each([undefined, false])('keeps live downloads unchanged when requireScanVerdict is %p', async (requireScanVerdict) => {
+                for (const scan of [{ status: 'passed' }, ...verdicts.map(([scan]) => scan)]) {
+                    const { sdk, amsClient, blob } = downloadFixture(scan);
+                    const result = requireScanVerdict === undefined
+                        ? await sdk.downloadFileAttachment(metadata)
+                        : await sdk.downloadFileAttachment(metadata, { requireScanVerdict });
+                    expect(result).toBe(blob);
+                    expect(amsClient.getView).toHaveBeenCalledTimes(1);
+                    expect(sdk.scenarioMarker.failScenario).not.toHaveBeenCalled();
+                }
+            });
+
+            it.each(['getViewStatus', 'getView'] as const)('does not label an ordinary %s failure as a scan failure', async (operation) => {
+                for (const requireScanVerdict of [undefined, false, true]) {
+                    const { sdk, amsClient } = downloadFixture({ status: 'passed' });
+                    amsClient[operation].mockRejectedValue(new Error('network fixture'));
+
+                    const request = requireScanVerdict === undefined
+                        ? sdk.downloadFileAttachment(metadata)
+                        : sdk.downloadFileAttachment(metadata, { requireScanVerdict });
+                    const error = await request.catch((failure: unknown) => failure);
+
+                    expect(error).toBeInstanceOf(Error);
+                    expect(error.message).toBe('DownloadFileAttachmentFailed');
+                    expect(error).not.toHaveProperty('reason');
+                    expect(sdk.scenarioMarker.failScenario).toHaveBeenCalledTimes(1);
+                    expect(sdk.scenarioMarker.failScenario).toHaveBeenCalledWith('DownloadFileAttachment', {
+                        RequestId: sdk.requestId,
+                        ChatId: 'fixture-chat'
+                    });
+                }
+            });
+
+            it('fails closed on V1 when a scan verdict is required', async () => {
+                const { sdk, amsClient, blob } = downloadFixture(undefined);
+                sdk.liveChatVersion = LiveChatVersion.V1;
+                sdk.conversation = { downloadFile: jest.fn().mockResolvedValue(blob) };
+
+                const error = await sdk.downloadFileAttachment(metadata, { requireScanVerdict: true }).catch((failure: unknown) => failure);
+
+                expect(error).toBeInstanceOf(Error);
+                expect(error).toMatchObject({
+                    message: 'DownloadFileAttachmentFailed',
+                    reason: 'FileScanVerdictMissing',
+                    cause: expect.objectContaining({ name: 'FileScanVerdictMissing' })
+                });
+                expect(error.cause).toBeInstanceOf(Error);
+                expect(sdk.conversation.downloadFile).not.toHaveBeenCalled();
+                expect(amsClient.getViewStatus).not.toHaveBeenCalled();
+                expect(amsClient.getView).not.toHaveBeenCalled();
+                expect(sdk.scenarioMarker.failScenario).toHaveBeenCalledTimes(1);
+                expect(sdk.scenarioMarker.failScenario).toHaveBeenCalledWith('DownloadFileAttachment', {
+                    RequestId: sdk.requestId,
+                    ChatId: 'fixture-chat',
+                    ExceptionDetails: 'FileScanVerdictMissing'
+                });
+                expect(sdk.scenarioMarker.completeScenario).not.toHaveBeenCalled();
+            });
+
+            it.each([undefined, false])('keeps V1 failure telemetry unchanged when requireScanVerdict is %p', async (requireScanVerdict) => {
+                const { sdk } = downloadFixture(undefined);
+                sdk.liveChatVersion = LiveChatVersion.V1;
+                sdk.conversation = { downloadFile: jest.fn().mockRejectedValue(new Error('network fixture')) };
+                const request = requireScanVerdict === undefined
+                    ? sdk.downloadFileAttachment(metadata)
+                    : sdk.downloadFileAttachment(metadata, { requireScanVerdict });
+
+                const error = await request.catch((failure: unknown) => failure);
+
+                expect(error).toBeInstanceOf(Error);
+                expect(error.message).toBe('DownloadFileAttachmentFailed');
+                expect(error).not.toHaveProperty('reason');
+                expect(sdk.scenarioMarker.failScenario).toHaveBeenCalledTimes(1);
+                expect(sdk.scenarioMarker.failScenario).toHaveBeenCalledWith('DownloadFileAttachment', {
+                    RequestId: sdk.requestId,
+                    ChatId: 'fixture-chat'
+                });
+            });
+
+            it.each([undefined, false])('keeps V1 downloads unchanged when requireScanVerdict is %p', async (requireScanVerdict) => {
+                const { sdk, blob } = downloadFixture(undefined);
+                sdk.liveChatVersion = LiveChatVersion.V1;
+                sdk.conversation = { downloadFile: jest.fn().mockResolvedValue(blob) };
+
+                const result = requireScanVerdict === undefined
+                    ? await sdk.downloadFileAttachment(metadata)
+                    : await sdk.downloadFileAttachment(metadata, { requireScanVerdict });
+
+                expect(result).toBe(blob);
+                expect(sdk.conversation.downloadFile).toHaveBeenCalledWith(metadata);
+                expect(sdk.scenarioMarker.completeScenario).toHaveBeenCalledTimes(1);
+                expect(sdk.scenarioMarker.failScenario).not.toHaveBeenCalled();
+            });
         });
 
         it('ChatSDK.emailLiveChatTranscript() should call OCClient.emailTranscript()', async () => {
