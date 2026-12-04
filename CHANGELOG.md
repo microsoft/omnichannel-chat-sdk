@@ -13,7 +13,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- Use the team-owned regional AMS CDN path for supported widget snippet hosts when the AMS client supports versioned regional iframes.
+- Prepare the team-owned regional AMS CDN path for supported widget snippet hosts when the AMS client supports versioned regional iframes; the current AMS 0.2.0 pin does not enable it.
 - `getUnreadMessageCount` now requires initialization and returns a typed result with optional `hasActiveConversation`. Hosts that match error names must update their handlers. Calls before initialization change from `UnreadMessageCountRetrievalFailure` to `UninitializedChatSDK`. HTTP 401/403 changes from `UnreadMessageCountRetrievalFailure` to `AuthenticationFailure`. HTTP 404 with `Unsupported` changes from `InvalidConversation` to `FeatureDisabled`. Other failures keep their previous names.
 - `sendMessage` failures no longer copy raw error text into `exceptionDetails.errorObject` or the `SendMessages` and ACS `SendMessage` failure telemetry. Both failure events report validated status in `HttpStatus` (`"None"` when unavailable), without logging transport codes, payloads or headers.
 

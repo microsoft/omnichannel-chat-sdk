@@ -13,6 +13,11 @@ jest.mock("@microsoft/omnichannel-amsclient/lib/FramedClient", () => ({
 describe("AMSClientUtils", () => {
     const { location } = window;
 
+    afterEach((): void => {
+        Reflect.set(AMSFramedClient, "supportsRegionalVersionedIframe", false);
+        jest.restoreAllMocks();
+    });
+
     afterAll((): void => {
         (window as any).location = location;
     });
@@ -99,7 +104,6 @@ describe("AMSClientUtils", () => {
             const regionBasedUrl = retrieveRegionBasedUrl(widgetSnippetBaseUrl);
             expect(regionBasedUrl).toBe(`${widgetSnippetBaseUrl}/livechatwidget/amsclient`);
         }
-        Reflect.set(AMSFramedClient, "supportsRegionalVersionedIframe", false);
     });
 
     it("retrieveRegionBasedUrl() should return '' if widget snippet base url is not supported", () => {
@@ -123,8 +127,6 @@ describe("AMSClientUtils", () => {
             const regionBasedUrl = retrieveRegionBasedUrl(url);
             expect(regionBasedUrl).toBe(`${url}/livechatwidget/amsclient`);
         }
-        Reflect.set(AMSFramedClient, "supportsRegionalVersionedIframe", false);
-        jest.restoreAllMocks();
     });
 
     it("keeps the fallback for the installed AMS client without regional version support", () => {
