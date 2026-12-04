@@ -1,4 +1,5 @@
 import { isBrowser } from "./platform";
+import * as AMSFramedClient from "@microsoft/omnichannel-amsclient/lib/FramedClient";
 
 export const whitelistedUrls = [
     "https://oc-cdn-ppe2.azureedge.net",
@@ -36,12 +37,6 @@ export const regionBasedSupportedUrls = [
     "https://ocprodocprodnamgs.blob.core.usgovcloudapi.net"
 ];
 
-export const regionBasedUrlSupportedVersions = [
-    "0.1.8",
-    "0.1.9",
-    "0.1.10"
-];
-
 export const isUrlWhitelisted = (url: string) => {
     return whitelistedUrls.includes(url);
 };
@@ -59,16 +54,11 @@ export const isRegionBasedUrlSupported = (widgetSnippetBaseUrl: string) => {
     return regionBasedSupportedUrls.includes(widgetSnippetBaseUrl);
 }
 
-export const isRegionBasedUrlVersionSupported = () => {
-    const version = require('@microsoft/omnichannel-amsclient/package.json').version
-    return regionBasedUrlSupportedVersions.includes(version);
-}
-
 export const retrieveRegionBasedUrl = (widgetSnippetBaseUrl: string) => {
     const isUrlSupported = isRegionBasedUrlSupported(widgetSnippetBaseUrl);
-    const isVersionSupported = isRegionBasedUrlVersionSupported();
-    if (isBrowser() && widgetSnippetBaseUrl && isUrlSupported && isVersionSupported) {
-        const regionBasedUrl = `${widgetSnippetBaseUrl}/livechatwidget/v2scripts/ams`;
+    if (isBrowser() && widgetSnippetBaseUrl && isUrlSupported &&
+        Reflect.get(AMSFramedClient, "supportsRegionalVersionedIframe") === true) {
+        const regionBasedUrl = `${widgetSnippetBaseUrl}/livechatwidget/amsclient`;
         return regionBasedUrl;
     }
 
