@@ -437,7 +437,7 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             await jest.advanceTimersByTimeAsync(5000);
             await handled;
 
-            return { chatSDK, onAgentEndSession, getLWIDetails };
+            return { chatSDK, onAgentEndSession, getLWIDetails, onThreadUpdate: handlers.onThreadUpdate };
         };
 
         const flushPromises = async () => {
@@ -478,6 +478,58 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             }
             expect(chatSDK["pendingAgentEndCheck"]).toBeNull();
             expect(chatSDK.scenarioMarker.singleRecord).toHaveBeenCalledWith(TelemetryEvent.PendingAgentEndCheckSettled, expect.objectContaining({ Outcome: expectedCallbacks ? 'Closed' : 'Active' }));
+        });
+
+        it.each([false, true])('should settle a reconciliation 404 only for the current chat (replaced: %s)', async (replaceChat) => {
+            const token = createJwt(3600);
+            const getAuthToken = jest.fn().mockResolvedValue(token);
+            const { chatSDK, onAgentEndSession, getLWIDetails } = await setupAgentEnd(getAuthToken, token);
+            let failLookup: () => void = () => undefined;
+            getLWIDetails.mockImplementationOnce(() => new Promise((_resolve, reject) => {
+                failLookup = () => reject({ response: { status: 404 } });
+            }));
+
+            getAuthToken.mockResolvedValue(createJwt(7200));
+            await chatSDK["ensureFreshAuthToken"]("Test", true);
+            await flushPromises();
+            expect(getLWIDetails).toHaveBeenCalledTimes(4);
+            const reconciliation = chatSDK["pendingAgentEndReconcilePromise"];
+            if (replaceChat) {
+                chatSDK["releaseEndedChat"]();
+                chatSDK["chatToken"] = { chatId: 'replacement-chat' };
+            }
+            failLookup();
+            await reconciliation;
+
+            expect(onAgentEndSession).toHaveBeenCalledTimes(replaceChat ? 0 : 1);
+            expect(chatSDK.stopPolling).toHaveBeenCalledTimes(replaceChat ? 0 : 1);
+            expect(chatSDK["pendingAgentEndCheck"]).toBeNull();
+        });
+
+        it.each(['current', 'released', 'replaced'] as const)('should make one bounded follow-up after transient lookup exhaustion (%s)', async (session) => {
+            const token = createJwt(3600);
+            const { chatSDK, onAgentEndSession, getLWIDetails } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, undefined, { response: { status: 503 } });
+            expect(getLWIDetails).toHaveBeenCalledTimes(3);
+            if (session !== 'current') {
+                chatSDK["releaseEndedChat"]();
+                if (session === 'replaced') {
+                    chatSDK["chatToken"] = { chatId: 'replacement-chat' };
+                }
+            }
+            getLWIDetails.mockResolvedValue({ State: 'Closed', ConversationId: 'conversation-id' });
+            await jest.advanceTimersByTimeAsync(10000);
+            expect(getLWIDetails).toHaveBeenCalledTimes(session === 'current' ? 4 : 3);
+            expect(onAgentEndSession).toHaveBeenCalledTimes(session === 'current' ? 1 : 0);
+        });
+
+        it('should stop after one follow-up batch if the outage persists', async () => {
+            const token = createJwt(3600);
+            const { chatSDK, onAgentEndSession, getLWIDetails } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, undefined, new Error('network'));
+            await jest.advanceTimersByTimeAsync(30000);
+            expect(getLWIDetails).toHaveBeenCalledTimes(6);
+            expect(onAgentEndSession).not.toHaveBeenCalled();
+            expect(chatSDK.scenarioMarker.singleRecord).toHaveBeenCalledWith(TelemetryEvent.ConversationDetailsLookupFailed, expect.objectContaining({ Attempt: '3', IsFinalAttempt: 'true', IsFollowUp: 'false' }));
+            expect(chatSDK.scenarioMarker.singleRecord).toHaveBeenCalledWith(TelemetryEvent.ConversationDetailsLookupFailed, expect.objectContaining({ Attempt: '3', IsFinalAttempt: 'true', IsFollowUp: 'true' }));
         });
 
         it('should settle the pending check on the next successful host status lookup and fire only once', async () => {
@@ -559,13 +611,112 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             expect(onAgentEndSession).toHaveBeenCalledTimes(1);
         });
 
-        it('should end the chat as before when lookups fail for a reason other than an expired sign-in', async () => {
+        it.each([
+            [undefined, { response: { status: 503 } }],
+            [undefined, new Error('network')],
+            [{ disable: true }, { response: { status: 503 } }],
+            [{ disable: true }, new Error('network')]
+        ])('should keep the chat and polling after a failed lookup (preflight %j, error %j)', async (authTokenPreflight, error) => {
             const token = createJwt(3600);
-            const { chatSDK, onAgentEndSession, getLWIDetails } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, undefined, { response: { status: 503 } });
+            const { chatSDK, onAgentEndSession, getLWIDetails, onThreadUpdate } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, authTokenPreflight, error);
 
             expect(getLWIDetails).toHaveBeenCalledTimes(3);
-            expect(onAgentEndSession).toHaveBeenCalledTimes(1);
+            expect(onAgentEndSession).not.toHaveBeenCalled();
+            expect(chatSDK.stopPolling).not.toHaveBeenCalled();
             expect(chatSDK["pendingAgentEndCheck"]).toBeNull();
+
+            getLWIDetails.mockResolvedValue({ State: 'Active', ConversationId: 'conversation-id' });
+            const activeCheck = onThreadUpdate(agentLeftEvent);
+            await jest.advanceTimersByTimeAsync(5000);
+            await activeCheck;
+            expect(onAgentEndSession).not.toHaveBeenCalled();
+            expect(chatSDK.stopPolling).not.toHaveBeenCalled();
+
+            getLWIDetails.mockResolvedValue({ State: 'Closed', ConversationId: 'conversation-id' });
+            await onThreadUpdate(agentLeftEvent);
+            await onThreadUpdate(agentLeftEvent);
+
+            expect(onAgentEndSession).toHaveBeenCalledTimes(1);
+            expect(chatSDK.stopPolling).toHaveBeenCalledTimes(1);
+        });
+
+        it.each([undefined, { disable: true }])('should end the chat once on HTTP 404 (preflight %j)', async (authTokenPreflight) => {
+            const token = createJwt(3600);
+            const { chatSDK, onAgentEndSession, onThreadUpdate } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, authTokenPreflight, { response: { status: 404 } });
+
+            await onThreadUpdate(agentLeftEvent);
+
+            expect(onAgentEndSession).toHaveBeenCalledTimes(1);
+            expect(chatSDK.stopPolling).toHaveBeenCalledTimes(1);
+        });
+
+        it('should not treat missing state in a successful lookup as a confirmed chat end', async () => {
+            const token = createJwt(3600);
+            const { chatSDK, onAgentEndSession, getLWIDetails, onThreadUpdate } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, undefined, { response: { status: 503 } });
+            getLWIDetails.mockResolvedValue({});
+
+            const handled = onThreadUpdate(agentLeftEvent);
+            await jest.advanceTimersByTimeAsync(5000);
+            await handled;
+
+            expect(onAgentEndSession).not.toHaveBeenCalled();
+            expect(chatSDK.stopPolling).not.toHaveBeenCalled();
+        });
+
+        it.each([
+            ['ending', { response: { status: 503 } }],
+            ['ending', new Error('network')],
+            ['replaced', { response: { status: 503 } }],
+            ['replaced', new Error('network')]
+        ])('should cancel a failed-lookup retry when the chat is %s (%j)', async (transition, error) => {
+            const token = createJwt(3600);
+            const { chatSDK, onAgentEndSession, getLWIDetails, onThreadUpdate } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, undefined, error);
+            getLWIDetails.mockClear();
+            getLWIDetails.mockRejectedValueOnce(error).mockResolvedValue({ State: 'Closed' });
+
+            const handled = onThreadUpdate(agentLeftEvent);
+            await jest.advanceTimersByTimeAsync(0);
+            expect(getLWIDetails).toHaveBeenCalledTimes(1);
+            if (transition === 'ending') {
+                chatSDK["isEndingChat"] = true;
+            } else {
+                chatSDK["releaseEndedChat"]();
+                chatSDK["chatToken"] = { chatId: 'new-chat-id' };
+            }
+            await jest.advanceTimersByTimeAsync(5000);
+            await handled;
+
+            expect(onAgentEndSession).not.toHaveBeenCalled();
+            expect(chatSDK.stopPolling).not.toHaveBeenCalled();
+            expect(getLWIDetails).toHaveBeenCalledTimes(1);
+        });
+
+        it.each([
+            ['ending', 'Closed'],
+            ['ending', '404'],
+            ['replaced', 'Closed'],
+            ['replaced', '404']
+        ])('should ignore a late %s-chat terminal lookup (%s)', async (transition, outcome) => {
+            const token = createJwt(3600);
+            const { chatSDK, onAgentEndSession, getLWIDetails, onThreadUpdate } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, undefined, new Error('network'));
+            let finishLookup: () => void = () => undefined;
+            getLWIDetails.mockImplementationOnce(() => new Promise((resolve, reject) => {
+                finishLookup = () => outcome === '404' ? reject({ response: { status: 404 } }) : resolve({ State: 'Closed' });
+            }));
+
+            const handled = onThreadUpdate(agentLeftEvent);
+            await jest.advanceTimersByTimeAsync(0);
+            if (transition === 'ending') {
+                chatSDK["isEndingChat"] = true;
+            } else {
+                chatSDK["releaseEndedChat"]();
+                chatSDK["chatToken"] = { chatId: 'new-chat-id' };
+            }
+            finishLookup();
+            await handled;
+
+            expect(onAgentEndSession).not.toHaveBeenCalled();
+            expect(chatSDK.stopPolling).not.toHaveBeenCalled();
         });
 
         it('should not let an Active read that started before the check clear it', async () => {
@@ -611,7 +762,7 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             expect(chatSDK["deferredAgentEndSession"]).toBeNull();
         });
 
-        const agentLeavesDuringEndChat = async (closeOutcome: 'retryable' | 'success', state = 'Closed') => {
+        const agentLeavesDuringEndChat = async (closeOutcome: 'retryable' | 'success', state = 'Closed', lookupTiming: 'during-close' | 'retry-delay' | 'late-response' | 'final-failure' = 'during-close') => {
             const chatSDK = await createChatSDK({ getAuthToken: jest.fn().mockResolvedValue(createJwt(3600)), token: createJwt(3600), authTokenPreflight: { retainSessionOnRetryableCloseFailure: true } });
             chatSDK["chatToken"] = { chatId: 'chat-id' };
             const handlers: { onThreadUpdate: any } = { onThreadUpdate: null };
@@ -623,6 +774,27 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             const onAgentEndSession = jest.fn();
             await chatSDK.onAgentEndSession(onAgentEndSession);
             const getLWIDetails = jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: state, ConversationId: 'conversation-id' });
+            let finishLookup: () => void = () => undefined;
+            let pendingCheck: Promise<void> | undefined;
+            if (lookupTiming === 'retry-delay') {
+                getLWIDetails.mockRejectedValueOnce({ response: { status: 503 } });
+                pendingCheck = handlers.onThreadUpdate(agentLeftEvent);
+                await jest.advanceTimersByTimeAsync(0);
+            } else if (lookupTiming === 'final-failure') {
+                getLWIDetails.mockRejectedValueOnce({ response: { status: 503 } }).mockRejectedValueOnce({ response: { status: 503 } });
+                getLWIDetails.mockImplementationOnce(() => new Promise((_resolve, reject) => {
+                    finishLookup = () => reject({ response: { status: 503 } });
+                }));
+                pendingCheck = handlers.onThreadUpdate(agentLeftEvent);
+                await jest.advanceTimersByTimeAsync(4000);
+                expect(getLWIDetails).toHaveBeenCalledTimes(3);
+            } else if (lookupTiming === 'late-response') {
+                getLWIDetails.mockImplementationOnce(() => new Promise(resolve => {
+                    finishLookup = () => resolve({ State: state, ConversationId: 'conversation-id' });
+                }));
+                pendingCheck = handlers.onThreadUpdate(agentLeftEvent);
+                await jest.advanceTimersByTimeAsync(0);
+            }
             let finishClose: () => void = () => undefined;
             jest.spyOn(chatSDK.OCClient, 'sessionClose').mockImplementation(() => new Promise<void>((resolve, reject) => {
                 finishClose = () => closeOutcome === 'success' ? resolve() : reject(Object.assign(new Error('HTTP 503'), { response: { status: 503 } }));
@@ -632,8 +804,15 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             await flushPromises();
             expect(chatSDK["isEndingChat"]).toBe(true);
 
-            await handlers.onThreadUpdate(agentLeftEvent);
-            expect(getLWIDetails).not.toHaveBeenCalled();
+            if (lookupTiming === 'during-close') {
+                await handlers.onThreadUpdate(agentLeftEvent);
+                expect(getLWIDetails).not.toHaveBeenCalled();
+            } else {
+                finishLookup();
+                await jest.advanceTimersByTimeAsync(5000);
+                await pendingCheck;
+                expect(onAgentEndSession).not.toHaveBeenCalled();
+            }
 
             finishClose();
             const result = await endChatResult;
@@ -824,6 +1003,34 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             expect(onAgentEndSession).toHaveBeenCalledWith(agentLeftEvent);
         });
 
+        it.each(['retry-delay', 'late-response'] as const)('should recheck %s after endChat keeps the same session', async (lookupTiming) => {
+            const { chatSDK, onAgentEndSession, getLWIDetails, result } = await agentLeavesDuringEndChat('retryable', 'Closed', lookupTiming);
+
+            expect(result).toBe(ChatSDKErrorName.ConversationClosureRetryable);
+            expect(getLWIDetails).toHaveBeenCalledTimes(2);
+            expect(onAgentEndSession).toHaveBeenCalledTimes(1);
+            expect(chatSDK.stopPolling).toHaveBeenCalledTimes(1);
+        });
+
+        it.each(['retry-delay', 'late-response'] as const)('should discard %s after endChat releases the session', async (lookupTiming) => {
+            const { chatSDK, onAgentEndSession, getLWIDetails, result } = await agentLeavesDuringEndChat('success', 'Closed', lookupTiming);
+
+            expect(result).toBe('resolved');
+            expect(getLWIDetails).toHaveBeenCalledTimes(1);
+            expect(onAgentEndSession).not.toHaveBeenCalled();
+            expect(chatSDK["deferredAgentEndSession"]).toBeNull();
+        });
+
+        it.each(['retryable', 'success'] as const)('should recheck a final lookup failure only if endChat retains the session (%s)', async (closeOutcome) => {
+            const { chatSDK, onAgentEndSession, getLWIDetails, result } = await agentLeavesDuringEndChat(closeOutcome, 'Closed', 'final-failure');
+            const retained = closeOutcome === 'retryable';
+
+            expect(result).toBe(retained ? ChatSDKErrorName.ConversationClosureRetryable : 'resolved');
+            expect(getLWIDetails).toHaveBeenCalledTimes(retained ? 4 : 3);
+            expect(onAgentEndSession).toHaveBeenCalledTimes(retained ? 1 : 0);
+            expect(chatSDK["deferredAgentEndSession"]).toBeNull();
+        });
+
         it('should give up after a bounded number of reconcile attempts', async () => {
             const token = createJwt(3600);
             const getAuthToken = jest.fn().mockResolvedValue(token);
@@ -847,7 +1054,7 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             chatSDK["chatToken"] = { chatId: 'chat-id' };
             const handlers: { onThreadUpdate: any } = { onThreadUpdate: null };
             chatSDK.conversation = { registerOnThreadUpdate: jest.fn((handler: any) => { handlers.onThreadUpdate = handler; }) };
-            jest.spyOn(chatSDK, 'getConversationDetails').mockRejectedValue(new Error('network'));
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockRejectedValue(new Error('network'));
             await chatSDK.onAgentEndSession(jest.fn());
 
             const handled = handlers.onThreadUpdate(agentLeftEvent);
@@ -866,6 +1073,20 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
         };
 
         const sentTokens = (mock: jest.Mock) => mock.mock.calls.map((call: any[]) => call[1].authenticatedUserToken);
+
+        it.each([
+            [{ response: { status: 503 } }, ChatSDKErrorName.ConversationDetailsRetrievalFailure],
+            [new Error('network'), ChatSDKErrorName.ConversationDetailsRetrievalFailure],
+            [{ response: { status: 404 } }, ChatSDKErrorName.InvalidConversation]
+        ])('should distinguish restored-context lookup failures from missing conversations (%j)', async (error, expectedError) => {
+            const chatSDK = await createChatSDK();
+            mockStartChatDependencies(chatSDK);
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockRejectedValue(error);
+
+            await expect(chatSDK.startChat({
+                liveChatContext: { requestId: 'request-id', chatToken: { chatId: 'chat-id' } }
+            })).rejects.toMatchObject({ message: expectedError });
+        });
 
         it('should refresh and retry createConversation once after a 401', async () => {
             const staleToken = createJwt(3600);

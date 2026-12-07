@@ -823,7 +823,7 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
                 }
             }));
 
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue(Promise.resolve({ state: 'state' }));
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: 'Active' });
             jest.spyOn(chatSDK.OCClient, 'sessionInit').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.OCClient, 'validateAuthChatRecord').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
@@ -867,7 +867,7 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
                 }
             }));
 
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue(Promise.resolve({ state: 'state' }));
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: 'Active' });
             jest.spyOn(chatSDK.OCClient, 'sessionInit').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.OCClient, 'validateAuthChatRecord').mockResolvedValue(Promise.reject());
             jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
@@ -1316,7 +1316,7 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
                 RegionGtms: '{}'
             }));
 
-            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue(Promise.reject());
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockRejectedValue({ response: { status: 404 } });
 
             const liveChatContext = {
                 chatToken: {

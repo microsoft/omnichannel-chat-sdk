@@ -777,7 +777,25 @@ class OmnichannelChatSDK {
             this.sessionId = optionalParams.liveChatContext.sessionId || null;
 
             // Validate conversation
-            const conversationDetails = await this.getConversationDetails();
+            let conversationDetails: LiveWorkItemDetails;
+            try {
+                conversationDetails = await this.fetchConversationDetails({}, true);
+            } catch (error) {
+                if (error instanceof ChatSDKError && error.message === ChatSDKErrorName.AuthContactIdNotFoundFailure) {
+                    throw error;
+                }
+
+                const telemetryData = {
+                    RequestId: this.requestId,
+                    ChatId: this.chatToken.chatId as string,
+                };
+                const statusCode = (error as { response?: { status?: number } })?.response?.status;
+                exceptionThrowers.throwChatSDKError(
+                    statusCode === 404 ? ChatSDKErrorName.InvalidConversation : ChatSDKErrorName.ConversationDetailsRetrievalFailure,
+                    error, this.scenarioMarker, TelemetryEvent.StartChat, telemetryData
+                );
+                return;
+            }
             if (Object.keys(conversationDetails).length === 0) {
                 const telemetryData = {
                     RequestId: this.requestId,
@@ -2062,7 +2080,12 @@ class OmnichannelChatSDK {
         pendingCheck.reconcileAttempts++;
         this.pendingAgentEndReconcilePromise = Promise.resolve()
             .then(() => this.fetchConversationDetails({}, true))
-            .then(() => undefined, () => undefined)
+            .then(() => undefined, error => {
+                if (error?.response?.status === 404 && this.pendingAgentEndCheck === pendingCheck
+                    && this.isPendingAgentEndCheckFor(this.requestId, this.chatToken?.chatId)) {
+                    pendingCheck.settle(LiveWorkItemState.Closed);
+                }
+            })
             .finally(() => {
                 this.pendingAgentEndReconcilePromise = null;
             });
@@ -2672,14 +2695,14 @@ class OmnichannelChatSDK {
         }
         try {
             let agentEndSessionFired = false;
-            const checkAgentEndSession = async (event: ParticipantsRemovedEvent): Promise<void> => {
+            const checkAgentEndSession = async (event: ParticipantsRemovedEvent, allowFollowUp = true): Promise<void> => {
                 if (agentEndSessionFired) {
                     return;
                 }
 
                 if (this.isEndingChat) {
                     // Re-check only if endChat() keeps this session; a torn-down session drops it.
-                    this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
+                    this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
                     return;
                 }
 
@@ -2691,29 +2714,44 @@ class OmnichannelChatSDK {
                 // Retry: the backend conversation state may lag behind the ACS participantsRemoved event
                 const maxRetries = 3;
                 const retryDelayMs = 2000;
-                const treatLookupFailureAsNonTerminal = this.isAuthTokenPreflightEnabled();
+                const followUpDelayMs = 10000;
                 for (let attempt = 1; attempt <= maxRetries; attempt++) {
+                    if (isSessionReleased()) {
+                        return;
+                    }
+                    if (this.isEndingChat && chatId === this.chatToken?.chatId) {
+                        this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
+                    }
+                    if (this.isEndingChat || requestId !== this.requestId) {
+                        return;
+                    }
+
                     let liveWorkItemDetails;
                     try {
-                        liveWorkItemDetails = treatLookupFailureAsNonTerminal
-                            ? await this.fetchConversationDetails({}, true)
-                            : await this.getConversationDetails();
+                        liveWorkItemDetails = await this.fetchConversationDetails({}, true);
                     } catch (error) {
                         if (isSessionReleased()) {
                             return;
                         }
 
-                        if (treatLookupFailureAsNonTerminal) {
-                            this.scenarioMarker.singleRecord(TelemetryEvent.ConversationDetailsLookupFailed, {
-                                RequestId: this.requestId,
-                                ChatId: this.chatToken?.chatId as string,
-                                Attempt: String(attempt),
-                                StatusCode: String((error as { response?: { status?: number } })?.response?.status ?? ""),
-                                IsFinalAttempt: String(attempt >= maxRetries)
-                            });
+                        const statusCode = (error as { response?: { status?: number } })?.response?.status;
+                        this.scenarioMarker.singleRecord(TelemetryEvent.ConversationDetailsLookupFailed, {
+                            RequestId: this.requestId,
+                            ChatId: this.chatToken?.chatId as string,
+                            Attempt: String(attempt),
+                            StatusCode: String(statusCode ?? ""),
+                            IsFinalAttempt: String(attempt >= maxRetries),
+                            IsFollowUp: String(!allowFollowUp)
+                        });
+
+                        if (this.isEndingChat && chatId === this.chatToken?.chatId) {
+                            this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
+                        }
+                        if (this.isEndingChat || requestId !== this.requestId) {
+                            return;
                         }
 
-                        if (attempt < maxRetries) {
+                        if (statusCode !== 404 && attempt < maxRetries) {
                             await new Promise(resolve => setTimeout(resolve, retryDelayMs));
 
                             if (isSessionReleased()) {
@@ -2721,21 +2759,14 @@ class OmnichannelChatSDK {
                             }
 
                             if (this.isEndingChat) {
-                                this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
+                                this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
                                 return;
                             }
                             continue;
                         }
 
-                        if (!treatLookupFailureAsNonTerminal) {
-                            return;
-                        }
-
-                        // Only an expired sign-in leaves the result unknown; keep checking until the token is renewed.
-                        if (isUnauthorizedError(error)) {
-                            if (this.isEndingChat) {
-                                this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
-                            } else if (requestId === this.requestId) {
+                        if (isUnauthorizedError(error) && this.isAuthTokenPreflightEnabled()) {
+                            if (!this.isEndingChat && requestId === this.requestId) {
                                 this.retainPendingAgentEndCheck(requestId, () => {
                                     if (agentEndSessionFired || this.isEndingChat || isSessionReleased()) {
                                         return;
@@ -2748,19 +2779,32 @@ class OmnichannelChatSDK {
                             return;
                         }
 
-                        if (error instanceof ChatSDKError && error.message === ChatSDKErrorName.AuthContactIdNotFoundFailure) {
+                        if (statusCode !== 404) {
+                            if (allowFollowUp && (statusCode === undefined || statusCode === 408 || statusCode === 429 || statusCode >= 500)) {
+                                setTimeout(() => {
+                                    if (!isSessionReleased() && requestId === this.requestId && !agentEndSessionFired) {
+                                        void checkAgentEndSession(event, false);
+                                    }
+                                }, followUpDelayMs);
+                            }
                             return;
                         }
 
-                        // Other failures end the chat, as before.
-                        liveWorkItemDetails = {} as LiveWorkItemDetails;
+                        liveWorkItemDetails = { state: LiveWorkItemState.Closed };
                     }
 
                     if (isSessionReleased()) {
                         return;
                     }
 
-                    if (Object.keys(liveWorkItemDetails).length === 0 || liveWorkItemDetails.state == LiveWorkItemState.WrapUp || liveWorkItemDetails.state == LiveWorkItemState.Closed) {
+                    if (this.isEndingChat && chatId === this.chatToken?.chatId) {
+                        this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
+                    }
+                    if (this.isEndingChat || requestId !== this.requestId) {
+                        return;
+                    }
+
+                    if (liveWorkItemDetails.state == LiveWorkItemState.WrapUp || liveWorkItemDetails.state == LiveWorkItemState.Closed) {
                         if (agentEndSessionFired) {
                             return;
                         }
@@ -2778,7 +2822,7 @@ class OmnichannelChatSDK {
                         }
 
                         if (this.isEndingChat) {
-                            this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
+                            this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
                             return;
                         }
                     }
