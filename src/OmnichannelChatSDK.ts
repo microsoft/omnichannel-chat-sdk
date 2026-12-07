@@ -2693,14 +2693,14 @@ class OmnichannelChatSDK {
         }
         try {
             let agentEndSessionFired = false;
-            const checkAgentEndSession = async (event: ParticipantsRemovedEvent): Promise<void> => {
+            const checkAgentEndSession = async (event: ParticipantsRemovedEvent, allowFollowUp = true): Promise<void> => {
                 if (agentEndSessionFired) {
                     return;
                 }
 
                 if (this.isEndingChat) {
                     // Re-check only if endChat() keeps this session; a torn-down session drops it.
-                    this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
+                    this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
                     return;
                 }
 
@@ -2717,7 +2717,7 @@ class OmnichannelChatSDK {
                         return;
                     }
                     if (this.isEndingChat && chatId === this.chatToken?.chatId) {
-                        this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
+                        this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
                     }
                     if (this.isEndingChat || requestId !== this.requestId) {
                         return;
@@ -2741,7 +2741,7 @@ class OmnichannelChatSDK {
                         });
 
                         if (this.isEndingChat && chatId === this.chatToken?.chatId) {
-                            this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
+                            this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
                         }
                         if (this.isEndingChat || requestId !== this.requestId) {
                             return;
@@ -2755,7 +2755,7 @@ class OmnichannelChatSDK {
                             }
 
                             if (this.isEndingChat) {
-                                this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
+                                this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
                                 return;
                             }
                             continue;
@@ -2776,6 +2776,13 @@ class OmnichannelChatSDK {
                         }
 
                         if (statusCode !== 404) {
+                            if (allowFollowUp && (statusCode === undefined || statusCode === 408 || statusCode === 429 || statusCode >= 500)) {
+                                setTimeout(() => {
+                                    if (!isSessionReleased() && requestId === this.requestId && !agentEndSessionFired) {
+                                        void checkAgentEndSession(event, false);
+                                    }
+                                }, 10000);
+                            }
                             return;
                         }
 
@@ -2787,7 +2794,7 @@ class OmnichannelChatSDK {
                     }
 
                     if (this.isEndingChat && chatId === this.chatToken?.chatId) {
-                        this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
+                        this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
                     }
                     if (this.isEndingChat || requestId !== this.requestId) {
                         return;
@@ -2811,7 +2818,7 @@ class OmnichannelChatSDK {
                         }
 
                         if (this.isEndingChat) {
-                            this.deferAgentEndRecheck(() => { void checkAgentEndSession(event); });
+                            this.deferAgentEndRecheck(() => { void checkAgentEndSession(event, allowFollowUp); });
                             return;
                         }
                     }

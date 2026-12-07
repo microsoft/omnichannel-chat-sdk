@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- After exhausted transient agent-end lookups, make one additional check batch after 10 seconds. Released or replaced sessions discard it.
 - Preserve valid `errorCode` when `code` is malformed, and recognize `retry-after-ms` alongside `x-ms-retry-after-ms` and `Retry-After` on send failures.
 - Retain renewed ACS chat tokens regardless of their expiry relative to the previous token.
 - When `startChat` cleans up after a conversation join failure, the session is now always released, even if the cleanup close fails with `AuthenticationExpired` or `ConversationClosureRetryable`. Previously a 401 during this cleanup with `retainSessionOnAuthExpired` kept the failed session's request id and chat token.

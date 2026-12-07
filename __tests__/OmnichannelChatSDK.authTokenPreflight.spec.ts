@@ -506,6 +506,30 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             expect(chatSDK["pendingAgentEndCheck"]).toBeNull();
         });
 
+        it.each(['current', 'released', 'replaced'] as const)('should make one bounded follow-up after transient lookup exhaustion (%s)', async (session) => {
+            const token = createJwt(3600);
+            const { chatSDK, onAgentEndSession, getLWIDetails } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, undefined, { response: { status: 503 } });
+            expect(getLWIDetails).toHaveBeenCalledTimes(3);
+            if (session !== 'current') {
+                chatSDK["releaseEndedChat"]();
+                if (session === 'replaced') {
+                    chatSDK["chatToken"] = { chatId: 'replacement-chat' };
+                }
+            }
+            getLWIDetails.mockResolvedValue({ State: 'Closed', ConversationId: 'conversation-id' });
+            await jest.advanceTimersByTimeAsync(10000);
+            expect(getLWIDetails).toHaveBeenCalledTimes(session === 'current' ? 4 : 3);
+            expect(onAgentEndSession).toHaveBeenCalledTimes(session === 'current' ? 1 : 0);
+        });
+
+        it('should stop after one follow-up batch if the outage persists', async () => {
+            const token = createJwt(3600);
+            const { onAgentEndSession, getLWIDetails } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, undefined, new Error('network'));
+            await jest.advanceTimersByTimeAsync(30000);
+            expect(getLWIDetails).toHaveBeenCalledTimes(6);
+            expect(onAgentEndSession).not.toHaveBeenCalled();
+        });
+
         it('should settle the pending check on the next successful host status lookup and fire only once', async () => {
             const token = createJwt(3600);
             const { chatSDK, onAgentEndSession, getLWIDetails } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token);
