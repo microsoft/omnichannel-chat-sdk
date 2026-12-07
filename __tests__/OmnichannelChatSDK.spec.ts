@@ -909,7 +909,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 }
             }));
 
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue(Promise.resolve({state: 'state'}));
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: 'Active' });
             jest.spyOn(chatSDK.OCClient, 'sessionInit').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.OCClient, 'createConversation').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.OCClient, 'validateAuthChatRecord').mockResolvedValue(Promise.resolve());
@@ -948,7 +948,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 }
             }));
 
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue(Promise.resolve({state: 'state'}));
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: 'Active' });
             jest.spyOn(chatSDK.OCClient, 'sessionInit').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.OCClient, 'validateAuthChatRecord').mockResolvedValue(Promise.reject());
             jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
@@ -1716,7 +1716,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 RegionGtms: '{}'
             }));
 
-            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue(Promise.reject());
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockRejectedValue({ response: { status: 404 } });
 
             const liveChatContext = {
                 chatToken: {
@@ -4354,7 +4354,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(handlers.captured).not.toBeNull();
 
             // Mock getConversationDetails to return Closed state (as it would after sessionClose)
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue({ state: "Closed" });
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: "Closed" });
 
             // Customer ends chat — disconnect() fires the captured handler while isEndingChat is true
             await chatSDK.endChat();
@@ -4391,7 +4391,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(handlers.captured).not.toBeNull();
 
             // Mock getConversationDetails to return WrapUp state (agent-initiated close)
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue({ state: "WrapUp" });
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: "WrapUp" });
 
             // Do NOT call endChat — isEndingChat remains false (agent-initiated scenario)
             const mockEvent = { participantsRemoved: [{ id: "agent-id" }] };
@@ -4442,7 +4442,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             const onAgentEndSessionSpy = jest.fn();
             await chatSDK.onAgentEndSession(onAgentEndSessionSpy);
 
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue({ state: "WrapUp" });
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: "WrapUp" });
 
             // Simulate agent-end event in new session — should fire
             await handlers.captured({ participantsRemoved: [] });
@@ -4509,7 +4509,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             const onAgentEndSessionSpy = jest.fn();
             await chatSDK.onAgentEndSession(onAgentEndSessionSpy);
 
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue({ state: "WrapUp" });
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: "WrapUp" });
 
             // isEndingChat is false initially — callback should fire
             expect((chatSDK as any).isEndingChat).toBe(false);
