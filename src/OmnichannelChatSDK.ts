@@ -2712,6 +2712,7 @@ class OmnichannelChatSDK {
                 // Retry: the backend conversation state may lag behind the ACS participantsRemoved event
                 const maxRetries = 3;
                 const retryDelayMs = 2000;
+                const followUpDelayMs = 10000;
                 for (let attempt = 1; attempt <= maxRetries; attempt++) {
                     if (isSessionReleased()) {
                         return;
@@ -2737,7 +2738,8 @@ class OmnichannelChatSDK {
                             ChatId: this.chatToken?.chatId as string,
                             Attempt: String(attempt),
                             StatusCode: String(statusCode ?? ""),
-                            IsFinalAttempt: String(attempt >= maxRetries)
+                            IsFinalAttempt: String(attempt >= maxRetries),
+                            IsFollowUp: String(!allowFollowUp)
                         });
 
                         if (this.isEndingChat && chatId === this.chatToken?.chatId) {
@@ -2781,7 +2783,7 @@ class OmnichannelChatSDK {
                                     if (!isSessionReleased() && requestId === this.requestId && !agentEndSessionFired) {
                                         void checkAgentEndSession(event, false);
                                     }
-                                }, 10000);
+                                }, followUpDelayMs);
                             }
                             return;
                         }

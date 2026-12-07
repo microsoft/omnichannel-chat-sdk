@@ -524,10 +524,12 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
 
         it('should stop after one follow-up batch if the outage persists', async () => {
             const token = createJwt(3600);
-            const { onAgentEndSession, getLWIDetails } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, undefined, new Error('network'));
+            const { chatSDK, onAgentEndSession, getLWIDetails } = await setupAgentEnd(jest.fn().mockResolvedValue(token), token, undefined, new Error('network'));
             await jest.advanceTimersByTimeAsync(30000);
             expect(getLWIDetails).toHaveBeenCalledTimes(6);
             expect(onAgentEndSession).not.toHaveBeenCalled();
+            expect(chatSDK.scenarioMarker.singleRecord).toHaveBeenCalledWith(TelemetryEvent.ConversationDetailsLookupFailed, expect.objectContaining({ Attempt: '3', IsFinalAttempt: 'true', IsFollowUp: 'false' }));
+            expect(chatSDK.scenarioMarker.singleRecord).toHaveBeenCalledWith(TelemetryEvent.ConversationDetailsLookupFailed, expect.objectContaining({ Attempt: '3', IsFinalAttempt: 'true', IsFollowUp: 'true' }));
         });
 
         it('should settle the pending check on the next successful host status lookup and fire only once', async () => {
