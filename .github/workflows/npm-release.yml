@@ -7,6 +7,7 @@ on:
       - 'hotfix/**'
     tags:
       - 'v*'
+      - '!v*-*'
   workflow_dispatch:
 
 concurrency:
@@ -87,6 +88,7 @@ jobs:
     outputs:
       release-tarball: ${{ needs.build.outputs.release-tarball }}
       package-version: ${{ needs.build.outputs.package-version }}
+      published: ${{ steps.main-head.outputs.current != 'false' }}
     steps:
       - name: Use Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -99,7 +101,29 @@ jobs:
         with:
           name: npm-tarball
 
+      - name: Skip next publish when a newer main build exists
+        id: main-head
+        if: needs.build.outputs.dist-tag == 'next'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_AUTH_TOKEN: ''
+          PACKAGE_NAME: '@microsoft/omnichannel-chat-sdk'
+        run: |
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          next_version=$(npm view "$PACKAGE_NAME" dist-tags.next)
+          next_run=$(printf '%s\n' "$next_version" | sed -n 's/^.*-main\.\([1-9][0-9]*\)\.g[0-9a-f]\{7\}$/\1/p')
+          if [ "$head_sha" != "$GITHUB_SHA" ]; then
+            echo "::notice::main is now at $head_sha. Skipping the next publish for $GITHUB_SHA so next does not move backwards."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          elif [ -n "$next_run" ] && [ "$next_run" -ge "$GITHUB_RUN_NUMBER" ]; then
+            echo "::notice::next is $next_version from run $next_run. Skipping the next publish for run $GITHUB_RUN_NUMBER so next does not move backwards."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish release tarball
+        if: steps.main-head.outputs.current != 'false'
         env:
           RELEASE_TARBALL: ${{ needs.build.outputs.release-tarball }}
           NPM_DIST_TAG: ${{ needs.build.outputs.dist-tag }}
@@ -144,7 +168,7 @@ jobs:
           fail_on_unmatched_files: true
 
   beta-github-release:
-    if: needs.publish.result == 'success' && github.repository == 'microsoft/omnichannel-chat-sdk' && github.ref == 'refs/heads/main'
+    if: needs.publish.result == 'success' && needs.publish.outputs.published == 'true' && github.repository == 'microsoft/omnichannel-chat-sdk' && github.ref == 'refs/heads/main'
     needs: publish
     permissions:
       contents: write

@@ -17,8 +17,25 @@ if [[ ! -f "$changelog_path" ]]; then
 fi
 
 if ! NOTES_PATH="$notes_path" awk -v heading="$heading" '
+    function strip_empty_links(s,    start, rest, i, depth, c) {
+        while ((start = index(s, "[](")) > 0) {
+            rest = substr(s, start + 3)
+            depth = 1
+            for (i = 1; i <= length(rest) && depth > 0; i++) {
+                c = substr(rest, i, 1)
+                if (c == "(") {
+                    depth++
+                } else if (c == ")") {
+                    depth--
+                }
+            }
+            s = substr(s, 1, start - 1) substr(rest, i)
+        }
+        return s
+    }
     BEGIN {
         out = ENVIRON["NOTES_PATH"]
+        title_line = "^[ \t]*[\"(" sprintf("%c", 39) "]"
         if (out != "") {
             printf "" > out
         }
@@ -62,12 +79,28 @@ if ! NOTES_PATH="$notes_path" awk -v heading="$heading" '
         }
         visible = text
         gsub(/<[^>]*>/, "", visible)
-        if (visible !~ /^ ? ? ?#+([[:space:]]|$)/ && visible !~ /^ ? ? ?\[.*\]:/ && visible ~ /[[:alnum:]]/) {
-            has_notes = 1
+        gsub(/&[#0-9A-Za-z]+;/, "", visible)
+        visible = strip_empty_links(visible)
+        counted = 0
+        is_item = (visible ~ /^ ? ? ?([-*+]|[0-9]+[.)])([[:space:]]|$)/)
+        if (last_counted && !para_item && visible ~ /^ ? ? ?(=+|-+)[ \t]*$/) {
+            notes -= para
+            para = 0
+        } else if (!(last_ref && visible ~ title_line) && visible !~ /^ ? ? ?#+([[:space:]]|$)/ && visible !~ /^ ? ? ?\[.*\]:/ && visible ~ /[[:alnum:]]/) {
+            notes++
+            counted = 1
+            if (last_counted && !is_item) {
+                para++
+            } else {
+                para = 1
+                para_item = is_item
+            }
         }
+        last_counted = counted
+        last_ref = (visible ~ /^ ? ? ?\[.*\]:/)
     }
     END {
-        exit !(found && has_notes)
+        exit !(found && notes > 0)
     }
 ' "$changelog_path"; then
     echo "No non-empty changelog section exists for stable version $version." >&2

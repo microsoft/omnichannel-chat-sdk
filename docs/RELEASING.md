@@ -11,7 +11,7 @@ The build job validates release metadata, installs with `npm ci --ignore-scripts
 Every push to `main` automatically publishes a dev version to npm:
 
 ```
-2.0.0-main.gabc1234
+2.0.0-main.42.gabc1234
        ^^^^^^^^^^^^
        branch + short commit SHA (prepared locally)
 ```
@@ -22,7 +22,13 @@ Every push to `main` automatically publishes a dev version to npm:
 
 Main publishes do not change `latest`. A stable version tag publishes `latest`.
 
-After each main publish, the workflow creates a GitHub prerelease `vVERSION-main.gSHA` on that commit. The `g` before the 7-character commit SHA keeps the identifier valid SemVer when the SHA has only digits. It uses GitHub-generated notes and attaches no tarball. This workflow does not retag an existing version.
+Earlier main builds used `latest`, so `latest` can still point to a `-main` prerelease. This workflow does not repair that. A maintainer must move `latest` back to the last stable version once, as a separately approved step:
+
+```bash
+npm dist-tag add @microsoft/omnichannel-chat-sdk@<last-stable-version> latest
+```
+
+After each main publish, the workflow creates a GitHub prerelease `vVERSION-main.RUN.gSHA` on that commit. The workflow run number comes first, so a newer main build always has a higher SemVer precedence than an older one. The `g` before the 7-character commit SHA keeps the identifier valid SemVer when the SHA has only digits. If `main` moved to a newer commit, or `next` already has a build from the same or a later run, the publish job skips the `next` publish and the GitHub prerelease. As a result, a re-run of an old build cannot move `next` backwards. It uses GitHub-generated notes and attaches no tarball. This workflow does not retag an existing version.
 
 ### Official Releases (Release PR and Tag)
 
@@ -54,7 +60,7 @@ PR_NUMBER=578
 
    Include `package.json`, `package-lock.json`, and `CHANGELOG.md`. Merge the pull request only after all required checks pass.
 
-   The merge to `main` publishes a `VERSION-main.gSHA` prerelease with the npm `next` dist-tag. It does not publish to `latest`.
+   The merge to `main` publishes a `VERSION-main.RUN.gSHA` prerelease with the npm `next` dist-tag. It does not publish to `latest`.
 
 5. **Get the pull-request merge commit.**
 
@@ -112,7 +118,7 @@ gh release view "v$VERSION" --repo microsoft/omnichannel-chat-sdk
 | Tag pattern | What publishes | npm dist-tag |
 |-------------|---------------|--------------|
 | `v*` (e.g. `v2.0.1`) | Release version from `package.json` | `latest` |
-| Push to `main` | Beta version `X.Y.Z-main.g<sha>` | `next` |
+| Push to `main` | Beta version `X.Y.Z-main.<run>.g<sha>` | `next` |
 | Push to `hotfix/*` | Hotfix version from `package.json` | `hotfix` |
 
 Manual runs on other refs fail before dependency installation. Stable tags must match a stable semantic version in `package.json`.
@@ -145,7 +151,7 @@ For urgent fixes that need to ship against an older release (not `main`), use a 
    npm view @microsoft/omnichannel-chat-sdk@1.11.7-hotfix.<name>.1
    ```
 
-Do not create a `v*` tag for a hotfix prerelease. The workflow rejects prerelease tags so they cannot move `latest`.
+Do not create a `v*` tag for a hotfix prerelease. Tags that contain `-` (for example `v1.2.3-main.42.gabc1234`) do not start the npm or package release workflows, and the npm workflow also rejects prerelease versions, so they cannot move `latest`.
 
 #### Hotfix Version Naming Convention
 

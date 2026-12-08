@@ -7,13 +7,36 @@ const { tmpdir } = require("node:os");
 const path = require("node:path");
 
 test("main publishes a commit-specific prerelease to next", () => {
-	assert.deepEqual(prepareRelease("0.6.0", "refs/heads/main", "316a2fa63c58399fc5029ba8d409afd982c719cd"),
-		{ version: "0.6.0-main.g316a2fa", tag: "next" });
-	assert.equal(prepareRelease("0.6.0-old.1+build", "refs/heads/main", "abcdef0123").version,
-		"0.6.0-main.gabcdef0");
-	const leadingZero = prepareRelease("1.2.3", "refs/heads/main", "0123456789abcdef0123456789abcdef01234567").version;
-	assert.equal(leadingZero, "1.2.3-main.g0123456", "an all-digit SHA with a leading zero stays valid SemVer");
+	assert.deepEqual(prepareRelease("0.6.0", "refs/heads/main", "316a2fa63c58399fc5029ba8d409afd982c719cd", "12"),
+		{ version: "0.6.0-main.12.g316a2fa", tag: "next" });
+	assert.equal(prepareRelease("0.6.0-old.1+build", "refs/heads/main", "abcdef0123", 7).version,
+		"0.6.0-main.7.gabcdef0");
+	const leadingZero = prepareRelease("1.2.3", "refs/heads/main", "0123456789abcdef0123456789abcdef01234567", 1).version;
+	assert.equal(leadingZero, "1.2.3-main.1.g0123456", "an all-digit SHA with a leading zero stays valid SemVer");
 	assert.equal(prepareRelease(leadingZero, "refs/heads/hotfix/check", "").version, leadingZero);
+	for (const runNumber of [undefined, "", "0", "01", "1.5", "abc"]) {
+		assert.throws(() => prepareRelease("1.2.3", "refs/heads/main", "abcdef0123", runNumber));
+	}
+});
+
+function comparePrerelease(left, right) {
+	const a = left.split("-")[1].split(".");
+	const b = right.split("-")[1].split(".");
+	for (let i = 0; i < Math.max(a.length, b.length); i++) {
+		if (a[i] === undefined || b[i] === undefined) return a[i] === undefined ? -1 : 1;
+		const numeric = [a[i], b[i]].map((part) => /^[0-9]+$/.test(part));
+		if (numeric[0] && numeric[1] && Number(a[i]) !== Number(b[i])) return Number(a[i]) - Number(b[i]);
+		if (numeric[0] !== numeric[1]) return numeric[0] ? -1 : 1;
+		if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+	}
+	return 0;
+}
+
+test("consecutive main prereleases sort in run order, not commit hash order", () => {
+	const older = prepareRelease("1.2.3", "refs/heads/main", "fffffff000", 9).version;
+	const newer = prepareRelease("1.2.3", "refs/heads/main", "0000000fff", 10).version;
+	assert.ok(comparePrerelease(older, newer) < 0, `${older} sorts before ${newer}`);
+	assert.ok(comparePrerelease("1.2.3-main.gfffffff", "1.2.3-main.g0000000") > 0, "hash-only versions sort by hash text");
 });
 
 test("stable tags use latest and hotfix branches keep hotfix", () => {
@@ -45,10 +68,10 @@ test("CLI writes release metadata from the checkout and writes nothing for unsup
 	const git = (...args) => execFileSync("git",
 		["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args],
 		{ cwd: directory, encoding: "utf8" }).trim();
-	const run = (ref) => {
+	const run = (ref, runNumber = "42") => {
 		writeFileSync(output, "");
 		execFileSync(process.execPath, [script],
-			{ cwd: directory, env: { ...process.env, GITHUB_REF: ref, GITHUB_OUTPUT: output }, stdio: "pipe" });
+			{ cwd: directory, env: { ...process.env, GITHUB_REF: ref, GITHUB_OUTPUT: output, GITHUB_RUN_NUMBER: runNumber }, stdio: "pipe" });
 		return readFileSync(output, "utf8");
 	};
 	try {
@@ -57,7 +80,8 @@ test("CLI writes release metadata from the checkout and writes nothing for unsup
 		git("init", "-q");
 		git("commit", "-q", "--no-verify", "--allow-empty", "-m", "test");
 		const sha = git("rev-parse", "HEAD");
-		assert.equal(run("refs/heads/main"), `version=1.2.3-main.g${sha.slice(0, 7)}\ntag=next\nnode-version=20.11.1\n`);
+		assert.equal(run("refs/heads/main"), `version=1.2.3-main.42.g${sha.slice(0, 7)}\ntag=next\nnode-version=20.11.1\n`);
+		assert.throws(() => run("refs/heads/main", ""), "main needs a run number");
 		assert.equal(run("refs/heads/hotfix/test"), "version=1.2.3\ntag=hotfix\nnode-version=20.11.1\n");
 		assert.equal(run("refs/tags/v1.2.3"), "version=1.2.3\ntag=latest\nnode-version=20.11.1\n");
 		assert.throws(() => run("refs/heads/feature/test"));
@@ -130,6 +154,15 @@ function assertReleaseWorkflowWiring(workflow) {
 	assert.match(publish, /uses: actions\/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4\.4\.0/);
 	assert.match(publish, /run: npx npm@11\.12\.1 publish "\$RELEASE_TARBALL" --ignore-scripts --provenance --tag "\$NPM_DIST_TAG" --access public/);
 	assert.doesNotMatch(publish, /npm (?:ci|install|run|pack)/);
+	assert.match(workflow, /    tags:\n      - 'v\*'\n      - '!v\*-\*'\n/, "prerelease tags do not start the release workflow");
+	const headCheck = publish.match(/- name: Skip next publish when a newer main build exists\n([\s\S]*?)(?=\n      - name:)/)?.[1];
+	assert.ok(headCheck, "publish checks the main head and the current next build");
+	assert.match(headCheck, /id: main-head\n        if: needs\.build\.outputs\.dist-tag == 'next'/);
+	assert.match(headCheck, /PACKAGE_NAME: '@microsoft\/omnichannel-chat-sdk'/);
+	assert.match(headCheck, /NODE_AUTH_TOKEN: ''/);
+	assert.match(publish, /- name: Publish release tarball\n        if: steps\.main-head\.outputs\.current != 'false'/);
+	assert.match(publish, /published: \$\{\{ steps\.main-head\.outputs\.current != 'false' \}\}/);
+	assert.match(betaRelease, /needs\.publish\.outputs\.published == 'true'/);
 	assert.match(betaRelease, /needs: publish/);
 	assert.match(betaRelease, /github\.ref == 'refs\/heads\/main'/);
 	assert.match(betaRelease, /tag_name: v\$\{\{ needs\.publish\.outputs\.package-version \}\}/);
@@ -152,6 +185,48 @@ test("workflow routes prepared artifacts without build credentials", () => {
 	assert.throws(() => assertReleaseWorkflowWiring(workflow.replace("if: ${{ startsWith(github.ref, 'refs/tags/v') }}", "")));
 	assert.throws(() => assertReleaseWorkflowWiring(workflow.replace("  queue: max\n", "")));
 	assert.throws(() => assertReleaseWorkflowWiring(workflow.replace("persist-credentials: false", "persist-credentials: true")));
+	assert.throws(() => assertReleaseWorkflowWiring(workflow.replace("      - '!v*-*'\n", "")));
+	assert.throws(() => assertReleaseWorkflowWiring(workflow.replace("        if: steps.main-head.outputs.current != 'false'\n", "")));
+	assert.throws(() => assertReleaseWorkflowWiring(workflow.replace("if: needs.build.outputs.dist-tag == 'next'", "if: false")));
+	assert.throws(() => assertReleaseWorkflowWiring(workflow.replace("needs.publish.outputs.published == 'true' && ", "")));
+});
+
+function mainHeadScript(workflow) {
+	const step = workflow.match(/- name: Skip next publish when a newer main build exists\n([\s\S]*?)(?=\n      - name:)/)[1];
+	return step.split("run: |\n")[1].split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+}
+
+function runMainHead(script, { headSha, nextVersion, runNumber }) {
+	const directory = mkdtempSync(path.join(tmpdir(), "main-head-"));
+	try {
+		writeFileSync(path.join(directory, "gh"), `#!/usr/bin/env bash\necho ${headSha}\n`, { mode: 0o755 });
+		writeFileSync(path.join(directory, "npm"), `#!/usr/bin/env bash\necho "${nextVersion}"\n`, { mode: 0o755 });
+		const scriptPath = path.join(directory, "step.sh");
+		writeFileSync(scriptPath, script);
+		const output = path.join(directory, "output");
+		writeFileSync(output, "");
+		execFileSync("bash", ["-e", scriptPath], {
+			env: { ...process.env, PATH: `${directory}${path.delimiter}${process.env.PATH}`, GITHUB_OUTPUT: output, GITHUB_SHA: "a".repeat(40), GITHUB_RUN_NUMBER: String(runNumber), GITHUB_REPOSITORY: "microsoft/repo", PACKAGE_NAME: "pkg" },
+			stdio: "pipe",
+		});
+		return readFileSync(output, "utf8").trim();
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+test("a re-run of an older main build does not move next backwards", () => {
+	const workflow = readFileSync(path.join(__dirname, "../workflows/npm-release.yml"), "utf8").replace(/\r\n/g, "\n");
+	const script = mainHeadScript(workflow);
+	const current = "a".repeat(40);
+	assert.equal(runMainHead(script, { headSha: current, nextVersion: "1.2.3-main.41.gbbbbbbb", runNumber: 42 }), "current=true");
+	assert.equal(runMainHead(script, { headSha: current, nextVersion: "", runNumber: 42 }), "current=true", "a missing next tag publishes");
+	assert.equal(runMainHead(script, { headSha: current, nextVersion: "1.2.3-main.gbbbbbbb", runNumber: 42 }), "current=true", "an older version format publishes");
+	assert.equal(runMainHead(script, { headSha: "b".repeat(40), nextVersion: "1.2.3-main.41.gbbbbbbb", runNumber: 42 }), "current=false", "main moved");
+	assert.equal(runMainHead(script, { headSha: current, nextVersion: "1.2.3-main.43.gaaaaaaa", runNumber: 42 }), "current=false", "a later run on the same commit already published");
+	assert.equal(runMainHead(script, { headSha: current, nextVersion: "1.2.4-main.100.gaaaaaaa", runNumber: 42 }), "current=false", "run order wins over the base version");
+	const headOnly = script.replace(/elif[\s\S]*?(?=\nelse)/, "");
+	assert.equal(runMainHead(headOnly, { headSha: current, nextVersion: "1.2.3-main.43.gaaaaaaa", runNumber: 42 }), "current=true", "negative control: a head-only check moves next backwards");
 });
 
 test("stable release notes must contain a non-empty version section", () => {
@@ -181,6 +256,26 @@ test("stable release notes must contain a non-empty version section", () => {
 		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "a heading inside a comment is not a release section");
 		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n---\n\n## [Unreleased]\n");
 		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "markup-only notes are not visible");
+		for (const [section, reason] of [
+			["Fixed\n-----\n", "a Setext heading is not a note"],
+			["Fixed\n=====\n", "a Setext H1 heading is not a note"],
+			["[issue]: https://example.com/123\n  \"Issue title\"\n", "a reference title line is not a note"],
+			["&nbsp;\n&#32;\n", "HTML entities are not visible notes"],
+			["[](https://example.com)\n", "an empty-text link is not a visible note"],
+			["[](https://example.com/a(b)c)\n", "an empty-text link with parentheses in the URL is not a visible note"],
+			["Fixed\nConnection recovery\n-----\n", "a multiline Setext heading is not a note"],
+		]) {
+			writeFileSync(changelog, `## [1.2.3] - 2026-12-08\n${section}\n## [Unreleased]\n- Next note.\n`);
+			assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"], { stdio: "pipe" }), reason);
+		}
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n- Fixed &amp; tested the [client](https://example.com).\n---\n\n## [Unreleased]\n");
+		assert.doesNotThrow(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "a list item before a rule stays a note");
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n### Fixed\nThe client reconnects.\n\n---\n\n## [Unreleased]\n");
+		assert.doesNotThrow(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "a paragraph before a separated rule stays a note");
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\nFixed\n- The client reconnects.\n---\n\n## [Unreleased]\n");
+		assert.doesNotThrow(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "a list item after a paragraph stays a note before a rule");
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n- See [the fix](https://example.com/a(b)c).\n\n## [Unreleased]\n");
+		assert.doesNotThrow(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "a link with text stays a note");
 		const notes = path.join(directory, "RELEASE_NOTES.md");
 		writeFileSync(changelog, "<!--\n## [1.2.3] - 2026-12-08\n- Hidden release note\n-->\n## [1.2.3] - 2026-12-08\n### Fixed\n<!-- TODO\n## [0.0.1]\n-->\n- Visible release note.\n- Second visible note.\n\n## [1.2.2]\n- Older note.\n");
 		execFileSync("bash", [validator, changelog, "1.2.3", notes]);

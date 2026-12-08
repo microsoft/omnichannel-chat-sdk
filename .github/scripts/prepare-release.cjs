@@ -5,7 +5,7 @@ const numeric = "(?:0|[1-9][0-9]*)";
 const identifier = "(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)";
 const semver = new RegExp(`^${numeric}\\.${numeric}\\.${numeric}(?:-${identifier}(?:\\.${identifier})*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`);
 
-function prepareRelease(version, ref, sha) {
+function prepareRelease(version, ref, sha, runNumber) {
 	if (typeof version !== "string" || version.trim() !== version || !semver.test(version)) {
 		throw new Error("package.json must contain a valid semantic version.");
 	}
@@ -30,7 +30,10 @@ function prepareRelease(version, ref, sha) {
 		if (!/^[0-9a-f]{7,40}$/.test(sha)) {
 			throw new Error("A valid Git commit is required for a main prerelease.");
 		}
-		version = `${version.split(/[+-]/)[0]}-main.g${sha.slice(0, 7)}`;
+		if (!/^[1-9][0-9]*$/.test(String(runNumber))) {
+			throw new Error("A workflow run number is required for a main prerelease.");
+		}
+		version = `${version.split(/[+-]/)[0]}-main.${runNumber}.g${sha.slice(0, 7)}`;
 	}
 
 	return {
@@ -46,7 +49,7 @@ if (require.main === module) {
 		throw new Error(".nvmrc must contain an exact Node.js version.");
 	}
 	const sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-	const release = prepareRelease(pkg.version, process.env.GITHUB_REF, sha);
+	const release = prepareRelease(pkg.version, process.env.GITHUB_REF, sha, process.env.GITHUB_RUN_NUMBER);
 	appendFileSync(process.env.GITHUB_OUTPUT,
 		`version=${release.version}\ntag=${release.tag}\nnode-version=${nodeVersion}\n`);
 }
