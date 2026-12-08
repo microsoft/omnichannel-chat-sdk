@@ -23,6 +23,9 @@ jobs:
 
       - name: Install packages
         run: npm install
+
+      - name: Test release metadata validation
+        run: node --test .github/scripts/prepare-release.test.cjs
       
       - name: Fetch base branch
         run: git fetch origin main:main
@@ -38,3 +41,43 @@ jobs:
 
       - name: Build
         run: npm run build:tsc
+
+  release-package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checking out for ${{ github.ref }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install packages
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build:tsc
+
+      - name: Prepare main release metadata
+        id: release
+        run: GITHUB_REF=refs/heads/main node .github/scripts/prepare-release.cjs
+
+      - name: Set main prerelease version
+        env:
+          PACKAGE_VERSION: ${{ steps.release.outputs.version }}
+        run: npm version "$PACKAGE_VERSION" --no-git-tag-version --ignore-scripts
+
+      - name: Pack and inspect release tarball
+        env:
+          PACKAGE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          tarball=$(npm pack --ignore-scripts --json | jq -r '.[0].filename')
+          packed_version=$(tar -xOzf "$tarball" package/package.json | jq -r '.version')
+          test "$packed_version" = "$PACKAGE_VERSION"
+          tar -tzf "$tarball" | grep -qx 'package/lib/index.js'
