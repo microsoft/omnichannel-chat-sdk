@@ -2938,6 +2938,204 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(sentMessage.content).toBe('My SSN is ###########');
         });
 
+        const dinersMaskingPattern = String.raw`(?<![Rr][Ee][Ff])(?<![Pp][Oo][Ll][Ii][Cc][Yy])(?<![Cc][Aa][Ss][Ee])(?<![Ii][Nn][Vv][Oo][Ii][Cc][Ee])(?<![Oo][Rr][Dd][Ee][Rr])(?<![Tt][Ii][Cc][Kk][Ee][Tt])\d(?=\d{0,9}(?<=\b3(?:0[0-5]|6|8|9)\d{0,9})\d{4}\b)`;
+        const phoneMaskingPattern = String.raw`\b(?<!\+)(?<!\+\d\s)(?<!\+\d{2}\s)(?<!\+\d{3}\s)(?<!\(0\)\s)[1-9]\d{2}(?:[-\s.]?\d{3}){2}\b`;
+
+        it.each([
+            {
+                name: 'Diners',
+                pattern: dinersMaskingPattern,
+                input: '30012345678901',
+                expected: '#0012345678901',
+                cases: ['3 and 30012345678901', 'ref30012345678901', 'ref\n30012345678901', '36123456', '3001234567890123']
+            },
+            {
+                name: 'phone',
+                pattern: phoneMaskingPattern,
+                input: 'call 555-123-456 now',
+                expected: 'call ########### now',
+                cases: ['+1 555-123-456 and 555-123-456', '(0) 791112345', '+\n555123456', '5551234567', '+1234 555123456']
+            }
+        ])('masks with the captured $name rule when lookbehind is rejected', ({ pattern, input, expected, cases }) => {
+            const native = new OmnichannelChatSDK(omnichannelConfig);
+            native.dataMaskingRules = { rules: [{ id: 'native', regex: pattern }] };
+            native['compileDataMaskingRegex']();
+            expect(native['transformMessage']({ content: input }).content).toBe(expected);
+
+            const fallback = new OmnichannelChatSDK(omnichannelConfig);
+            fallback.dataMaskingRules = { rules: [{ id: 'fallback', regex: pattern }] };
+            const OriginalRegExp = global.RegExp;
+            const regExp = jest.spyOn(global, 'RegExp').mockImplementation((source, flags) => {
+                if (source === pattern) {
+                    throw new SyntaxError('invalid group specifier name');
+                }
+                return new OriginalRegExp(source, flags);
+            });
+            const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+            try {
+                fallback['compileDataMaskingRegex']();
+            } finally {
+                regExp.mockRestore();
+                consoleError.mockRestore();
+            }
+
+            expect(fallback.regexCompiledForDataMasking).toHaveLength(1);
+            expect(fallback.regexCompiledForDataMasking[0].source).not.toMatch(/\(\?<|\(\?i\)/);
+            expect(fallback['transformMessage']({ content: input }).content).toBe(expected);
+            const generatedCases: string[] = [];
+            if (pattern === dinersMaskingPattern) {
+                for (const prefix of ['', '3 ', 'ref', 'ref\n', '!', 'ticket ']) {
+                    for (const cardPrefix of ['300', '305', '306', '36', '38', '39', '30']) {
+                        for (let length = 0; length <= 18; length++) {
+                            generatedCases.push(`${prefix}${cardPrefix}${'012345678901234567'.slice(0, length)} end`);
+                        }
+                    }
+                }
+            } else {
+                for (const prefix of ['', '+', '+1 ', '+12 ', '+123 ', '+1234 ', '(0) ', '+\n', 'x', '9 ']) {
+                    for (const separator of ['', '-', ' ', '.', '\n']) {
+                        for (const suffix of ['', '7', 'x', ' ', ' 555123456']) {
+                            generatedCases.push(`${prefix}555${separator}123${separator}456${suffix}`);
+                        }
+                    }
+                }
+            }
+            for (const content of [...cases, ...generatedCases]) {
+                expect(fallback['transformMessage']({ content }).content)
+                    .toBe(native['transformMessage']({ content }).content);
+            }
+        });
+
+        it('applies a leading case-insensitive modifier when the engine rejects it', () => {
+            const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+            chatSDK.dataMaskingRules = {
+                rules: [{ id: 'case-insensitive', regex: '(?i)secret' }]
+            };
+            const OriginalRegExp = global.RegExp;
+            const regExp = jest.spyOn(global, 'RegExp').mockImplementation((pattern, flags) => {
+                if (pattern === '(?i)secret') {
+                    throw new SyntaxError('invalid group specifier name');
+                }
+                return new OriginalRegExp(pattern, flags);
+            });
+            const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+            try {
+                chatSDK['compileDataMaskingRegex']();
+            } finally {
+                regExp.mockRestore();
+                consoleError.mockRestore();
+            }
+
+            const message = chatSDK['transformMessage']({ content: 'SECRET secret' });
+            expect(message.content).toBe('###### ######');
+        });
+
+        it('keeps the original expression when the engine accepts the modifier', () => {
+            const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+            const OriginalRegExp = global.RegExp;
+            const regExp = jest.spyOn(global, 'RegExp').mockImplementation((pattern, flags) => {
+                if (pattern === '(?i)secret') {
+                    return new OriginalRegExp('secret', 'gi');
+                }
+                return new OriginalRegExp(pattern, flags);
+            });
+            chatSDK.dataMaskingRules = {
+                rules: [{ id: 'case-insensitive', regex: '(?i)secret' }]
+            };
+            try {
+                chatSDK['compileDataMaskingRegex']();
+                expect(regExp).toHaveBeenCalledTimes(1);
+                expect(regExp).toHaveBeenCalledWith('(?i)secret', 'g');
+            } finally {
+                regExp.mockRestore();
+            }
+            expect(chatSDK['transformMessage']({ content: 'SECRET' }).content).toBe('######');
+        });
+
+        it('reports an engine-rejected masking rule and still applies the other rules', () => {
+            const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+            const rejectedPattern = '(?<=prefix)secret';
+            const OriginalRegExp = global.RegExp;
+            const warning = jest.spyOn(AriaTelemetry, 'warn');
+            const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+            const regExp = jest.spyOn(global, 'RegExp').mockImplementation((pattern, flags) => {
+                if (pattern === rejectedPattern) {
+                    throw new SyntaxError('invalid group specifier name');
+                }
+                return new OriginalRegExp(pattern, flags);
+            });
+
+            try {
+                chatSDK.dataMaskingRules = {
+                    rules: [
+                        { id: 'first', regex: 'alpha' },
+                        { id: 'rejected', regex: rejectedPattern },
+                        { id: 'last', regex: 'omega' }
+                    ]
+                };
+                chatSDK['compileDataMaskingRegex']();
+            } finally {
+                regExp.mockRestore();
+                consoleError.mockRestore();
+            }
+
+            const message = chatSDK['transformMessage']({ content: 'alpha prefixsecret omega' });
+            expect(message.content).toBe('##### prefixsecret #####');
+            expect(warning).toHaveBeenCalledWith(
+                {
+                    ChatSDKRuntimeId: chatSDK.runtimeId,
+                    Event: 'DataMaskingRuleCompilationFailed',
+                    OrgId: omnichannelConfig.orgId,
+                    OrgUrl: omnichannelConfig.orgUrl,
+                    WidgetId: omnichannelConfig.widgetId,
+                    RequestId: chatSDK.requestId,
+                    RuleIndex: 1
+                },
+                expect.anything()
+            );
+            warning.mockRestore();
+        });
+
+        it('continues compiling rules when warning telemetry fails', () => {
+            const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+            chatSDK.dataMaskingRules = {
+                rules: [
+                    { id: 'invalid', regex: '[' },
+                    { id: 'valid', regex: 'secret' }
+                ]
+            };
+            const warning = jest.spyOn(AriaTelemetry, 'warn').mockImplementation(() => {
+                throw new Error('telemetry failure');
+            });
+            const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+            try {
+                expect(() => chatSDK['compileDataMaskingRegex']()).not.toThrow();
+                expect(chatSDK['transformMessage']({ content: 'secret' }).content).toBe('######');
+                expect(consoleError).toHaveBeenCalledTimes(2);
+            } finally {
+                warning.mockRestore();
+                consoleError.mockRestore();
+            }
+        });
+
+        it('reports a rule when the case-insensitive fallback also fails', () => {
+            const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+            chatSDK.dataMaskingRules = { rules: [{ id: 'invalid', regex: '(?i)[' }] };
+            const warning = jest.spyOn(AriaTelemetry, 'warn');
+            const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+            try {
+                chatSDK['compileDataMaskingRegex']();
+                expect(warning).toHaveBeenCalledTimes(1);
+                expect(warning).toHaveBeenCalledWith(
+                    expect.objectContaining({ Event: 'DataMaskingRuleCompilationFailed', RuleIndex: 0 }),
+                    expect.anything()
+                );
+            } finally {
+                warning.mockRestore();
+                consoleError.mockRestore();
+            }
+        });
+
         it('[LiveChatV2] ChatSDK.sendMessage() should mask phone numbers with complex regex pattern', async () => {
             const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
             chatSDK.getChatConfig = jest.fn();
