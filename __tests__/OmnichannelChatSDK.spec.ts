@@ -2665,6 +2665,102 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(chatSDK.conversation.sendMessage).toHaveBeenCalledTimes(1);
         });
 
+        describe('data masking matched spans', () => {
+            const ruleA = String.raw`(?<![Rr][Ee][Ff])(?<![Pp][Oo][Ll][Ii][Cc][Yy])(?<![Cc][Aa][Ss][Ee])(?<![Ii][Nn][Vv][Oo][Ii][Cc][Ee])(?<![Oo][Rr][Dd][Ee][Rr])(?<![Tt][Ii][Cc][Kk][Ee][Tt])\d(?=\d{0,9}(?<=\b3(?:0[0-5]|6|8|9)\d{0,9})\d{4}\b)`;
+            const ruleB = String.raw`\b(?<!\+)(?<!\+\d\s)(?<!\+\d{2}\s)(?<!\+\d{3}\s)(?<!\(0\)\s)[1-9]\d{2}(?:[-\s.]?\d{3}){2}\b`;
+
+            it.each([
+                { name: 'rule A', pattern: ruleA, fallback: false },
+                { name: 'rule A fallback', pattern: ruleA, fallback: true }
+            ])('$name masks every selected digit at its own position', ({ pattern, fallback }) => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+                chatSDK.dataMaskingRules = { rules: [{ id: 'A', regex: pattern }] };
+                const OriginalRegExp = global.RegExp;
+                const regExp = jest.spyOn(global, 'RegExp').mockImplementation((source, flags) => {
+                    if (fallback && source === pattern) {
+                        throw new SyntaxError('invalid group specifier name');
+                    }
+                    return new OriginalRegExp(source, flags);
+                });
+                try {
+                    chatSDK['compileDataMaskingRegex']();
+                } finally {
+                    regExp.mockRestore();
+                }
+
+                for (const [content, expected] of [
+                    ['30012345678901', '##########8901'],
+                    ['3 and 30012345678901', '3 and ##########8901'],
+                    ['30012345678901 and 30012345678901', '##########8901 and ##########8901'],
+                    ['300 and 30012345678901 end', '300 and ##########8901 end']
+                ]) {
+                    expect(chatSDK['transformMessage']({ content }).content).toBe(expected);
+                }
+            });
+
+            it.each([
+                { name: 'rule B', pattern: ruleB, fallback: false },
+                { name: 'rule B fallback', pattern: ruleB, fallback: true }
+            ])('$name masks complete phone spans without changing other text', ({ pattern, fallback }) => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+                chatSDK.dataMaskingRules = { rules: [{ id: 'B', regex: pattern }] };
+                const OriginalRegExp = global.RegExp;
+                const regExp = jest.spyOn(global, 'RegExp').mockImplementation((source, flags) => {
+                    if (fallback && source === pattern) {
+                        throw new SyntaxError('invalid group specifier name');
+                    }
+                    return new OriginalRegExp(source, flags);
+                });
+                try {
+                    chatSDK['compileDataMaskingRegex']();
+                } finally {
+                    regExp.mockRestore();
+                }
+
+                for (const [content, expected] of [
+                    ['30012345678901', '30012345678901'],
+                    ['3 and 30012345678901', '3 and 30012345678901'],
+                    ['call 555-123-456 now', 'call ########### now'],
+                    ['555-123-456 and 555-123-456', '########### and ###########'],
+                    ['+1 555-123-456 and 555-123-456', '+1 555-123-456 and ###########']
+                ]) {
+                    expect(chatSDK['transformMessage']({ content }).content).toBe(expected);
+                }
+            });
+
+            it('preserves an identical excluded phone span before the match', () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+                chatSDK.dataMaskingRules = { rules: [{ id: 'B', regex: ruleB }] };
+                chatSDK['compileDataMaskingRegex']();
+
+                expect(chatSDK['transformMessage']({ content: '+1 555-123-456 and 555-123-456' }).content)
+                    .toBe('+1 555-123-456 and ###########');
+            });
+
+            it('masks line breaks with a literal configured mask character', () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfig, {
+                    dataMasking: { disable: false, maskingCharacter: '$' }
+                });
+                chatSDK.dataMaskingRules = {
+                    rules: [{ id: 'first', regex: 'secret\\nvalue' }, { id: 'second', regex: 'end' }]
+                };
+                chatSDK['compileDataMaskingRegex']();
+
+                expect(chatSDK['transformMessage']({ content: 'secret\nvalue end' }).content)
+                    .toBe('$$$$$$$$$$$$ $$$');
+            });
+
+            it('applies later rules to the output of earlier rules', () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+                chatSDK.dataMaskingRules = {
+                    rules: [{ id: 'first', regex: 'secret' }, { id: 'second', regex: '#{6} end' }]
+                };
+                chatSDK['compileDataMaskingRegex']();
+
+                expect(chatSDK['transformMessage']({ content: 'secret end' }).content).toBe('##########');
+            });
+        });
+
         it('[LiveChatV2] ChatSDK.sendMessage() should mask characters if enabled', async () => {
             const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
             chatSDK.getChatConfig = jest.fn();
@@ -2947,7 +3043,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 name: 'Diners',
                 pattern: dinersMaskingPattern,
                 input: '30012345678901',
-                expected: '#0012345678901',
+                expected: '##########8901',
                 cases: ['3 and 30012345678901', 'ref30012345678901', 'ref\n30012345678901', '36123456', '3001234567890123',
                     'invoice30012345678901', 'x30012345678901', '!30012345678901', ' 30012345678901',
                     'x3001234567890123', '!3001234567890123', 'x'.repeat(10000) + ' 30012345678901',
