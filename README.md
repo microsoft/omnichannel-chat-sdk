@@ -137,7 +137,7 @@ Version `2.0.0` requires Node.js `>=22.12.0`. This requirement also applies to t
 npm install @microsoft/omnichannel-chat-sdk@2.0.0 --save-exact
 ```
 
-Main-branch prereleases use the npm `next` dist-tag. The `latest` dist-tag stays on stable releases. Use the exact version for production.
+Main-branch prereleases use the npm `next` dist-tag. This does not change an existing `latest` tag. If `latest` points to a prerelease, it stays there until a stable release publishes to `latest`. Use the exact version for production.
 
 Regenerate the application lockfile after the update. Then run the application build and tests on Node.js 22.
 

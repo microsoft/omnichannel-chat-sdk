@@ -15,7 +15,7 @@ The package also uses these official dependencies:
 
 ## Install the Official Version
 
-Main-branch prereleases use the npm `next` dist-tag. The `latest` dist-tag stays on stable releases. Pin the official version in production.
+Main-branch prereleases use the npm `next` dist-tag. This does not change an existing `latest` tag. If `latest` points to a prerelease, it stays there until a stable release publishes to `latest`. Pin the official version in production.
 
 ```bash
 npm install @microsoft/omnichannel-chat-sdk@2.0.0 --save-exact

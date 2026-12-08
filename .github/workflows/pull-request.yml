@@ -21,6 +21,9 @@ jobs:
         with:
           node-version-file: .nvmrc
 
+      - name: Test npm dist-tag routing
+        run: bash .github/scripts/test-npm-dist-tag.sh
+
       - name: Install packages
         run: npm install
       
