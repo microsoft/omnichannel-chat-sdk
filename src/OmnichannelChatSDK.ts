@@ -3871,7 +3871,8 @@ class OmnichannelChatSDK {
                     this.maskingRegexFilters.set(regex, filter);
                 }
             } catch (e) {
-                console.error(`Error compiling regex for data masking rule id ${rule.id}: ${e}`);
+                const errorName = e instanceof SyntaxError ? 'SyntaxError' : 'Error';
+                console.error(`Error compiling data masking rule ${index}: ${errorName}`);
                 try {
                     this.telemetry?.warn({
                         ChatSDKRuntimeId: this.runtimeId,

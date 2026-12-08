@@ -3,6 +3,7 @@
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const OmnichannelChatSDK = require('../src/OmnichannelChatSDK').default;
 
+import type ChatSDK from "../src/OmnichannelChatSDK";
 import { ChatSDKError, ChatSDKErrorName } from "../src/core/ChatSDKError";
 import { ChatMessageEditedEvent, ChatMessageReceivedEvent } from "@azure/communication-signaling";
 import { GetPreChatSurveyResponse, MaskingRule, MaskingRules } from "../src/types/response";
@@ -2982,6 +2983,21 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(fallback.regexCompiledForDataMasking).toHaveLength(1);
             expect(fallback.regexCompiledForDataMasking[0].source).not.toMatch(/\(\?<|\(\?i\)/);
             expect(fallback['transformMessage']({ content: input }).content).toBe(expected);
+            const matches = (sdk: ChatSDK, content: string, start: number) => {
+                const regex = sdk['regexCompiledForDataMasking'][0];
+                const filter = sdk['maskingRegexFilters'].get(regex);
+                const result: { index: number; text: string }[] = [];
+                regex.lastIndex = start;
+                let match: RegExpExecArray | null;
+                while ((match = regex.exec(content)) !== null) {
+                    if (filter && !filter(content, match)) {
+                        regex.lastIndex = match.index + 1;
+                        continue;
+                    }
+                    result.push({ index: match.index, text: match[0] });
+                }
+                return result;
+            };
             const generatedCases: string[] = [];
             if (pattern === dinersMaskingPattern) {
                 for (const prefix of ['', '3 ', 'ref', 'ref\n', '!', 'ticket ']) {
@@ -3000,9 +3016,15 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                     }
                 }
             }
-            for (const content of [...cases, ...generatedCases]) {
+            const edgeCases = ['', '😀 30012345678901 36123456789012', '+1 555123456 and 555123456',
+                '555123456 555123456', '30012345678901 30012345678901', 'é555123456'];
+            for (const content of [...cases, ...edgeCases, ...generatedCases]) {
                 expect(fallback['transformMessage']({ content }).content)
                     .toBe(native['transformMessage']({ content }).content);
+                for (const start of [0, 1, 2]) {
+                    expect(matches(fallback, content, start)).toEqual(matches(native, content, start));
+                    expect(matches(fallback, content, start)).toEqual(matches(native, content, start));
+                }
             }
         });
 
@@ -3060,7 +3082,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
             const regExp = jest.spyOn(global, 'RegExp').mockImplementation((pattern, flags) => {
                 if (pattern === rejectedPattern) {
-                    throw new SyntaxError('invalid group specifier name');
+                    throw new SyntaxError(`invalid regex: ${rejectedPattern}`);
                 }
                 return new OriginalRegExp(pattern, flags);
             });
@@ -3074,6 +3096,9 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                     ]
                 };
                 chatSDK['compileDataMaskingRegex']();
+                expect(consoleError).toHaveBeenCalledWith('Error compiling data masking rule 1: SyntaxError');
+                expect(JSON.stringify(consoleError.mock.calls)).not.toContain(rejectedPattern);
+                expect(JSON.stringify(warning.mock.calls)).not.toContain(rejectedPattern);
             } finally {
                 regExp.mockRestore();
                 consoleError.mockRestore();
