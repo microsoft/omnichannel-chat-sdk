@@ -14,11 +14,11 @@ Every push to `main` automatically publishes a dev version to npm:
        branch + short commit SHA (via version-from-git)
 ```
 
-- **npm dist-tag**: `latest`
+- **npm dist-tag**: `next`
 - **Install**: Use the exact version from the workflow output, such as `npm install @microsoft/omnichannel-chat-sdk@2.0.0-main.abc1234`
 - **Triggered by**: Any merge/push to the `main` branch
 
-The workflow intentionally moves `latest` to each `main` prerelease. An install without a version can receive a prerelease.
+The workflow publishes each `main` prerelease with the `next` dist-tag. An install without a tag continues to select `latest`, which is reserved for stable releases.
 
 ### Official Releases (Release PR and Tag)
 
@@ -50,7 +50,7 @@ PR_NUMBER=578
 
    Include `package.json`, `package-lock.json`, and `CHANGELOG.md`. Merge the pull request only after all required checks pass.
 
-   The merge to `main` publishes a `VERSION-main.SHA` prerelease with the npm `latest` dist-tag. This publish is expected.
+   The merge to `main` publishes a `VERSION-main.SHA` prerelease with the npm `next` dist-tag. This publish is expected.
 
 5. **Get the pull-request merge commit.**
 
@@ -106,7 +106,7 @@ gh release view "v$VERSION" --repo microsoft/omnichannel-chat-sdk
 | Tag pattern | What publishes | npm dist-tag |
 |-------------|---------------|--------------|
 | `v*` (e.g. `v2.0.1`) | Release version from `package.json` | `latest` |
-| Push to `main` | Dev version `X.Y.Z-main.<sha>` | `latest` |
+| Push to `main` | Dev version `X.Y.Z-main.<sha>` | `next` |
 
 ### Hotfix Versions
 

@@ -55,7 +55,9 @@ jobs:
       - name: Determine npm dist-tag
         id: dist-tag
         run: |
-          if [[ "${{ github.ref }}" == refs/heads/hotfix/* ]]; then
+          if [[ "${{ github.ref }}" == refs/heads/main ]]; then
+            echo "tag=next" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == refs/heads/hotfix/* ]]; then
             echo "tag=hotfix" >> "$GITHUB_OUTPUT"
           else
             echo "tag=latest" >> "$GITHUB_OUTPUT"
