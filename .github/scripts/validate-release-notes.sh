@@ -23,8 +23,33 @@ if ! awk -v heading="$heading" '
     found && /^## \[/ {
         exit
     }
-    found && !/^#+[[:space:]]/ && /[^[:space:]]/ {
-        has_notes = 1
+    found {
+        line = $0
+        text = ""
+        while (line != "") {
+            if (in_comment) {
+                end = index(line, "-->")
+                if (end == 0) {
+                    line = ""
+                } else {
+                    line = substr(line, end + 3)
+                    in_comment = 0
+                }
+            } else {
+                start = index(line, "<!--")
+                if (start == 0) {
+                    text = text line
+                    line = ""
+                } else {
+                    text = text substr(line, 1, start - 1)
+                    line = substr(line, start + 4)
+                    in_comment = 1
+                }
+            }
+        }
+        if (text !~ /^ ? ? ?#+([[:space:]]|$)/ && text ~ /[^[:space:]]/) {
+            has_notes = 1
+        }
     }
     END {
         exit !(found && has_notes)

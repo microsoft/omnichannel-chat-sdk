@@ -19,7 +19,7 @@ function prepareRelease(version, ref, sha) {
 	const isStableTag = ref.startsWith("refs/tags/v");
 
 	if (isStableTag) {
-		if (ref !== `refs/tags/v${version}` || version.split("+")[0].includes("-")) {
+		if (ref !== `refs/tags/v${version}` || /[+-]/.test(version)) {
 			throw new Error("Release tags must match a stable package version.");
 		}
 	} else if (!isMain && !isHotfix) {

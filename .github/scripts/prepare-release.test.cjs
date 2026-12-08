@@ -24,6 +24,7 @@ test("unsupported refs, mismatched tags, and prerelease tags fail closed", () =>
 	assert.throws(() => prepareRelease("1.2.3", "refs/tags/v1.2.4", ""));
 	assert.throws(() => prepareRelease("1.2.3-beta.1", "refs/tags/v1.2.3-beta.1", ""));
 	assert.throws(() => prepareRelease("banana", "refs/tags/vbanana", ""));
+	assert.throws(() => prepareRelease("1.2.3+build.1", "refs/tags/v1.2.3+build.1", ""), "build metadata breaks the notes heading match");
 	assert.throws(() => prepareRelease("1.2.3", "refs/heads/main", "not-a-commit"));
 	assert.throws(() => prepareRelease("1.2.3", undefined, ""));
 });
@@ -32,6 +33,56 @@ test("invalid versions and shell-shaped values never become release metadata", (
 	for (const version of ["$(echo bad)", "`echo bad`", '1.2.3"; echo bad', "1.2.3\nother=value", "1.2.3\n", " 1.2.3", "01.2.3", "1.2.3-01", undefined]) {
 		assert.throws(() => prepareRelease(version, "refs/heads/main", "abcdef0123"));
 	}
+});
+
+test("CLI writes release metadata from the checkout and writes nothing for unsupported refs", () => {
+	const directory = mkdtempSync(path.join(tmpdir(), "prepare-release-cli-"));
+	const output = path.join(directory, "github-output");
+	const script = path.join(__dirname, "prepare-release.cjs");
+	const git = (...args) => execFileSync("git",
+		["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args],
+		{ cwd: directory, encoding: "utf8" }).trim();
+	const run = (ref) => {
+		writeFileSync(output, "");
+		execFileSync(process.execPath, [script],
+			{ cwd: directory, env: { ...process.env, GITHUB_REF: ref, GITHUB_OUTPUT: output }, stdio: "pipe" });
+		return readFileSync(output, "utf8");
+	};
+	try {
+		writeFileSync(path.join(directory, "package.json"), JSON.stringify({ version: "1.2.3" }));
+		writeFileSync(path.join(directory, ".nvmrc"), "20.11.1\n");
+		git("init", "-q");
+		git("commit", "-q", "--no-verify", "--allow-empty", "-m", "test");
+		const sha = git("rev-parse", "HEAD");
+		assert.equal(run("refs/heads/main"), `version=1.2.3-main.${sha.slice(0, 7)}\ntag=next\nnode-version=20.11.1\n`);
+		assert.equal(run("refs/heads/hotfix/test"), "version=1.2.3\ntag=hotfix\nnode-version=20.11.1\n");
+		assert.equal(run("refs/tags/v1.2.3"), "version=1.2.3\ntag=latest\nnode-version=20.11.1\n");
+		assert.throws(() => run("refs/heads/feature/test"));
+		assert.equal(readFileSync(output, "utf8"), "");
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+function assertPullRequestPackageCheck(workflow) {
+	workflow = workflow.replace(/\r\n/g, "\n");
+	const job = workflow.match(/^  release-package:\n([\s\S]*?)(?=^  [a-z-]+:\n|(?![\s\S]))/m)?.[1];
+	assert.ok(job, "release-package job exists");
+	assert.match(job, /permissions:\n      contents: read/);
+	assert.match(job, /persist-credentials: false/);
+	assert.match(job, /run: npm ci --ignore-scripts/);
+	assert.match(job, /npm pack --ignore-scripts --json/);
+	assert.match(job, /package\/lib\/index\.js/);
+	assert.match(job, /test "\$packed_version" = "\$expected_version"/);
+	assert.ok(job.indexOf("npm ci --ignore-scripts") < job.indexOf("npm pack --ignore-scripts"));
+}
+
+test("pull request CI packs the release tarball the same way as the release build", () => {
+	const workflow = readFileSync(path.join(__dirname, "../workflows/pull-request.yml"), "utf8").replace(/\r\n/g, "\n");
+	assert.doesNotThrow(() => assertPullRequestPackageCheck(workflow));
+	assert.throws(() => assertPullRequestPackageCheck(workflow.replace("  release-package:\n", "  other-job:\n")));
+	assert.throws(() => assertPullRequestPackageCheck(workflow.replace(/(release-package:[\s\S]*?)run: npm ci --ignore-scripts/, "$1run: npm install")));
+	assert.throws(() => assertPullRequestPackageCheck(workflow.replace("package/lib/index.js", "package/")));
 });
 
 function assertReleaseWorkflowWiring(workflow) {
@@ -60,6 +111,7 @@ function assertReleaseWorkflowWiring(workflow) {
 	assert.match(build, /run: npm ci --ignore-scripts/);
 	assert.match(build, /npm pack --ignore-scripts/);
 	assert.ok(build.indexOf("Prepare release metadata") < build.indexOf("Install packages"));
+	assert.match(build, /uses: actions\/checkout@[0-9a-f]{40} # v[0-9.]+\n        with:\n          persist-credentials: false/);
 	assert.doesNotMatch(build, /id-token:\s*write/);
 	assert.match(publish, /needs: build/);
 	assert.match(publish, /id-token:\s*write/);
@@ -88,6 +140,7 @@ test("workflow routes prepared artifacts without build credentials", () => {
 	assert.throws(() => assertReleaseWorkflowWiring(workflow.replace("target_commitish: ${{ github.sha }}", "")));
 	assert.throws(() => assertReleaseWorkflowWiring(workflow.replace("if: ${{ startsWith(github.ref, 'refs/tags/v') }}", "")));
 	assert.throws(() => assertReleaseWorkflowWiring(workflow.replace("  queue: max\n", "")));
+	assert.throws(() => assertReleaseWorkflowWiring(workflow.replace("persist-credentials: false", "persist-credentials: true")));
 });
 
 test("stable release notes must contain a non-empty version section", () => {
@@ -101,6 +154,16 @@ test("stable release notes must contain a non-empty version section", () => {
 		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]));
 		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n\n## [Unreleased]\n");
 		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]));
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n### Fixed\n<!-- TODO -->\n\n## [Unreleased]\n");
+		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "comment-only notes are not visible");
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n<!--\n- Hidden note.\n-->\n\n## [Unreleased]\n- Next note.\n");
+		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "multiline comments are not visible");
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n   ### Fixed\n\n## [Unreleased]\n- Next note.\n");
+		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "indented headings are not notes");
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n<!--\n## [0.0.1]\n-->\n- Note after the extractor boundary.\n\n## [Unreleased]\n");
+		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "the release-notes extractor ends at any version heading");
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n<!-- TODO -->\n### Fixed\n- Release note.\n\n## [Unreleased]\n");
+		assert.doesNotThrow(() => execFileSync("bash", [validator, changelog, "1.2.3"]));
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}

@@ -12,6 +12,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Main prereleases now publish with the npm `next` dist-tag and create a GitHub prerelease. Stable release tags use `latest`. Existing versions are not retagged.
+- Release builds validate version metadata as data, use lockfile-only installation, and isolate OIDC permission to tarball publishing.
 - After participant removal, failed lookups record `ConversationDetailsLookupFailed` telemetry. HTTP 401 retains the existing pending check when authenticated-token preflight is enabled. Other non-404 failures keep polling without a pending authentication check, even when preflight is off or disabled.
 - `getUnreadMessageCount` now requires initialization and returns a typed result with optional `hasActiveConversation`. Hosts that match error names must update their handlers. Calls before initialization change from `UnreadMessageCountRetrievalFailure` to `UninitializedChatSDK`. HTTP 401/403 changes from `UnreadMessageCountRetrievalFailure` to `AuthenticationFailure`. HTTP 404 with `Unsupported` changes from `InvalidConversation` to `FeatureDisabled`. Other failures keep their previous names.
 - `sendMessage` failures no longer copy raw error text into `exceptionDetails.errorObject` or the `SendMessages` and ACS `SendMessage` failure telemetry. Both failure events report validated status in `HttpStatus` (`"None"` when unavailable), without logging transport codes, payloads or headers.
@@ -39,8 +41,6 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- Main prereleases use npm dist-tag `next`; stable release tags use `latest`. Existing versions are not retagged.
-- Release builds validate version metadata as data, use lockfile-only installation, and isolate OIDC permission to tarball publishing.
 - Automatic chat token renewal no longer retries indefinitely: it stops after 8 failures in a row, or after 3 HTTP 400/401/403 responses in a row for an authenticated chat. After either failure-limit stop, ACS HTTP 401 and on-demand expired-token access share at most 3 additional recovery attempts, at least 60 seconds apart and respecting capped `Retry-After`. A different usable token for the same chat resets the stop and counts and resumes automatic renewal; hard non-retriable stops remain final. No periodic probes are added. Failures keep the 60-second cooldown while the current token is unexpired; after expiry, later waits double with up to 20% jitter, to a maximum of 10 minutes. `MaxFailures` may be reported after the token expires. Set `chatSDKConfig.chatTokenRenewal.maxConsecutiveFailures`, `maxRetryCooldownInMs` or `maxConsecutiveAuthFailures` to change the finite limits.
 - ACS `onNewMessage` now delivers customer-message edits without an opt-in. All ACS message edits, including agent edits and edited polling/history snapshots, carry the existing `resourceType: "MessageUpdate"` marker. Custom consumers must upsert by message ID, inserting a first-seen edited message in timestamp order when necessary, without generating new-message notifications, sounds, or unread increments.
 - Updated `@microsoft/ocsdk` to `0.6.0-main.316a2fa`, which adds `renewChatToken` for ACS chat token renewal. This version also includes two earlier `@microsoft/ocsdk` changes: `getChatConfig` now retries HTTP 429 responses by default with jittered backoff, and default headers are copied per request, so headers such as `Oc-Sessionid` or `AuthenticatedUserToken` set by an earlier call are no longer re-sent on later calls.

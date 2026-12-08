@@ -20,7 +20,9 @@ Every push to `main` automatically publishes a dev version to npm:
 - **Install**: Use `npm install @microsoft/omnichannel-chat-sdk@next` for the current beta. Pin an exact version for reproducible builds.
 - **Triggered by**: Any merge/push to the `main` branch
 
-Main publishes do not change `latest`. A stable version tag publishes `latest`. This workflow does not retag an existing version.
+Main publishes do not change `latest`. A stable version tag publishes `latest`.
+
+After each main publish, the workflow creates a GitHub prerelease `vVERSION-main.SHA` on that commit. It uses GitHub-generated notes and attaches no tarball. This workflow does not retag an existing version.
 
 ### Official Releases (Release PR and Tag)
 
@@ -71,7 +73,7 @@ PR_NUMBER=578
    git push upstream "v$VERSION"
    ```
 
-   The tag must equal `v` plus the version in `package.json`. The workflow rejects mismatched tags and prerelease tags.
+   The tag must equal `v` plus the version in `package.json`. The workflow rejects mismatched tags, prerelease tags, and versions with build metadata (`+`).
 
 8. **Wait for the tag workflows.**
 
@@ -162,5 +164,5 @@ Example: `1.11.7-hotfix.enau.1`
 - **Published versions**: npm does not permit a second publish of the same version. Use a new version after npm accepts a bad publish.
 - **Trusted publisher**: Configured on npmjs.com to trust `microsoft/omnichannel-chat-sdk` → `npm-release.yml`. No npm tokens needed.
 - **Provenance**: All publishes include a signed provenance statement verifiable on npmjs.com.
-- **Release notes**: A matching changelog section supplies the GitHub Release notes. GitHub generates notes when the section is absent.
-- **Release asset**: Each GitHub Release contains the exact npm `.tgz` file.
+- **Release notes**: Stable tags require a non-empty matching changelog section. Main prereleases use GitHub-generated notes.
+- **Release asset**: Stable GitHub Releases contain the exact published npm tarball. Main prereleases do not attach a tarball.

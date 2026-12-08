@@ -41,3 +41,33 @@ jobs:
 
       - name: Build
         run: npm run build:tsc
+
+  release-package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checking out for ${{ github.ref }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install packages
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build:tsc
+
+      - name: Pack and inspect release tarball
+        run: |
+          tarball=$(npm pack --ignore-scripts --json | jq -r '.[0].filename')
+          expected_version=$(node -p "require('./package.json').version")
+          packed_version=$(tar -xOzf "$tarball" package/package.json | jq -r '.version')
+          test "$packed_version" = "$expected_version"
+          tar -tzf "$tarball" | grep -qx 'package/lib/index.js'
