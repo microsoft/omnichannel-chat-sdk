@@ -10,13 +10,23 @@ function prepareRelease(version, ref, sha) {
 		throw new Error("package.json must contain a valid semantic version.");
 	}
 
-	if (ref.startsWith("refs/tags/v")) {
+	if (typeof ref !== "string") {
+		throw new Error("A supported release ref is required.");
+	}
+
+	const isMain = ref === "refs/heads/main";
+	const isHotfix = ref.startsWith("refs/heads/hotfix/");
+	const isStableTag = ref.startsWith("refs/tags/v");
+
+	if (isStableTag) {
 		if (ref !== `refs/tags/v${version}` || version.split("+")[0].includes("-")) {
 			throw new Error("Release tags must match a stable package version.");
 		}
+	} else if (!isMain && !isHotfix) {
+		throw new Error(`Unsupported release ref: ${ref}`);
 	}
 
-	if (ref === "refs/heads/main") {
+	if (isMain) {
 		if (!/^[0-9a-f]{7,40}$/.test(sha)) {
 			throw new Error("A valid Git commit is required for a main prerelease.");
 		}
@@ -25,7 +35,7 @@ function prepareRelease(version, ref, sha) {
 
 	return {
 		version,
-		tag: ref.startsWith("refs/heads/hotfix/") ? "hotfix" : "latest"
+		tag: isMain ? "next" : isHotfix ? "hotfix" : "latest"
 	};
 }
 

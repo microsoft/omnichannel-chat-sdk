@@ -4,7 +4,7 @@
 
 This package uses **GitHub Actions OIDC trusted publishing** — no npm tokens or secrets are needed. The `npm-release.yml` workflow handles everything.
 
-The read-only build job validates release metadata, installs with `npm ci --ignore-scripts`, and explicitly builds and packs the package. A separate job receives OIDC permission and publishes that tarball without installing project dependencies or running package lifecycle scripts. Automatic publishing and npm dist-tags are unchanged.
+The build job validates release metadata, installs with `npm ci --ignore-scripts`, and builds and packs the package. The publish job receives OIDC permission and publishes only that tarball.
 
 ### Dev Versions (Automatic)
 
@@ -16,11 +16,11 @@ Every push to `main` automatically publishes a dev version to npm:
        branch + short commit SHA (prepared locally)
 ```
 
-- **npm dist-tag**: `latest`
-- **Install**: Use the exact version from the workflow output, such as `npm install @microsoft/omnichannel-chat-sdk@2.0.0-main.abc1234`
+- **npm dist-tag**: `next`
+- **Install**: Use `npm install @microsoft/omnichannel-chat-sdk@next` for the current beta. Pin an exact version for reproducible builds.
 - **Triggered by**: Any merge/push to the `main` branch
 
-The workflow intentionally moves `latest` to each `main` prerelease. An install without a version can receive a prerelease.
+Main publishes do not change `latest`. A stable version tag publishes `latest`. This workflow does not retag an existing version.
 
 ### Official Releases (Release PR and Tag)
 
@@ -52,7 +52,7 @@ PR_NUMBER=578
 
    Include `package.json`, `package-lock.json`, and `CHANGELOG.md`. Merge the pull request only after all required checks pass.
 
-   The merge to `main` publishes a `VERSION-main.SHA` prerelease with the npm `latest` dist-tag. This publish is expected.
+   The merge to `main` publishes a `VERSION-main.SHA` prerelease with the npm `next` dist-tag. It does not publish to `latest`.
 
 5. **Get the pull-request merge commit.**
 
@@ -61,7 +61,9 @@ PR_NUMBER=578
    test -n "$MERGE_SHA"
    ```
 
-6. **Create an annotated tag on that merge commit.**
+6. **Get explicit approval for the stable release.**
+
+7. **Create an annotated tag on that merge commit.**
 
    ```bash
    git fetch upstream --tags
@@ -71,7 +73,7 @@ PR_NUMBER=578
 
    The tag must equal `v` plus the version in `package.json`. The workflow rejects mismatched tags and prerelease tags.
 
-7. **Wait for the tag workflows.**
+8. **Wait for the tag workflows.**
 
 Do not use **Run workflow** for an official release. The pushed tag starts the npm and legacy artifact workflows.
 
@@ -83,7 +85,7 @@ The workflow removes `v` from the tag. For example, it converts `v2.0.1` to `2.0
 
 It finds `## [2.0.1]` in `CHANGELOG.md`. It copies that section until the next `## [` version heading.
 
-The copied text becomes the GitHub Release body. If the matching section is empty or absent, GitHub generates notes from merged pull requests.
+The npm build requires a non-empty matching changelog section for each stable tag. The workflow uses that section as the GitHub Release body.
 
 The workflow packs the package once. It publishes that `.tgz` file to npm and attaches the same file to the GitHub Release.
 
@@ -108,7 +110,10 @@ gh release view "v$VERSION" --repo microsoft/omnichannel-chat-sdk
 | Tag pattern | What publishes | npm dist-tag |
 |-------------|---------------|--------------|
 | `v*` (e.g. `v2.0.1`) | Release version from `package.json` | `latest` |
-| Push to `main` | Dev version `X.Y.Z-main.<sha>` | `latest` |
+| Push to `main` | Beta version `X.Y.Z-main.<sha>` | `next` |
+| Push to `hotfix/*` | Hotfix version from `package.json` | `hotfix` |
+
+Manual runs on other refs fail before dependency installation. Stable tags must match a stable semantic version in `package.json`.
 
 ### Hotfix Versions
 
@@ -138,7 +143,7 @@ For urgent fixes that need to ship against an older release (not `main`), use a 
    npm view @microsoft/omnichannel-chat-sdk@1.11.7-hotfix.<name>.1
    ```
 
-Do not create a `v*` tag for a hotfix prerelease. The workflow rejects prerelease tags to protect the `latest` dist-tag.
+Do not create a `v*` tag for a hotfix prerelease. The workflow rejects prerelease tags so they cannot move `latest`.
 
 #### Hotfix Version Naming Convention
 
