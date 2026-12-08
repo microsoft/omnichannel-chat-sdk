@@ -64,7 +64,12 @@ jobs:
 
       - name: Pack release tarball
         id: pack-release
-        run: echo "filename=$(npm pack --ignore-scripts --json | jq -r '.[0].filename')" >> "$GITHUB_OUTPUT"
+        env:
+          PACKAGE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          tarball=$(npm pack --ignore-scripts --json | jq -r '.[0].filename')
+          test "$(tar -xOzf "$tarball" package/package.json | jq -r '.version')" = "$PACKAGE_VERSION"
+          echo "filename=$tarball" >> "$GITHUB_OUTPUT"
 
       - name: Upload release tarball
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -121,16 +126,11 @@ jobs:
         id: changelog
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          awk -v ver="$VERSION" '
-            $0 ~ "^## \\[" ver "\\]" {flag=1; next}
-            flag && /^## \[/ {flag=0}
-            flag {print}
-          ' CHANGELOG.md > RELEASE_NOTES.md
-          if ! grep -q '[^[:space:]]' RELEASE_NOTES.md; then
+          if bash .github/scripts/validate-release-notes.sh CHANGELOG.md "$VERSION" RELEASE_NOTES.md; then
+            echo "fallback=false" >> "$GITHUB_OUTPUT"
+          else
             echo "::warning::No CHANGELOG entry found for version $VERSION; falling back to auto-generated notes."
             echo "fallback=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "fallback=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create GitHub Release

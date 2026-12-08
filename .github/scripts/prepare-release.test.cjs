@@ -8,9 +8,12 @@ const path = require("node:path");
 
 test("main publishes a commit-specific prerelease to next", () => {
 	assert.deepEqual(prepareRelease("0.6.0", "refs/heads/main", "316a2fa63c58399fc5029ba8d409afd982c719cd"),
-		{ version: "0.6.0-main.316a2fa", tag: "next" });
+		{ version: "0.6.0-main.g316a2fa", tag: "next" });
 	assert.equal(prepareRelease("0.6.0-old.1+build", "refs/heads/main", "abcdef0123").version,
-		"0.6.0-main.abcdef0");
+		"0.6.0-main.gabcdef0");
+	const leadingZero = prepareRelease("1.2.3", "refs/heads/main", "0123456789abcdef0123456789abcdef01234567").version;
+	assert.equal(leadingZero, "1.2.3-main.g0123456", "an all-digit SHA with a leading zero stays valid SemVer");
+	assert.equal(prepareRelease(leadingZero, "refs/heads/hotfix/check", "").version, leadingZero);
 });
 
 test("stable tags use latest and hotfix branches keep hotfix", () => {
@@ -54,7 +57,7 @@ test("CLI writes release metadata from the checkout and writes nothing for unsup
 		git("init", "-q");
 		git("commit", "-q", "--no-verify", "--allow-empty", "-m", "test");
 		const sha = git("rev-parse", "HEAD");
-		assert.equal(run("refs/heads/main"), `version=1.2.3-main.${sha.slice(0, 7)}\ntag=next\nnode-version=20.11.1\n`);
+		assert.equal(run("refs/heads/main"), `version=1.2.3-main.g${sha.slice(0, 7)}\ntag=next\nnode-version=20.11.1\n`);
 		assert.equal(run("refs/heads/hotfix/test"), "version=1.2.3\ntag=hotfix\nnode-version=20.11.1\n");
 		assert.equal(run("refs/tags/v1.2.3"), "version=1.2.3\ntag=latest\nnode-version=20.11.1\n");
 		assert.throws(() => run("refs/heads/feature/test"));
@@ -73,8 +76,12 @@ function assertPullRequestPackageCheck(workflow) {
 	assert.match(job, /run: npm ci --ignore-scripts/);
 	assert.match(job, /npm pack --ignore-scripts --json/);
 	assert.match(job, /package\/lib\/index\.js/);
-	assert.match(job, /test "\$packed_version" = "\$expected_version"/);
+	assert.match(job, /run: GITHUB_REF=refs\/heads\/main node \.github\/scripts\/prepare-release\.cjs/);
+	assert.match(job, /run: npm version "\$PACKAGE_VERSION" --no-git-tag-version --ignore-scripts/);
+	assert.match(job, /PACKAGE_VERSION: \$\{\{ steps\.release\.outputs\.version \}\}\n        run: \|\n          tarball=/);
+	assert.match(job, /test "\$packed_version" = "\$PACKAGE_VERSION"/);
 	assert.ok(job.indexOf("npm ci --ignore-scripts") < job.indexOf("npm pack --ignore-scripts"));
+	assert.ok(job.indexOf("npm version") < job.indexOf("npm pack --ignore-scripts"));
 }
 
 test("pull request CI packs the release tarball the same way as the release build", () => {
@@ -83,6 +90,8 @@ test("pull request CI packs the release tarball the same way as the release buil
 	assert.throws(() => assertPullRequestPackageCheck(workflow.replace("  release-package:\n", "  other-job:\n")));
 	assert.throws(() => assertPullRequestPackageCheck(workflow.replace(/(release-package:[\s\S]*?)run: npm ci --ignore-scripts/, "$1run: npm install")));
 	assert.throws(() => assertPullRequestPackageCheck(workflow.replace("package/lib/index.js", "package/")));
+	assert.throws(() => assertPullRequestPackageCheck(workflow.replace('test "$packed_version" = "$PACKAGE_VERSION"', 'test "$packed_version" = "$(node -p "require(\'./package.json\').version")"')), "the tarball must match the metadata version");
+	assert.throws(() => assertPullRequestPackageCheck(workflow.replace(/      - name: Set main prerelease version\n[\s\S]*?(?=\n      - name: Pack)/, "")));
 });
 
 function assertReleaseWorkflowWiring(workflow) {
@@ -125,6 +134,8 @@ function assertReleaseWorkflowWiring(workflow) {
 	assert.match(betaRelease, /github\.ref == 'refs\/heads\/main'/);
 	assert.match(betaRelease, /tag_name: v\$\{\{ needs\.publish\.outputs\.package-version \}\}/);
 	assert.match(betaRelease, /target_commitish: \$\{\{ github\.sha \}\}/);
+	assert.match(workflow, /if bash \.github\/scripts\/validate-release-notes\.sh CHANGELOG\.md "\$VERSION" RELEASE_NOTES\.md; then/);
+	assert.match(build, /test "\$\(tar -xOzf "\$tarball" package\/package\.json \| jq -r '\.version'\)" = "\$PACKAGE_VERSION"/);
 }
 
 test("workflow routes prepared artifacts without build credentials", () => {
@@ -160,10 +171,25 @@ test("stable release notes must contain a non-empty version section", () => {
 		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "multiline comments are not visible");
 		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n   ### Fixed\n\n## [Unreleased]\n- Next note.\n");
 		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "indented headings are not notes");
-		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n<!--\n## [0.0.1]\n-->\n- Note after the extractor boundary.\n\n## [Unreleased]\n");
-		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "the release-notes extractor ends at any version heading");
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n<!--\n## [0.0.1]\n-->\n- Note after a commented heading.\n\n## [Unreleased]\n");
+		assert.doesNotThrow(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "a heading inside a comment does not end the section");
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n[issue]: https://example.com/123\n<hr>\n\n## [Unreleased]\n- Next note.\n");
+		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "reference definitions and HTML tags are not visible notes");
 		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n<!-- TODO -->\n### Fixed\n- Release note.\n\n## [Unreleased]\n");
 		assert.doesNotThrow(() => execFileSync("bash", [validator, changelog, "1.2.3"]));
+		writeFileSync(changelog, "<!--\n## [1.2.3] - 2026-12-08\n- Hidden release note\n-->\n\n## [Unreleased]\n");
+		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "a heading inside a comment is not a release section");
+		writeFileSync(changelog, "## [1.2.3] - 2026-12-08\n---\n\n## [Unreleased]\n");
+		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3"]), "markup-only notes are not visible");
+		const notes = path.join(directory, "RELEASE_NOTES.md");
+		writeFileSync(changelog, "<!--\n## [1.2.3] - 2026-12-08\n- Hidden release note\n-->\n## [1.2.3] - 2026-12-08\n### Fixed\n<!-- TODO\n## [0.0.1]\n-->\n- Visible release note.\n- Second visible note.\n\n## [1.2.2]\n- Older note.\n");
+		execFileSync("bash", [validator, changelog, "1.2.3", notes]);
+		const extracted = readFileSync(notes, "utf8");
+		assert.match(extracted, /- Visible release note\.\n- Second visible note\./);
+		assert.doesNotMatch(extracted, /Hidden|TODO|Older|## \[/);
+		writeFileSync(changelog, "<!--\n## [1.2.3] - 2026-12-08\n- Hidden release note\n-->\n");
+		assert.throws(() => execFileSync("bash", [validator, changelog, "1.2.3", notes]), "the extractor rejects a commented-out section");
+		assert.equal(readFileSync(notes, "utf8"), "", "the extractor writes no hidden notes");
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}

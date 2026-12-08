@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-    echo "Usage: $0 <changelog-path> <version>" >&2
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo "Usage: $0 <changelog-path> <version> [notes-output-path]" >&2
     exit 2
 fi
 
 changelog_path="$1"
 version="$2"
+notes_path="${3:-}"
 heading="## [$version]"
 
 if [[ ! -f "$changelog_path" ]]; then
@@ -15,15 +16,18 @@ if [[ ! -f "$changelog_path" ]]; then
     exit 1
 fi
 
-if ! awk -v heading="$heading" '
-    $0 == heading || index($0, heading " - ") == 1 {
-        found = 1
-        next
+if ! NOTES_PATH="$notes_path" awk -v heading="$heading" '
+    BEGIN {
+        out = ENVIRON["NOTES_PATH"]
+        if (out != "") {
+            printf "" > out
+        }
     }
-    found && /^## \[/ {
+    found && !in_comment && /^## \[/ {
         exit
     }
-    found {
+    {
+        was_in_comment = in_comment
         line = $0
         text = ""
         while (line != "") {
@@ -47,7 +51,18 @@ if ! awk -v heading="$heading" '
                 }
             }
         }
-        if (text !~ /^ ? ? ?#+([[:space:]]|$)/ && text ~ /[^[:space:]]/) {
+        if (!found) {
+            if (!was_in_comment && ($0 == heading || index($0, heading " - ") == 1)) {
+                found = 1
+            }
+            next
+        }
+        if (out != "") {
+            print text > out
+        }
+        visible = text
+        gsub(/<[^>]*>/, "", visible)
+        if (visible !~ /^ ? ? ?#+([[:space:]]|$)/ && visible !~ /^ ? ? ?\[.*\]:/ && visible ~ /[[:alnum:]]/) {
             has_notes = 1
         }
     }

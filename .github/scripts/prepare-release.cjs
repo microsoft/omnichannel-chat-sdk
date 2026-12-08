@@ -30,7 +30,7 @@ function prepareRelease(version, ref, sha) {
 		if (!/^[0-9a-f]{7,40}$/.test(sha)) {
 			throw new Error("A valid Git commit is required for a main prerelease.");
 		}
-		version = `${version.split(/[+-]/)[0]}-main.${sha.slice(0, 7)}`;
+		version = `${version.split(/[+-]/)[0]}-main.g${sha.slice(0, 7)}`;
 	}
 
 	return {
