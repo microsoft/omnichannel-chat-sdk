@@ -4,6 +4,7 @@
 const OmnichannelChatSDK = require('../src/OmnichannelChatSDK').default;
 
 import { ChatSDKError, ChatSDKErrorName } from "../src/core/ChatSDKError";
+import { ChatMessageEditedEvent, ChatMessageReceivedEvent } from "@azure/communication-signaling";
 import { GetPreChatSurveyResponse, MaskingRule, MaskingRules } from "../src/types/response";
 import { defaultLocaleId, getLocaleStringFromId } from "../src/utils/locale";
 
@@ -17,9 +18,12 @@ import IFileMetadata from "@microsoft/omnichannel-ic3core/lib/model/IFileMetadat
 import IMessage from "@microsoft/omnichannel-ic3core/lib/model/IMessage";
 import LiveChatVersion from "../src/core/LiveChatVersion";
 import OmnichannelErrorCodes from "../src/core/OmnichannelErrorCodes";
+import OmnichannelMessage from "../src/core/messaging/OmnichannelMessage";
+import OnNewMessageOptionalParams from "../src/core/messaging/OnNewMessageOptionalParams";
 import { SDKProvider } from "@microsoft/ocsdk";
 import {defaultChatSDKConfig} from "../src/validators/SDKConfigValidators";
 import libraries from "../src/utils/libraries";
+import createOmnichannelMessage from "../src/utils/createOmnichannelMessage";
 
 describe('Omnichannel Chat SDK, Sequential', () => {
     AWTLogManager.initialize = jest.fn();
@@ -905,7 +909,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 }
             }));
 
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue(Promise.resolve({state: 'state'}));
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: 'Active' });
             jest.spyOn(chatSDK.OCClient, 'sessionInit').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.OCClient, 'createConversation').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.OCClient, 'validateAuthChatRecord').mockResolvedValue(Promise.resolve());
@@ -944,7 +948,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 }
             }));
 
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue(Promise.resolve({state: 'state'}));
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: 'Active' });
             jest.spyOn(chatSDK.OCClient, 'sessionInit').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.OCClient, 'validateAuthChatRecord').mockResolvedValue(Promise.reject());
             jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
@@ -1712,7 +1716,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 RegionGtms: '{}'
             }));
 
-            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue(Promise.reject());
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockRejectedValue({ response: { status: 404 } });
 
             const liveChatContext = {
                 chatToken: {
@@ -2506,6 +2510,124 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
             await chatSDK.getMessages();
             expect(chatSDK.conversation.getMessages).toHaveBeenCalledTimes(1);
+        });
+
+        describe('send-error diagnostics', () => {
+            const createSendSDK = async (sendMessage: jest.Mock) => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+                chatSDK.getChatConfig = jest.fn();
+                chatSDK.getChatToken = jest.fn();
+                chatSDK["isAMSClientAllowed"] = true;
+                await chatSDK.initialize();
+                chatSDK.OCClient = { sessionInit: jest.fn(), createConversation: jest.fn() };
+                chatSDK.AMSClient = { initialize: jest.fn() };
+                jest.spyOn(chatSDK.ACSClient, 'initialize').mockResolvedValue(undefined);
+                jest.spyOn(chatSDK.ACSClient, 'joinConversation').mockResolvedValue({ sendMessage });
+                await chatSDK.startChat();
+                chatSDK.scenarioMarker.failScenario = jest.fn();
+                return chatSDK;
+            };
+
+            it.each([
+                [{ statusCode: 429, code: 'TooManyRequests', response: { headers: { 'retry-after': '2' } } }, 429, 'TooManyRequests', 2000],
+                [{ response: { status: 503, headers: { 'Retry-After': '1.5' } }, code: 'ServiceUnavailable' }, 503, 'ServiceUnavailable', 1500],
+                [{ status: 410, code: 'ClosedConversation' }, 410, 'ClosedConversation', undefined],
+                [{ httpResponseStatusCode: 401, errorCode: 'Unauthorized' }, 401, 'Unauthorized', undefined],
+                [{ httpStatusCode: '403' }, 403, undefined, undefined],
+                [{ statusCode: 500, response: { headers: { get: (name: string) => name === 'retry-after' ? '3' : undefined } } }, 500, undefined, 3000],
+                [{ statusCode: 429, retryAfterMs: 250 }, 429, undefined, 250],
+                [{ statusCode: 429, response: { headers: { 'x-ms-retry-after-ms': '125' } } }, 429, undefined, 125],
+                [{ statusCode: 503, code: 503, errorCode: 'ServiceUnavailable' }, 503, 'ServiceUnavailable', undefined],
+                [{ code: 'invalid code', errorCode: 'ERR_NETWORK' }, undefined, 'ERR_NETWORK', undefined],
+                [{ statusCode: 429, response: { headers: { 'retry-after-ms': '300', 'x-ms-retry-after-ms': '125' } } }, 429, undefined, 300],
+                [{ statusCode: 429, retryAfterMs: 1e300 }, 429, undefined, 2147483647],
+                [{ statusCode: 429, response: { headers: { 'retry-after': '99999999999' } } }, 429, undefined, 2147483647],
+                [{ statusCode: 429, response: { headers: { 'x-ms-retry-after-ms': '99999999999' } } }, 429, undefined, 2147483647],
+                [Object.assign(new TypeError('synthetic network failure'), { code: 'ERR_NETWORK' }), undefined, 'ERR_NETWORK', undefined]
+            ])('preserves structured transport diagnostics (case %#)', async (error, status, code, retryAfterMs) => {
+                const sendMessage = jest.fn().mockRejectedValue(error);
+                const chatSDK = await createSendSDK(sendMessage);
+                await expect(chatSDK.sendMessage({ content: 'synthetic message' })).rejects.toMatchObject({
+                    message: ChatSDKErrorName.ChatSDKSendMessageFailed,
+                    httpResponseStatusCode: status,
+                    code,
+                    retryAfterMs
+                });
+                expect(sendMessage).toHaveBeenCalledTimes(1);
+                expect(chatSDK.scenarioMarker.failScenario).toHaveBeenCalledTimes(1);
+                expect(chatSDK.scenarioMarker.failScenario).toHaveBeenCalledWith(
+                    expect.any(String), expect.objectContaining({ HttpStatus: String(status ?? 'None') })
+                );
+            });
+
+            it.each([
+                null,
+                undefined,
+                'synthetic rejection',
+                { statusCode: NaN, code: {}, retryAfterMs: Infinity },
+                { status: 700, code: 'not an error code', retryAfterMs: -1 },
+                { statusCode: 429.5, code: 'A'.repeat(129), response: { headers: { 'retry-after': 'invalid' } } },
+                { statusCode: Infinity, response: { headers: { 'retry-after': '-1' } } }
+            ])('keeps generic errors for unavailable or malformed diagnostics (case %#)', async error => {
+                const chatSDK = await createSendSDK(jest.fn().mockRejectedValue(error));
+                await expect(chatSDK.sendMessage({ content: 'synthetic message' })).rejects.toMatchObject({
+                    message: ChatSDKErrorName.ChatSDKSendMessageFailed,
+                    httpResponseStatusCode: undefined,
+                    code: undefined,
+                    retryAfterMs: undefined
+                });
+            });
+
+            it.each([
+                ['Tue, 01 Dec 2026 00:00:03 GMT', 3000],
+                ['Mon, 30 Nov 2026 23:59:59 GMT', 0],
+                ['Fri, 31 Dec 9999 23:59:59 GMT', 2147483647]
+            ])('converts Retry-After HTTP dates without retrying (%s)', async (retryAfter, expected) => {
+                const now = jest.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 11, 1));
+                try {
+                    const sendMessage = jest.fn().mockRejectedValue({ response: { status: 429, headers: { 'retry-after': retryAfter } } });
+                    const chatSDK = await createSendSDK(sendMessage);
+                    await expect(chatSDK.sendMessage({ content: 'synthetic message' })).rejects.toMatchObject({
+                        httpResponseStatusCode: 429,
+                        retryAfterMs: expected
+                    });
+                    expect(sendMessage).toHaveBeenCalledTimes(1);
+                } finally {
+                    now.mockRestore();
+                }
+            });
+
+            it('keeps raw transport data out of the wrapper and failure telemetry', async () => {
+                const error = Object.assign(new Error('synthetic private payload'), {
+                    statusCode: 503,
+                    code: 'ServiceUnavailable',
+                    request: { body: 'synthetic private payload' },
+                    response: { body: 'synthetic private payload', headers: { authorization: 'synthetic credential' } }
+                });
+                const chatSDK = await createSendSDK(jest.fn().mockRejectedValue(error));
+                const wrapped = await chatSDK.sendMessage({ content: 'synthetic message' }).catch((failure: unknown) => failure);
+                expect(wrapped).toBeInstanceOf(ChatSDKError);
+                expect(String(wrapped)).toBe(ChatSDKErrorName.ChatSDKSendMessageFailed);
+                expect(wrapped).not.toHaveProperty('cause');
+                expect(wrapped).not.toHaveProperty('request');
+                expect(wrapped).not.toHaveProperty('response');
+                expect(JSON.stringify(wrapped)).not.toContain('synthetic private payload');
+                expect(JSON.stringify(chatSDK.scenarioMarker.failScenario.mock.calls)).not.toContain('synthetic private payload');
+                expect(JSON.stringify(chatSDK.scenarioMarker.failScenario.mock.calls)).not.toContain('synthetic credential');
+                expect(chatSDK.scenarioMarker.failScenario).toHaveBeenCalledWith(
+                    expect.any(String), expect.objectContaining({ HttpStatus: '503' })
+                );
+                expect(JSON.stringify(chatSDK.scenarioMarker.failScenario.mock.calls)).not.toContain('ServiceUnavailable');
+            });
+
+            it('preserves successful sends without retrying', async () => {
+                const result = { id: 'synthetic-server-id' };
+                const sendMessage = jest.fn().mockResolvedValue(result);
+                const chatSDK = await createSendSDK(sendMessage);
+                await expect(chatSDK.sendMessage({ content: 'synthetic message' })).resolves.toBe(result);
+                expect(sendMessage).toHaveBeenCalledTimes(1);
+                expect(chatSDK.scenarioMarker.failScenario).not.toHaveBeenCalled();
+            });
         });
 
         it('ChatSDK.sendMessage() should call conversation.sendMessage()', async() => {
@@ -3904,6 +4026,211 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(chatSDK.conversation.registerOnNewMessage).toHaveBeenCalledTimes(1);
         });
 
+        describe("customer edit callbacks", () => {
+            const editEvent = (version = "9007199254740993"): ChatMessageEditedEvent => ({
+                id: "customer-message",
+                threadId: "thread",
+                sender: { kind: "communicationUser", communicationUserId: "customer" },
+                recipient: { kind: "communicationUser", communicationUserId: "customer" },
+                senderDisplayName: "Customer",
+                message: "Synthetic customer correction",
+                type: "Text",
+                metadata: { tags: "ChannelId-lcw,FromCustomer" },
+                createdOn: new Date(1720000000000),
+                editedOn: new Date(1720000000001),
+                version
+            });
+
+            const subscribe = async (
+                callback: jest.Mock,
+                history?: OmnichannelMessage[],
+                optionalParams: OnNewMessageOptionalParams = {}
+            ): Promise<(event: ChatMessageReceivedEvent | ChatMessageEditedEvent) => void> => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+                chatSDK.getChatConfig = jest.fn();
+                chatSDK.getChatToken = jest.fn();
+                chatSDK["isAMSClientAllowed"] = true;
+                await chatSDK.initialize();
+                chatSDK.OCClient = { sessionInit: jest.fn(), createConversation: jest.fn() };
+                chatSDK.AMSClient = { initialize: jest.fn() };
+                let dispatch!: (event: ChatMessageReceivedEvent | ChatMessageEditedEvent) => void;
+                jest.spyOn(chatSDK.ACSClient, "initialize").mockResolvedValue(undefined);
+                jest.spyOn(chatSDK.ACSClient, "joinConversation").mockResolvedValue({
+                    registerOnNewMessage: jest.fn((handler: typeof dispatch) => { dispatch = handler; })
+                });
+                await chatSDK.startChat();
+                if (history) {
+                    jest.spyOn(chatSDK, "getMessages").mockResolvedValue(history);
+                }
+                await chatSDK.onNewMessage(callback, {
+                    rehydrate: history !== undefined,
+                    disablePolling: true,
+                    ...optionalParams
+                });
+                expect(chatSDK.conversation.registerOnNewMessage.mock.calls[0][1])
+                    .toEqual({ disablePolling: true });
+                return dispatch;
+            };
+
+            afterEach(() => {
+                jest.restoreAllMocks();
+            });
+
+            it("delivers customer edits without an opt-in", async () => {
+                const callback = jest.fn();
+                const dispatch = await subscribe(callback);
+
+                dispatch(editEvent());
+                dispatch(editEvent("9007199254740994"));
+
+                expect(callback).toHaveBeenCalledTimes(2);
+                expect(callback.mock.calls[0][0].resourceType).toBe("MessageUpdate");
+            });
+
+            it("preserves explicit customer rehydration and subsequent edits", async () => {
+                const callback = jest.fn();
+                const customerHistory = createOmnichannelMessage(editEvent(), { liveChatVersion: LiveChatVersion.V2 });
+                const unversionedHistory = { ...customerHistory, id: "original-customer-message" };
+                const dispatch = await subscribe(callback, [unversionedHistory, customerHistory]);
+
+                expect(callback.mock.calls.map(([message]) => message.id))
+                    .toEqual(["customer-message", "original-customer-message"]);
+                dispatch(editEvent("9007199254740994"));
+                expect(callback).toHaveBeenCalledTimes(3);
+            });
+
+            it("normalizes customer roles in callbacks without changing shared history conversion", async () => {
+                const callback = jest.fn();
+                const history = createOmnichannelMessage({ ...editEvent(), metadata: {} }, { liveChatVersion: LiveChatVersion.V2 });
+                expect(history.role).toBe("bot");
+
+                await subscribe(callback, [history]);
+
+                expect(callback).toHaveBeenCalledTimes(1);
+                expect(callback.mock.calls[0][0].role).toBe("user");
+            });
+
+            it("preserves explicitly requested unversioned customer history", async () => {
+                const callback = jest.fn();
+                const history = { ...createOmnichannelMessage(editEvent(), { liveChatVersion: LiveChatVersion.V2 }) };
+
+                await subscribe(callback, [history]);
+
+                expect(callback).toHaveBeenCalledTimes(1);
+                expect(callback.mock.calls[0][0]).toBe(history);
+            });
+
+            it("suppresses original customer echoes while delivering edits", async () => {
+                const callback = jest.fn();
+                const dispatch = await subscribe(callback);
+                const original = editEvent();
+                Reflect.deleteProperty(original, "editedOn");
+
+                dispatch(original);
+                dispatch(editEvent());
+                dispatch(original);
+
+                expect(callback).toHaveBeenCalledTimes(1);
+            });
+
+            it("preserves agent arrivals and identifies their edits", async () => {
+                const callback = jest.fn();
+                const dispatch = await subscribe(callback);
+                const agent = {
+                    ...editEvent(),
+                    id: "agent-message",
+                    sender: { kind: "communicationUser" as const, communicationUserId: "agent" },
+                    senderDisplayName: "Agent",
+                    metadata: { tags: "public" }
+                };
+                Reflect.deleteProperty(agent, "editedOn");
+
+                dispatch(agent);
+                dispatch(agent);
+                dispatch({ ...agent, editedOn: new Date(1720000000002) });
+
+                expect(callback).toHaveBeenCalledTimes(2);
+                expect(callback.mock.calls.map(([message]) => message.role)).toEqual(["agent", "agent"]);
+                expect(callback.mock.calls[0][0]).not.toHaveProperty("resourceType");
+                expect(callback.mock.calls[1][0].resourceType).toBe("MessageUpdate");
+            });
+
+            const metadataCases: Record<string, string>[] = [{}, { tags: "ChannelId-lcw,FromCustomer" }];
+            it.each(metadataCases)(
+                "preserves customer identity/role without logging the newly delivered edit body: %p",
+                async (metadata) => {
+                    const log = jest.spyOn(console, "log").mockImplementation(() => undefined);
+                    const callback = jest.fn();
+                    const dispatch = await subscribe(callback);
+                    const event = { ...editEvent(), metadata };
+
+                    dispatch(event);
+
+                    expect(callback).toHaveBeenCalledTimes(1);
+                    expect(callback.mock.calls[0][0]).toMatchObject({
+                        id: "customer-message",
+                        role: "user",
+                        content: event.message,
+                        sender: { id: "customer", displayName: "Customer" }
+                    });
+                    expect(callback.mock.calls[0][0]).not.toHaveProperty("version");
+                    expect(JSON.stringify(log.mock.calls)).not.toContain(event.message);
+                }
+            );
+
+            it("does not repeat same/older customer versions and still delivers distinct edits at the same timestamp", async () => {
+                const callback = jest.fn();
+                const dispatch = await subscribe(callback);
+
+                dispatch(editEvent("9007199254740992"));
+                dispatch(editEvent("9007199254740992"));
+                dispatch(editEvent("9007199254740993"));
+                dispatch(editEvent("9007199254740991"));
+
+                expect(callback).toHaveBeenCalledTimes(2);
+            });
+
+            it("preserves history delivery and its exact version barrier through rehydration", async () => {
+                const callback = jest.fn();
+                const baseline = createOmnichannelMessage(editEvent("9007199254740992"), { liveChatVersion: LiveChatVersion.V2 });
+                const dispatch = await subscribe(callback, [baseline]);
+                expect(callback).toHaveBeenCalledTimes(1);
+
+                dispatch(editEvent("9007199254740992"));
+                dispatch(editEvent("9007199254740991"));
+                expect(callback).toHaveBeenCalledTimes(1);
+                dispatch(editEvent("9007199254740993"));
+
+                expect(callback).toHaveBeenCalledTimes(2);
+                expect(callback.mock.calls[1][0].id).toBe(baseline.id);
+            });
+
+            it("keeps a failed callback version retryable", async () => {
+                const callback = jest.fn().mockImplementationOnce(() => { throw new Error("Synthetic callback failure"); });
+                const dispatch = await subscribe(callback);
+
+                expect(() => dispatch(editEvent())).toThrow("Synthetic callback failure");
+                dispatch(editEvent());
+                dispatch(editEvent());
+
+                expect(callback).toHaveBeenCalledTimes(2);
+            });
+
+            it("rejects older edits after a callback failure while allowing the latest version to retry", async () => {
+                const callback = jest.fn().mockImplementationOnce(() => { throw new Error("Synthetic callback failure"); });
+                const dispatch = await subscribe(callback);
+                const latest = editEvent("9007199254740993");
+
+                expect(() => dispatch(latest)).toThrow("Synthetic callback failure");
+                dispatch(editEvent("9007199254740992"));
+                expect(callback).toHaveBeenCalledTimes(1);
+                dispatch(latest);
+                dispatch(latest);
+
+                expect(callback).toHaveBeenCalledTimes(2);
+            });
+        });
+
         it('Ability to add multiple "onNewMessage" event handler', async () => {
             const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
             chatSDK.getChatConfig = jest.fn();
@@ -4027,7 +4354,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(handlers.captured).not.toBeNull();
 
             // Mock getConversationDetails to return Closed state (as it would after sessionClose)
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue({ state: "Closed" });
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: "Closed" });
 
             // Customer ends chat — disconnect() fires the captured handler while isEndingChat is true
             await chatSDK.endChat();
@@ -4064,7 +4391,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(handlers.captured).not.toBeNull();
 
             // Mock getConversationDetails to return WrapUp state (agent-initiated close)
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue({ state: "WrapUp" });
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: "WrapUp" });
 
             // Do NOT call endChat — isEndingChat remains false (agent-initiated scenario)
             const mockEvent = { participantsRemoved: [{ id: "agent-id" }] };
@@ -4115,7 +4442,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             const onAgentEndSessionSpy = jest.fn();
             await chatSDK.onAgentEndSession(onAgentEndSessionSpy);
 
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue({ state: "WrapUp" });
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: "WrapUp" });
 
             // Simulate agent-end event in new session — should fire
             await handlers.captured({ participantsRemoved: [] });
@@ -4182,7 +4509,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             const onAgentEndSessionSpy = jest.fn();
             await chatSDK.onAgentEndSession(onAgentEndSessionSpy);
 
-            jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue({ state: "WrapUp" });
+            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: "WrapUp" });
 
             // isEndingChat is false initially — callback should fire
             expect((chatSDK as any).isEndingChat).toBe(false);
@@ -6130,12 +6457,37 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
                 chatSDK.authenticatedUserToken = 'validToken';
                 chatSDK.OCClient = {
-                    getUnreadMessageCount: jest.fn().mockResolvedValue({ unreadMessageCount: 3, mostRecentUnreadMessage: null })
+                    getUnreadMessageCount: jest.fn().mockResolvedValue({
+                        unreadMessageCount: 3,
+                        mostRecentUnreadMessage: null,
+                        hasActiveConversation: true
+                    })
                 };
 
                 const result = await chatSDK.getUnreadMessageCount();
                 expect(chatSDK.OCClient.getUnreadMessageCount).toHaveBeenCalledWith('validToken');
-                expect(result).toEqual({ unreadMessageCount: 3, mostRecentUnreadMessage: null });
+                expect(result).toEqual({
+                    unreadMessageCount: 3,
+                    mostRecentUnreadMessage: null,
+                    hasActiveConversation: true
+                });
+            });
+
+            it('ChatSDK.getUnreadMessageCount() should leave hasActiveConversation undefined when an older service omits it', async () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.getChatConfig = jest.fn();
+                await chatSDK.initialize();
+                chatSDK.authenticatedUserToken = 'validToken';
+                chatSDK.OCClient = {
+                    getUnreadMessageCount: jest.fn().mockResolvedValue({
+                        unreadMessageCount: 0,
+                        mostRecentUnreadMessage: null
+                    })
+                };
+
+                const result = await chatSDK.getUnreadMessageCount();
+
+                expect(result.hasActiveConversation).toBeUndefined();
             });
 
             it('ChatSDK.getUnreadMessageCount() should throw UndefinedAuthToken when no auth token', async () => {
@@ -6175,7 +6527,95 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 } catch (error) {
                     expect(error).toBeInstanceOf(ChatSDKError);
                     expect((error as ChatSDKError).message).toBe(ChatSDKErrorName.InvalidConversation);
+                    expect((error as ChatSDKError).httpResponseStatusCode).toBe(404);
                 }
+            });
+
+            it('ChatSDK.getUnreadMessageCount() should throw UninitializedChatSDK before making a request', async () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.authenticatedUserToken = 'validToken';
+                const getUnreadMessageCount = jest.fn();
+                chatSDK.OCClient = { getUnreadMessageCount };
+
+                await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({
+                    message: 'UninitializedChatSDK'
+                });
+                expect(getUnreadMessageCount).not.toHaveBeenCalled();
+            });
+
+            it.each([401, 403])('ChatSDK.getUnreadMessageCount() should throw AuthenticationFailure on HTTP %i', async (statusCode) => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.getChatConfig = jest.fn();
+                await chatSDK.initialize();
+                chatSDK.authenticatedUserToken = 'validToken';
+
+                const axiosError = Object.assign(new Error('Request failed'), {
+                    isAxiosError: true,
+                    response: { status: statusCode, data: {} }
+                });
+                chatSDK.OCClient = {
+                    getUnreadMessageCount: jest.fn().mockRejectedValue(axiosError)
+                };
+
+                await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({
+                    message: 'AuthenticationFailure',
+                    httpResponseStatusCode: statusCode
+                });
+            });
+
+            it('ChatSDK.getUnreadMessageCount() should throw FeatureDisabled for the flat Unsupported 404 fault', async () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.getChatConfig = jest.fn();
+                await chatSDK.initialize();
+                chatSDK.authenticatedUserToken = 'validToken';
+
+                const axiosError = Object.assign(new Error('Request failed'), {
+                    isAxiosError: true,
+                    response: { status: 404, data: { code: 'Unsupported' } }
+                });
+                chatSDK.OCClient = {
+                    getUnreadMessageCount: jest.fn().mockRejectedValue(axiosError)
+                };
+
+                await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({
+                    message: 'FeatureDisabled',
+                    httpResponseStatusCode: 404
+                });
+            });
+
+            it.each([429, 503])('ChatSDK.getUnreadMessageCount() should keep retrieval failure for HTTP %i', async (statusCode) => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.getChatConfig = jest.fn();
+                await chatSDK.initialize();
+                chatSDK.authenticatedUserToken = 'validToken';
+
+                const axiosError = Object.assign(new Error('Request failed'), {
+                    isAxiosError: true,
+                    response: { status: statusCode, data: {} }
+                });
+                chatSDK.OCClient = {
+                    getUnreadMessageCount: jest.fn().mockRejectedValue(axiosError)
+                };
+
+                await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({
+                    message: 'UnreadMessageCountRetrievalFailure',
+                    httpResponseStatusCode: statusCode
+                });
+            });
+
+            it('ChatSDK.getUnreadMessageCount() should keep retrieval failure for a network error without a response', async () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfigGlobal);
+                chatSDK.getChatConfig = jest.fn();
+                await chatSDK.initialize();
+                chatSDK.authenticatedUserToken = 'validToken';
+                chatSDK.OCClient = {
+                    getUnreadMessageCount: jest.fn().mockRejectedValue(new Error('Network Error'))
+                };
+
+                await expect(chatSDK.getUnreadMessageCount()).rejects.toMatchObject({
+                    message: 'UnreadMessageCountRetrievalFailure',
+                    httpResponseStatusCode: undefined
+                });
             });
         });
 

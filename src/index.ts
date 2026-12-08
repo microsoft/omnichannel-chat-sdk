@@ -1,4 +1,4 @@
-import { ACSAdapter, ChatAdapter, DirectLineAdapter, GeneralResponse, GetAgentAvailabilityResponse, GetCurrentLiveChatContextResponse, GetLiveChatTranscriptResponse, GetMessagesResponse, GetPersistentChatHistoryResponse, GetPreChatSurveyResponse, GetVoiceVideoCallingResponse, IC3Adapter, MaskingRule, MaskingRules, UploadFileAttachmentResponse } from "./types/response";
+import { ACSAdapter, ChatAdapter, DirectLineAdapter, GeneralResponse, GetAgentAvailabilityResponse, GetCurrentLiveChatContextResponse, GetLiveChatTranscriptResponse, GetMessagesResponse, GetPersistentChatHistoryResponse, GetPreChatSurveyResponse, GetUnreadMessageCountResponse, GetVoiceVideoCallingResponse, IC3Adapter, MaskingRule, MaskingRules, UploadFileAttachmentResponse } from "./types/response";
 import { AmsClient, ChatWidgetLanguage, DataMaskingInfo, LiveChatConfig, LiveWSAndLiveChatEngJoin, Setting, VoiceVideoCallingOptionalParams } from "./types/config";
 import { ChatSDKError, ChatSDKErrorName } from "./core/ChatSDKError";
 import {SDKProvider as OCSDKProvider, uuidv4} from "@microsoft/ocsdk";
@@ -18,6 +18,7 @@ import OnStreamingMessageOptionalParams from "./core/messaging/OnStreamingMessag
 import PersonType from "@microsoft/omnichannel-ic3core/lib/model/PersonType";
 import PolicyViolation from "./core/messaging/PolicyViolation";
 import StreamingMetadata from "./core/messaging/StreamingMetadata";
+import { ChatTokenRenewalStopReason } from "./utils/chatTokenRenewal";
 
 export {
     OmnichannelChatSDK,
@@ -51,6 +52,7 @@ export {
     GeneralResponse,
     GetPreChatSurveyResponse,
     GetLiveChatTranscriptResponse,
+    GetUnreadMessageCountResponse,
     GetPersistentChatHistoryResponse,
     DirectLineAdapter,
     ACSAdapter,
@@ -65,6 +67,7 @@ export {
     OnStreamingMessageOptionalParams,
     PolicyViolation,
     StreamingMetadata,
+    ChatTokenRenewalStopReason,
 }
 
 export default {
