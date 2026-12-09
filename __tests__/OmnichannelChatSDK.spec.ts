@@ -2698,6 +2698,16 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 }
             });
 
+            it('masks from the start of the input when a previous call left the shared regex lastIndex non-zero', () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+                chatSDK.dataMaskingRules = { rules: [{ id: 'B', regex: ruleB }] };
+                chatSDK['compileDataMaskingRegex']();
+
+                chatSDK['regexCompiledForDataMasking'][0].lastIndex = 5;
+
+                expect(chatSDK['transformMessage']({ content: '555-123-456 ok' }).content).toBe('########### ok');
+            });
+
             it.each([
                 { name: 'rule B', pattern: ruleB, fallback: false },
                 { name: 'rule B fallback', pattern: ruleB, fallback: true }

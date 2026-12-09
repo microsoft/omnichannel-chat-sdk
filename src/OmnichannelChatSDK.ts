@@ -2225,6 +2225,7 @@ class OmnichannelChatSDK {
                 let nextIndex = 0;
                 let match: RegExpExecArray | null;
                 let lastIndex = -1;
+                regex.lastIndex = 0;
                 while ((match = regex.exec(input)) !== null) {
                     const filter = this.maskingRegexFilters.get(regex);
                     if (filter && !filter(input, match)) {

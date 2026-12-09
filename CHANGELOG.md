@@ -12,6 +12,14 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Main prereleases now publish with the npm `next` dist-tag and create a GitHub prerelease. Stable release tags use `latest`. Existing versions are not retagged.
+- Release builds validate version metadata as data, use lockfile-only installation, and isolate OIDC permission to tarball publishing.
+- Main prerelease versions include the workflow run number (`X.Y.Z-main.<run>.g<sha>`), so newer builds sort higher. A main publish is skipped when `main` has moved to a newer commit or `next` already has a build from the same or a later run, so re-runs cannot move `next` backwards.
+- Prerelease `v*-*` tags no longer start the npm or package release workflows.
+- The stable release-notes check no longer counts Setext underlines, reference-title lines, HTML entities, or empty-text links as notes.
+- Updated supported Azure Communication and test dependencies, and patched vulnerable transitive dependencies in this repository's install.
+- `@azure/communication-common` 2.5.0 accepts non-empty undecodable chat tokens as opaque values and assigns a fallback expiry. The SDK does not validate token format during initialization, so ACS can reject an unusable token on a later request. Empty tokens also construct. The credential reports an error when it refreshes them.
+- The `axios`, `follow-redirects`, and `js-yaml` overrides apply only to this repository's install. They do not fix consumers' installs.
 - After participant removal, failed lookups record `ConversationDetailsLookupFailed` telemetry. HTTP 401 retains the existing pending check when authenticated-token preflight is enabled. Other non-404 failures keep polling without a pending authentication check, even when preflight is off or disabled.
 - `getUnreadMessageCount` now requires initialization and returns a typed result with optional `hasActiveConversation`. Hosts that match error names must update their handlers. Calls before initialization change from `UnreadMessageCountRetrievalFailure` to `UninitializedChatSDK`. HTTP 401/403 changes from `UnreadMessageCountRetrievalFailure` to `AuthenticationFailure`. HTTP 404 with `Unsupported` changes from `InvalidConversation` to `FeatureDisabled`. Other failures keep their previous names.
 - `sendMessage` failures no longer copy raw error text into `exceptionDetails.errorObject` or the `SendMessages` and ACS `SendMessage` failure telemetry. Both failure events report validated status in `HttpStatus` (`"None"` when unavailable), without logging transport codes, payloads or headers.
@@ -19,7 +27,6 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Bug 6868921: Apply two masking rules without lookbehind on engines that reject them. Report other rejected rules in telemetry and support a leading `(?i)` modifier.
-- Bug 6876298: Replace every matched masking span at its own position and evaluate fallback filters against unchanged input for each rule.
 - After exhausted transient agent-end lookups, make one additional check batch after 10 seconds. Released or replaced sessions discard it.
 - Preserve valid `errorCode` when `code` is malformed, and recognize `retry-after-ms` alongside `x-ms-retry-after-ms` and `Retry-After` on send failures.
 - Retain renewed ACS chat tokens regardless of their expiry relative to the previous token.
@@ -28,6 +35,7 @@ All notable changes to this project will be documented in this file.
 - Agent-end checks ignore terminal responses from an ending or replaced chat. A retained session gets a fresh check after `endChat` rejects. A replaced session discards the old check.
 - Pending agent-end checks now treat HTTP 404 during token-refresh reconciliation as terminal only for the current chat.
 - A final lookup failure during `endChat` now preserves a fresh agent-end check if the close failure retains the same session.
+- Bug 6876298: Replace every matched masking span at its own position and evaluate fallback filters against unchanged input for each rule.
 
 ## [2.1.0] - 2026-11-17
 
