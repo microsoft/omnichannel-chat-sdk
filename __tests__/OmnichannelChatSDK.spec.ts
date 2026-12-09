@@ -2948,14 +2948,19 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 pattern: dinersMaskingPattern,
                 input: '30012345678901',
                 expected: '#0012345678901',
-                cases: ['3 and 30012345678901', 'ref30012345678901', 'ref\n30012345678901', '36123456', '3001234567890123']
+                cases: ['3 and 30012345678901', 'ref30012345678901', 'ref\n30012345678901', '36123456', '3001234567890123',
+                    'invoice30012345678901', 'x30012345678901', '!30012345678901', ' 30012345678901',
+                    'x3001234567890123', '!3001234567890123', 'x'.repeat(10000) + ' 30012345678901',
+                    ' 30012345678901'.repeat(200)]
             },
             {
                 name: 'phone',
                 pattern: phoneMaskingPattern,
                 input: 'call 555-123-456 now',
                 expected: 'call ########### now',
-                cases: ['+1 555-123-456 and 555-123-456', '(0) 791112345', '+\n555123456', '5551234567', '+1234 555123456']
+                cases: ['+1 555-123-456 and 555-123-456', '(0) 791112345', '+\n555123456', '5551234567', '+1234 555123456',
+                    '+123 555123456', '+12 555123456', '+1 555123456', '+555123456', '(0) 555123456',
+                    'x'.repeat(10000) + ' +123 555123456 555123456', ' +123 555123456 555123456'.repeat(200)]
             }
         ])('masks with the captured $name rule when lookbehind is rejected', ({ pattern, input, expected, cases }) => {
             const native = new OmnichannelChatSDK(omnichannelConfig);
@@ -2983,6 +2988,25 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(fallback.regexCompiledForDataMasking).toHaveLength(1);
             expect(fallback.regexCompiledForDataMasking[0].source).not.toMatch(/\(\?<|\(\?i\)/);
             expect(fallback['transformMessage']({ content: input }).content).toBe(expected);
+            const fallbackRegex = fallback['regexCompiledForDataMasking'][0];
+            const filter = fallback['maskingRegexFilters'].get(fallbackRegex);
+            expect(filter).toBeDefined();
+            const longInput = 'x'.repeat(10000) + ' ' + input;
+            fallbackRegex.lastIndex = 0;
+            const candidate = fallbackRegex.exec(longInput);
+            expect(candidate).not.toBeNull();
+            const slice = jest.spyOn(String.prototype, 'slice');
+            try {
+                filter!(longInput, candidate!);
+                for (const [start, end] of slice.mock.calls) {
+                    expect(end).toBeDefined();
+                    expect(end! - start!).toBeLessThanOrEqual(pattern === dinersMaskingPattern ? 13 : 5);
+                }
+                expect(slice).toHaveBeenCalledTimes(pattern === dinersMaskingPattern ? 2 : 1);
+            } finally {
+                slice.mockRestore();
+                fallbackRegex.lastIndex = 0;
+            }
             const matches = (sdk: ChatSDK, content: string, start: number) => {
                 const regex = sdk['regexCompiledForDataMasking'][0];
                 const filter = sdk['maskingRegexFilters'].get(regex);

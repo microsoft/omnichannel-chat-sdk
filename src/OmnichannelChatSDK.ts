@@ -3852,14 +3852,15 @@ class OmnichannelChatSDK {
                     if (rule.regex === dinersMaskingPattern) {
                         regex = /\d(?=(\d{0,9})\d{4}\b)/g;
                         filter = (content, match) => {
-                            const before = content.slice(0, match.index);
-                            const throughLookahead = content.slice(0, match.index + 1 + match[1].length);
+                            const before = content.slice(Math.max(0, match.index - 7), match.index);
+                            const end = match.index + 1 + match[1].length;
+                            const throughLookahead = content.slice(Math.max(0, end - 13), end);
                             return !/(?:ref|policy|case|invoice|order|ticket)$/i.test(before)
                                 && /\b3(?:0[0-5]|6|8|9)\d{0,9}$/.test(throughLookahead);
                         };
                     } else if (rule.regex === phoneMaskingPattern) {
                         regex = /\b[1-9]\d{2}(?:[-\s.]?\d{3}){2}\b/g;
-                        filter = (content, match) => !/(?:\+|\+\d{1,3}\s|\(0\)\s)$/.test(content.slice(0, match.index));
+                        filter = (content, match) => !/(?:\+|\+\d{1,3}\s|\(0\)\s)$/.test(content.slice(Math.max(0, match.index - 5), match.index));
                     } else if (rule.regex.startsWith('(?i)')) {
                         regex = new RegExp(rule.regex.slice(4), 'gi');
                     } else {
