@@ -85,6 +85,7 @@ enum TelemetryEvent {
     AuthTokenRejected = "AuthTokenRejected",
     ConversationDetailsLookupFailed = "ConversationDetailsLookupFailed",
     PendingAgentEndCheckSettled = "PendingAgentEndCheckSettled",
+    DataMaskingRuleCompilationFailed = "DataMaskingRuleCompilationFailed",
 }
 
 export default TelemetryEvent;
