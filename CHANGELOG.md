@@ -23,6 +23,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Map French Canadian LCID 3084 to `fr-ca` in session, agent availability, survey, and transcript email requests (AB#6876859).
 - After exhausted transient agent-end lookups, make one additional check batch after 10 seconds. Released or replaced sessions discard it.
 - Preserve valid `errorCode` when `code` is malformed, and recognize `retry-after-ms` alongside `x-ms-retry-after-ms` and `Retry-After` on send failures.
 - Retain renewed ACS chat tokens regardless of their expiry relative to the previous token.

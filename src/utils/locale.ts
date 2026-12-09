@@ -13,6 +13,7 @@ const localeList: any = { // eslint-disable-line @typescript-eslint/no-explicit-
     "1069": "eu-es",
     "1035": "fi-fi",
     "1036": "fr-fr",
+    "3084": "fr-ca",
     "1110": "gl-es",
     "1037": "he-il",
     "1081": "hi-in",
