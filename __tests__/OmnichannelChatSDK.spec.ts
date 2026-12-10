@@ -2708,6 +2708,16 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 expect(chatSDK['transformMessage']({ content: '555-123-456 ok' }).content).toBe('########### ok');
             });
 
+            it('keeps line breaks inside a matched span unmasked', () => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
+                chatSDK.dataMaskingRules = { rules: [{ id: 'S', regex: String.raw`a[\s\S]+b` }] };
+                chatSDK['compileDataMaskingRegex']();
+
+                for (const sep of ['\n', '\r', '\r\n']) {
+                    expect(chatSDK['transformMessage']({ content: `x a${sep}b y` }).content).toBe(`x #${sep}# y`);
+                }
+            });
+
             it.each([
                 { name: 'rule B', pattern: ruleB, fallback: false },
                 { name: 'rule B fallback', pattern: ruleB, fallback: true }
@@ -2747,7 +2757,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                     .toBe('+1 555-123-456 and ###########');
             });
 
-            it('masks line breaks with a literal configured mask character', () => {
+            it('keeps line breaks unmasked inside a matched span and masks with a literal configured mask character', () => {
                 const chatSDK = new OmnichannelChatSDK(omnichannelConfig, {
                     dataMasking: { disable: false, maskingCharacter: '$' }
                 });
@@ -2757,7 +2767,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 chatSDK['compileDataMaskingRegex']();
 
                 expect(chatSDK['transformMessage']({ content: 'secret\nvalue end' }).content)
-                    .toBe('$$$$$$$$$$$$ $$$');
+                    .toBe('$$$$$$\n$$$$$ $$$');
             });
 
             it('applies later rules to the output of earlier rules', () => {

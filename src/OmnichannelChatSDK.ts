@@ -2239,7 +2239,7 @@ class OmnichannelChatSDK {
                     }
                     lastIndex = regex.lastIndex;
 
-                    maskedContent += input.slice(nextIndex, match.index) + this.maskingCharacter.repeat(match[0].length);
+                    maskedContent += input.slice(nextIndex, match.index) + match[0].replace(/./g, () => this.maskingCharacter);
                     nextIndex = match.index + match[0].length;
                 }
                 content = maskedContent + input.slice(nextIndex);
