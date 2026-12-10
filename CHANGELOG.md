@@ -36,6 +36,7 @@ All notable changes to this project will be documented in this file.
 - Agent-end checks ignore terminal responses from an ending or replaced chat. A retained session gets a fresh check after `endChat` rejects. A replaced session discards the old check.
 - Pending agent-end checks now treat HTTP 404 during token-refresh reconciliation as terminal only for the current chat.
 - A final lookup failure during `endChat` now preserves a fresh agent-end check if the close failure retains the same session.
+- Bug 6876298: Replace every matched masking span at its own position and evaluate fallback filters against unchanged input for each rule.
 
 ## [2.1.0] - 2026-11-17
 

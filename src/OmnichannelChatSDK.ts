@@ -2213,7 +2213,6 @@ class OmnichannelChatSDK {
             return message;
         }
         let { content } = message;
-        let match;
 
         if(this.regexCompiledForDataMasking.length === 0) {
             return message;
@@ -2221,10 +2220,15 @@ class OmnichannelChatSDK {
 
         for (const regex of this.regexCompiledForDataMasking) {
             try {
+                const input = content;
+                let maskedContent = "";
+                let nextIndex = 0;
+                let match: RegExpExecArray | null;
                 let lastIndex = -1;
-                while ((match = regex.exec(content)) !== null) {
+                regex.lastIndex = 0;
+                while ((match = regex.exec(input)) !== null) {
                     const filter = this.maskingRegexFilters.get(regex);
-                    if (filter && !filter(content, match)) {
+                    if (filter && !filter(input, match)) {
                         regex.lastIndex = match.index + 1;
                         continue;
                     }
@@ -2235,10 +2239,10 @@ class OmnichannelChatSDK {
                     }
                     lastIndex = regex.lastIndex;
 
-                    const replaceStr = match[0].replace(/./g, this.maskingCharacter);
-                    content = content.replace(match[0], replaceStr);
+                    maskedContent += input.slice(nextIndex, match.index) + match[0].replace(/./g, () => this.maskingCharacter);
+                    nextIndex = match.index + match[0].length;
                 }
-                match = null;
+                content = maskedContent + input.slice(nextIndex);
             } catch (error) {
                 // Log error for invalid regex but continue processing other rules
                 this.debug && console.error(`[OmnichannelChatSDK][transformMessage] Data masking regex failed for rule ${regex}: ${error}`);
