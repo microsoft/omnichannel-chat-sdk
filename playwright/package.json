@@ -15,7 +15,7 @@
   "author": "Microsoft Corporation",
   "license": "MIT",
   "devDependencies": {
-    "@babel/cli": "^7.26.10",
+    "@babel/cli": "^8.1.5",
     "@babel/core": "^7.26.10",
     "@babel/preset-env": "^7.26.10",
     "@playwright/test": "^1.28.1",
