@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-23
+
+Error-name summary for hosts that match `ChatSDKError` names. No error name is renamed or removed since 2.1.0. Three names are new: `AuthenticationExpired`, `AuthenticationFailure` and `ConversationClosureRetryable`. Three call paths change the name they throw: `getUnreadMessageCount()` (before initialization: `UninitializedChatSDK`; HTTP 401/403: `AuthenticationFailure`; HTTP 404 with `Unsupported`: `FeatureDisabled`), `startChat({ liveChatContext })` (conversation-details lookup failures other than HTTP 404: `ConversationDetailsRetrievalFailure`, was `InvalidConversation`), and `endChat()` (an HTTP 401 with session retention: `AuthenticationExpired`; a retryable closure failure: `ConversationClosureRetryable`; both were `ConversationClosureFailure`).
+
 ### Added
 
 - `sendMessage` failures (`ChatSDKSendMessageFailed`) now set `httpResponseStatusCode` when the transport reports one, and add optional bounded `code` and `retryAfterMs` fields to `ChatSDKError`. Retry delays are capped at 2147483647 milliseconds to avoid timer overflow; no retries are added. Hosts that classify errors by HTTP status will see send failures move into their status-based branches.
