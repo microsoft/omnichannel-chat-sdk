@@ -457,8 +457,9 @@ class OmnichannelChatSDK {
 
             this.useCoreServicesOrgUrlIfNotSet();
             await Promise.all([this.loadInitComponents(), this.loadChatConfig(optionalParams)]);
-            // this will load ams in the background, without holding the load
-            this.loadAmsClient();
+            void this.loadAmsClient().catch(() => {
+                // The background load already recorded the failure and set the attachment client state to ERROR.
+            });
             this.isInitialized = true;
             this.scenarioMarker.completeScenario(TelemetryEvent.InitializeChatSDKParallel);
         } catch (error) {
