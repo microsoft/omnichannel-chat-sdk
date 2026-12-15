@@ -3,18 +3,11 @@
  */
 
 import { whitelistedUrls, isUrlWhitelisted, shouldUseFramedMode, regionBasedSupportedUrls, isRegionBasedUrlSupported, retrieveRegionBasedUrl } from "../../src/utils/AMSClientUtils";
-import * as AMSFramedClient from "@microsoft/omnichannel-amsclient/lib/FramedClient";
-
-jest.mock("@microsoft/omnichannel-amsclient/lib/FramedClient", () => ({
-    ...jest.requireActual("@microsoft/omnichannel-amsclient/lib/FramedClient"),
-    supportsRegionalVersionedIframe: false
-}));
 
 describe("AMSClientUtils", () => {
     const { location } = window;
 
     afterEach((): void => {
-        Reflect.set(AMSFramedClient, "supportsRegionalVersionedIframe", false);
         jest.restoreAllMocks();
     });
 
@@ -97,8 +90,7 @@ describe("AMSClientUtils", () => {
         expect(regionBasedUrl).toBe("");
     });
 
-    it("retrieveRegionBasedUrl() should return region based url accordingly", () => {
-        Reflect.set(AMSFramedClient, "supportsRegionalVersionedIframe", true);
+    it("selects the regional base for each supported host with the installed AMS client", () => {
         for (const url of regionBasedSupportedUrls) {
             const widgetSnippetBaseUrl = url;
             const regionBasedUrl = retrieveRegionBasedUrl(widgetSnippetBaseUrl);
@@ -119,19 +111,9 @@ describe("AMSClientUtils", () => {
         }
     });
 
-    it("retrieveRegionBasedUrl() selects the regional base for a capable AMS client", () => {
-        const url = regionBasedSupportedUrls[0];
-        Reflect.set(AMSFramedClient, "supportsRegionalVersionedIframe", true);
-        for (const version of ['0.1.8', '0.1.10', '0.1.11', '0.1.12', '0.2.0']) {
-            jest.replaceProperty(require('@microsoft/omnichannel-amsclient/package.json'), 'version', version);
-            const regionBasedUrl = retrieveRegionBasedUrl(url);
-            expect(regionBasedUrl).toBe(`${url}/livechatwidget/amsclient`);
-        }
-    });
-
-    it("keeps the fallback for the installed AMS client without regional version support", () => {
-        const installedClient = jest.requireActual("@microsoft/omnichannel-amsclient/lib/FramedClient");
-        expect(Reflect.get(installedClient, "supportsRegionalVersionedIframe")).toBeUndefined();
+    it.each([false, undefined])("uses the fallback when regional iframe support is %s", (support) => {
+        const client = jest.requireActual<{ supportsRegionalVersionedIframe?: boolean }>("@microsoft/omnichannel-amsclient/lib/FramedClient");
+        jest.replaceProperty(client, "supportsRegionalVersionedIframe", support);
         expect(retrieveRegionBasedUrl(regionBasedSupportedUrls[0])).toBe("");
     });
 });

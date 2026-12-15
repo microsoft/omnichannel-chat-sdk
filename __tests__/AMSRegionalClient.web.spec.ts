@@ -12,23 +12,19 @@ jest.mock("@microsoft/omnichannel-amsclient", () => ({
 
 jest.mock("../src/core/messaging/ACSClient", () => ({ __esModule: true, default: jest.fn() }));
 
-jest.mock("@microsoft/omnichannel-amsclient/lib/FramedClient", () => ({
-    __esModule: true,
-    supportsRegionalVersionedIframe: true
-}));
-
-it("passes the regional base to a capable framed AMS client without appending latest", async () => {
+it.each([
+    [false, "https://oc-cdn-public.azureedge.net/livechatwidget/amsclient"],
+    [true, ""]
+] as const)("passes the expected framed AMS base when disableAMSRegionBasedUrl is %s", async (disableAMSRegionBasedUrl, baseUrl) => {
     const sdk = new OmnichannelChatSDK(
         { orgUrl: "https://example.omnichannelengagementhub.com", orgId: "org-id", widgetId: "widget-id" },
-        { telemetry: { disable: true } }
+        { telemetry: { disable: true }, internalConfig: { disableAMSRegionBasedUrl } }
     );
     sdk["widgetSnippetBaseUrl"] = "https://oc-cdn-public.azureedge.net";
     sdk["isAMSClientAllowed"] = true;
     await sdk["loadAmsClient"]();
-    expect(createAMSClient).toHaveBeenCalledWith(expect.objectContaining({
+    expect(createAMSClient).toHaveBeenLastCalledWith(expect.objectContaining({
         framedMode: true,
-        baseUrl: "https://oc-cdn-public.azureedge.net/livechatwidget/amsclient"
+        baseUrl
     }));
-    const config = jest.mocked(createAMSClient).mock.calls[0][0];
-    expect(config.baseUrl).not.toContain("latest");
 });

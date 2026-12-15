@@ -1,5 +1,5 @@
 import { isBrowser } from "./platform";
-import * as AMSFramedClient from "@microsoft/omnichannel-amsclient/lib/FramedClient";
+import { supportsRegionalVersionedIframe } from "@microsoft/omnichannel-amsclient/lib/FramedClient";
 
 export const whitelistedUrls = [
     "https://oc-cdn-ppe2.azureedge.net",
@@ -57,7 +57,7 @@ export const isRegionBasedUrlSupported = (widgetSnippetBaseUrl: string) => {
 export const retrieveRegionBasedUrl = (widgetSnippetBaseUrl: string) => {
     const isUrlSupported = isRegionBasedUrlSupported(widgetSnippetBaseUrl);
     if (isBrowser() && widgetSnippetBaseUrl && isUrlSupported &&
-        Reflect.get(AMSFramedClient, "supportsRegionalVersionedIframe") === true) {
+        supportsRegionalVersionedIframe === true) {
         const regionBasedUrl = `${widgetSnippetBaseUrl}/livechatwidget/amsclient`;
         return regionBasedUrl;
     }
