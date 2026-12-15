@@ -137,6 +137,46 @@ it("keeps the upload error and does not block a new chat on the previous chat's 
     expect(sdk.AMSClient).toBeNull();
 });
 
+it.each(["chat-a", "chat-b"])("isolates an in-flight recovery from the next session for %s", async nextChatId => {
+    const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
+    sdk["getChatConfig"] = jest.fn();
+    sdk["isAMSClientAllowed"] = true;
+    let finishOldLoad!: (client: FramedClient) => void;
+    const oldClient = new FramedClient();
+    oldClient.initialize = jest.fn();
+    oldClient.dispose = jest.fn();
+    oldClient.getViewStatus = jest.fn().mockResolvedValue({ view_location: "old" });
+    oldClient.getView = jest.fn().mockResolvedValue(new Blob(["previous session"]));
+    const newClient = new FramedClient();
+    newClient.initialize = jest.fn();
+    const blob = new Blob(["new session"]);
+    newClient.getViewStatus = jest.fn().mockResolvedValue({ view_location: "view" });
+    newClient.getView = jest.fn().mockResolvedValue(blob);
+    jest.mocked(createAMSClient).mockRejectedValueOnce(new Error("timeout"))
+        .mockImplementationOnce(() => new Promise(resolve => { finishOldLoad = resolve; }))
+        .mockResolvedValueOnce(newClient);
+    await sdk.initialize({ useParallelLoad: true });
+    sdk["chatToken"] = { chatId: "chat-a", token: "old" };
+    jest.spyOn(platform, "isNode").mockReturnValueOnce(false);
+    await sdk.createChatAdapter();
+    const oldManager = jest.mocked(createACSAdapter).mock.calls[0][8];
+    const oldLoad = sdk["getAMSClient"]();
+    sdk["releaseEndedChat"]();
+    sdk["chatToken"] = { chatId: nextChatId, token: "new" };
+    const download = sdk.downloadFileAttachment({ id: "id", type: "text/plain" });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    finishOldLoad(oldClient);
+    const [previous, current] = await Promise.all([oldLoad, download]);
+    expect(previous).toBeNull();
+    expect(oldClient.initialize).not.toHaveBeenCalled();
+    expect(oldClient.dispose).toHaveBeenCalledTimes(1);
+    expect(current).toBe(blob);
+    expect(newClient.initialize).toHaveBeenCalledWith({ chatToken: sdk["chatToken"] });
+    expect(sdk["AMSClientLoadCurrentState"]).toBe(AMSClientLoadStates.LOADED);
+    await oldManager.downloadFiles([{ fileId: "id", metadata: { fileName: "old.txt", contentType: "text/plain" } }]);
+    expect(newClient.getView).toHaveBeenCalledTimes(1);
+});
+
 it("lets a new chat use a parallel retry that started before the chat", async () => {
     const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
     sdk["getChatConfig"] = jest.fn();
