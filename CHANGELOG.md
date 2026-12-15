@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Updated the SDK development tools, the local `axios` and `js-yaml` overrides, and the Playwright harness Babel and YAML dependencies. Published runtime dependency ranges are unchanged.
 - Main prereleases now publish with the npm `next` dist-tag and create a GitHub prerelease. Stable release tags use `latest`. Existing versions are not retagged.
 - Release builds validate version metadata as data, use lockfile-only installation, and isolate OIDC permission to tarball publishing.
 - Main prerelease versions include the workflow run number (`X.Y.Z-main.<run>.g<sha>`), so newer builds sort higher. A main publish is skipped when `main` has moved to a newer commit or `next` already has a build from the same or a later run, so re-runs cannot move `next` backwards.
