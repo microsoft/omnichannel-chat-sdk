@@ -15,6 +15,10 @@ import ScenarioMarker from "../src/telemetry/ScenarioMarker";
 import ChatAdapterProtocols from "../src/core/messaging/ChatAdapterProtocols";
 import ConversationMode from '../src/core/ConversationMode';
 import FileSharingProtocolType from "@microsoft/omnichannel-ic3core/lib/model/FileSharingProtocolType";
+import FramedClient, { LoadIframeState } from "@microsoft/omnichannel-amsclient/lib/FramedClient";
+import FramedlessClient from "@microsoft/omnichannel-amsclient/lib/FramedlessClient";
+import { version as amsVersion } from "@microsoft/omnichannel-amsclient/package.json";
+import { dependencies } from "../package.json";
 import IFileInfo from "@microsoft/omnichannel-ic3core/lib/interfaces/IFileInfo";
 import IFileMetadata from "@microsoft/omnichannel-ic3core/lib/model/IFileMetadata";
 import IMessage from "@microsoft/omnichannel-ic3core/lib/model/IMessage";
@@ -3672,6 +3676,64 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 expect(sdk.scenarioMarker.failScenario).not.toHaveBeenCalled();
             });
 
+            function framedDownloadClient(): FramedClient {
+                const origin = 'https://iframe.example';
+                const frame = Object.assign(new EventTarget(), {
+                    location: new URL(`${origin}?clientId=fixture&telemetry=false`),
+                    postMessage(data: unknown) {
+                        frame.dispatchEvent(new MessageEvent('message', { data }));
+                    }
+                });
+                const parent = {
+                    location: new URL(origin),
+                    addEventListener: jest.fn(),
+                    postMessage(data: unknown) {
+                        const event = new MessageEvent('message', { data, origin });
+                        return client.handleEvent(Object.defineProperty(event, 'source', { value: frame }));
+                    }
+                };
+                Object.assign(global, { window: parent });
+                const client = new FramedClient(undefined, { baseUrl: origin });
+                // Replace only the iframe load and window boundary, not AMS request or response handling.
+                Object.assign(client, { clientId: 'fixture', loadIframeState: LoadIframeState.Loaded, targetWindow: frame });
+                Object.assign(global, { window: Object.assign(frame, { parent }) });
+                jest.isolateModules(() => require('@microsoft/omnichannel-amsclient/lib/IframeCommunicator'));
+                Object.assign(global, { window: parent });
+                return client;
+            }
+
+            // Set RUN_AMS_HTTP_REGRESSION=1 to reproduce the failure on the legacy pin.
+            const legacyPin = dependencies['@microsoft/omnichannel-amsclient'] === '0.2.0' && amsVersion === '0.2.0';
+            const describeHttp = legacyPin && process.env.RUN_AMS_HTTP_REGRESSION !== '1' ? describe.skip : describe;
+            describeHttp.each(['frameless', 'framed'])(`%s AMS ${amsVersion} after a passed scan`, (transport) => {
+                it.each([404, 500])('rejects HTTP %i without reading the error Blob', async (status) => {
+                    const { sdk } = downloadFixture({ status: 'passed' });
+                    const amsEndpoint = 'https://ams.example';
+                    const view = `${amsEndpoint}/file`;
+                    const response = new Response('error body', { status });
+                    const originalWindow = global.window;
+                    const fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('Unexpected AMS request'))
+                        .mockResolvedValueOnce(Response.json({ view_location: view, scan: { status: 'passed' } }))
+                        .mockResolvedValueOnce(response);
+                    try {
+                        const client = transport === 'framed' ? framedDownloadClient() : new FramedlessClient();
+                        Object.assign(client, { chatToken: { chatId: 'fixture-chat', token: 'fixture', amsEndpoint } });
+                        sdk.getAMSClient.mockResolvedValue(client);
+
+                        const result = sdk.downloadFileAttachment(metadata, { requireScanVerdict: true });
+                        await expect(result).rejects.toThrow('DownloadFileAttachmentFailed');
+                        expect(fetch).toHaveBeenCalledTimes(2);
+                        expect(fetch).toHaveBeenNthCalledWith(2, view, expect.objectContaining({ method: 'GET' }));
+                        expect(response.bodyUsed).toBe(false);
+                        expect(sdk.scenarioMarker.failScenario).toHaveBeenCalledTimes(1);
+                        expect(sdk.scenarioMarker.completeScenario).not.toHaveBeenCalled();
+                    } finally {
+                        fetch.mockRestore();
+                        global.window = originalWindow;
+                    }
+                });
+            });
+
             it.each([true, false])('retains both overlapping outcomes when the first download succeeds=%p', async (firstSucceeds) => {
                 const { sdk, amsClient, blob } = downloadFixture({ status: 'passed' });
                 sdk.scenarioMarker = new ScenarioMarker(omnichannelConfig);
@@ -3758,6 +3820,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                     expect(error).toBeInstanceOf(Error);
                     expect(error.message).toBe('DownloadFileAttachmentFailed');
                     expect(error).not.toHaveProperty('reason');
+                    expect(sdk.scenarioMarker.completeScenario).not.toHaveBeenCalled();
                     expect(sdk.scenarioMarker.failScenario).toHaveBeenCalledTimes(1);
                     expect(sdk.scenarioMarker.failScenario).toHaveBeenCalledWith('DownloadFileAttachment', {
                         RequestId: sdk.requestId,
