@@ -94,6 +94,7 @@ import PluggableLogger from "@microsoft/omnichannel-amsclient/lib/PluggableLogge
 import PostChatContext from "./core/PostChatContext";
 import ProtocolType from "@microsoft/omnichannel-ic3core/lib/interfaces/ProtocoleType";
 import ScenarioMarker from "./telemetry/ScenarioMarker";
+import ScenarioType from "./telemetry/ScenarioType";
 import SetAuthTokenProviderOptionalParams from "./core/SetAuthTokenProviderOptionalParams";
 import StartChatOptionalParams from "./core/StartChatOptionalParams";
 import { SurveyProvider } from "./core/SurveyProvider";
@@ -124,6 +125,8 @@ import validateOmnichannelConfig from "./validators/OmnichannelConfigValidator";
 import validatePrefetchedLiveChatConfig from "./validators/prefetchedConfigValidator";
 
 const maxPendingAgentEndReconcileAttempts = 3;
+const dinersMaskingPattern = '(?<![Rr][Ee][Ff])(?<![Pp][Oo][Ll][Ii][Cc][Yy])(?<![Cc][Aa][Ss][Ee])(?<![Ii][Nn][Vv][Oo][Ii][Cc][Ee])(?<![Oo][Rr][Dd][Ee][Rr])(?<![Tt][Ii][Cc][Kk][Ee][Tt])\\d(?=\\d{0,9}(?<=\\b3(?:0[0-5]|6|8|9)\\d{0,9})\\d{4}\\b)';
+const phoneMaskingPattern = '\\b(?<!\\+)(?<!\\+\\d\\s)(?<!\\+\\d{2}\\s)(?<!\\+\\d{3}\\s)(?<!\\(0\\)\\s)[1-9]\\d{2}(?:[-\\s.]?\\d{3}){2}\\b';
 
 class OmnichannelChatSDK {
     private debug: boolean;
@@ -190,6 +193,7 @@ class OmnichannelChatSDK {
     private debugACS = false;
     private detailedDebugEnabled = false;
     private regexCompiledForDataMasking: RegExp[] = [];
+    private maskingRegexFilters = new Map<RegExp, (content: string, match: RegExpExecArray) => boolean>();
     private isEndingChat = false;
     // Incremented each time a chat session is released, so async work started for an earlier session can detect it.
     private chatSessionGeneration = 0;
@@ -2209,7 +2213,6 @@ class OmnichannelChatSDK {
             return message;
         }
         let { content } = message;
-        let match;
 
         if(this.regexCompiledForDataMasking.length === 0) {
             return message;
@@ -2217,8 +2220,18 @@ class OmnichannelChatSDK {
 
         for (const regex of this.regexCompiledForDataMasking) {
             try {
+                const input = content;
+                let maskedContent = "";
+                let nextIndex = 0;
+                let match: RegExpExecArray | null;
                 let lastIndex = -1;
-                while ((match = regex.exec(content)) !== null) {
+                regex.lastIndex = 0;
+                while ((match = regex.exec(input)) !== null) {
+                    const filter = this.maskingRegexFilters.get(regex);
+                    if (filter && !filter(input, match)) {
+                        regex.lastIndex = match.index + 1;
+                        continue;
+                    }
                     // Prevent infinite loop from zero-width matches
                     if (regex.lastIndex === lastIndex) {
                         this.debug && console.warn(`[OmnichannelChatSDK][transformMessage] Data masking regex caused zero-width match, skipping rule ${regex}`);
@@ -2226,10 +2239,10 @@ class OmnichannelChatSDK {
                     }
                     lastIndex = regex.lastIndex;
 
-                    const replaceStr = match[0].replace(/./g, this.maskingCharacter);
-                    content = content.replace(match[0], replaceStr);
+                    maskedContent += input.slice(nextIndex, match.index) + match[0].replace(/./g, () => this.maskingCharacter);
+                    nextIndex = match.index + match[0].length;
                 }
-                match = null;
+                content = maskedContent + input.slice(nextIndex);
             } catch (error) {
                 // Log error for invalid regex but continue processing other rules
                 this.debug && console.error(`[OmnichannelChatSDK][transformMessage] Data masking regex failed for rule ${regex}: ${error}`);
@@ -3828,12 +3841,56 @@ class OmnichannelChatSDK {
 
     private compileDataMaskingRegex(): void {
         this.regexCompiledForDataMasking = [];
-        for (const rule of this.dataMaskingRules.rules) {
+        this.maskingRegexFilters.clear();
+        for (let index = 0; index < this.dataMaskingRules.rules.length; index++) {
+            const rule = this.dataMaskingRules.rules[index];
             try {
-                const regex = new RegExp(rule.regex, 'g');
+                let regex: RegExp;
+                let filter: ((content: string, match: RegExpExecArray) => boolean) | undefined;
+                try {
+                    regex = new RegExp(rule.regex, 'g');
+                } catch (error) {
+                    if (!(error instanceof SyntaxError)) {
+                        throw error;
+                    }
+                    if (rule.regex === dinersMaskingPattern) {
+                        regex = /\d(?=(\d{0,9})\d{4}\b)/g;
+                        filter = (content, match) => {
+                            const before = content.slice(Math.max(0, match.index - 7), match.index);
+                            const end = match.index + 1 + match[1].length;
+                            const throughLookahead = content.slice(Math.max(0, end - 13), end);
+                            return !/(?:ref|policy|case|invoice|order|ticket)$/i.test(before)
+                                && /\b3(?:0[0-5]|6|8|9)\d{0,9}$/.test(throughLookahead);
+                        };
+                    } else if (rule.regex === phoneMaskingPattern) {
+                        regex = /\b[1-9]\d{2}(?:[-\s.]?\d{3}){2}\b/g;
+                        filter = (content, match) => !/(?:\+|\+\d{1,3}\s|\(0\)\s)$/.test(content.slice(Math.max(0, match.index - 5), match.index));
+                    } else if (rule.regex.startsWith('(?i)')) {
+                        regex = new RegExp(rule.regex.slice(4), 'gi');
+                    } else {
+                        throw error;
+                    }
+                }
                 this.regexCompiledForDataMasking.push(regex);
+                if (filter) {
+                    this.maskingRegexFilters.set(regex, filter);
+                }
             } catch (e) {
-                console.error(`Error compiling regex for data masking rule id ${rule.id}: ${e}`);
+                const errorName = e instanceof SyntaxError ? 'SyntaxError' : 'Error';
+                console.error(`Error compiling data masking rule ${index}: ${errorName}`);
+                try {
+                    this.telemetry?.warn({
+                        ChatSDKRuntimeId: this.runtimeId,
+                        Event: TelemetryEvent.DataMaskingRuleCompilationFailed,
+                        OrgId: this.omnichannelConfig.orgId,
+                        OrgUrl: this.omnichannelConfig.orgUrl,
+                        WidgetId: this.omnichannelConfig.widgetId,
+                        RequestId: this.requestId,
+                        RuleIndex: index
+                    }, ScenarioType.EVENTS);
+                } catch {
+                    console.error('Failed to report a data masking rule compilation error in telemetry.');
+                }
             }
         }
     }

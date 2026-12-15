@@ -7,21 +7,30 @@ on:
       - 'hotfix/**'
     tags:
       - 'v*'
+      - '!v*-*'
   workflow_dispatch:
+
+concurrency:
+  group: npm-release-${{ github.ref }}
+  queue: max
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  publish:
+  build:
     if: github.repository == 'microsoft/omnichannel-chat-sdk'
     runs-on: ubuntu-latest
     outputs:
       release-tarball: ${{ steps.pack-release.outputs.filename }}
+      dist-tag: ${{ steps.release.outputs.tag }}
+      node-version: ${{ steps.release.outputs.node-version }}
+      package-version: ${{ steps.release.outputs.version }}
     steps:
       - name: Checking out for ${{ github.ref }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Use Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -29,64 +38,96 @@ jobs:
           node-version-file: .nvmrc
           registry-url: https://registry.npmjs.org
 
-      - name: Update package version from git
-        if: ${{ github.ref == 'refs/heads/main' }}
-        run: npx version-from-git --no-git-tag-version
+      - name: Test release metadata validation
+        run: node --test .github/scripts/prepare-release.test.cjs
 
-      - name: Read package.json
-        id: read-package-json
-        run: |
-          echo "name=$(jq -r '.name' package.json)" >> "$GITHUB_OUTPUT"
-          echo "version=$(jq -r '.version' package.json)" >> "$GITHUB_OUTPUT"
+      - name: Prepare release metadata
+        id: release
+        run: node .github/scripts/prepare-release.cjs
 
-      - name: Validate release tag
+      - name: Validate stable release notes
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-        run: |
-          EXPECTED_TAG="v${{ steps.read-package-json.outputs.version }}"
-          if [[ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]]; then
-            echo "::error::Release tag ${GITHUB_REF_NAME} does not match package version ${{ steps.read-package-json.outputs.version }}."
-            exit 1
-          fi
-          if [[ "${{ steps.read-package-json.outputs.version }}" == *-* ]]; then
-            echo "::error::Release tags cannot publish prerelease versions with the latest npm dist-tag."
-            exit 1
-          fi
+        env:
+          PACKAGE_VERSION: ${{ steps.release.outputs.version }}
+        run: bash .github/scripts/validate-release-notes.sh CHANGELOG.md "$PACKAGE_VERSION"
 
-      - name: Determine npm dist-tag
-        id: dist-tag
-        run: |
-          if [[ "${{ github.ref }}" == refs/heads/hotfix/* ]]; then
-            echo "tag=hotfix" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=latest" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Set main prerelease version
+        if: github.ref == 'refs/heads/main'
+        env:
+          PACKAGE_VERSION: ${{ steps.release.outputs.version }}
+        run: npm version "$PACKAGE_VERSION" --no-git-tag-version --ignore-scripts
 
       - name: Install packages
-        run: npm install
+        run: npm ci --ignore-scripts
 
       - name: Build
         run: npm run build:tsc
 
       - name: Pack release tarball
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         id: pack-release
-        run: echo "filename=$(npm pack --json | jq -r '.[0].filename')" >> "$GITHUB_OUTPUT"
+        env:
+          PACKAGE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          tarball=$(npm pack --ignore-scripts --json | jq -r '.[0].filename')
+          test "$(tar -xOzf "$tarball" package/package.json | jq -r '.version')" = "$PACKAGE_VERSION"
+          echo "filename=$tarball" >> "$GITHUB_OUTPUT"
 
       - name: Upload release tarball
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npm-tarball
           path: ${{ steps.pack-release.outputs.filename }}
           if-no-files-found: error
 
-      - name: Publish release tarball
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-        run: npx npm@11.12.1 publish "${{ steps.pack-release.outputs.filename }}" --provenance --tag ${{ steps.dist-tag.outputs.tag }} --access public
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      release-tarball: ${{ needs.build.outputs.release-tarball }}
+      package-version: ${{ needs.build.outputs.package-version }}
+      published: ${{ steps.main-head.outputs.current != 'false' }}
+    steps:
+      - name: Use Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ needs.build.outputs.node-version }}
+          registry-url: https://registry.npmjs.org
 
-      - name: Publish ${{ steps.read-package-json.outputs.name }}@${{ steps.read-package-json.outputs.version }}
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        run: npx npm@11.12.1 publish --provenance --tag ${{ steps.dist-tag.outputs.tag }} --access public
+      - name: Download release tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-tarball
+
+      - name: Skip next publish when a newer main build exists
+        id: main-head
+        if: needs.build.outputs.dist-tag == 'next'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_AUTH_TOKEN: ''
+          PACKAGE_NAME: '@microsoft/omnichannel-chat-sdk'
+        run: |
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          next_version=$(npm view "$PACKAGE_NAME" dist-tags.next)
+          next_run=$(printf '%s\n' "$next_version" | sed -n 's/^.*-main\.\([1-9][0-9]*\)\.g[0-9a-f]\{7\}$/\1/p')
+          if [ "$head_sha" != "$GITHUB_SHA" ]; then
+            echo "::notice::main is now at $head_sha. Skipping the next publish for $GITHUB_SHA so next does not move backwards."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          elif [ -n "$next_run" ] && [ "$next_run" -ge "$GITHUB_RUN_NUMBER" ]; then
+            echo "::notice::next is $next_version from run $next_run. Skipping the next publish for run $GITHUB_RUN_NUMBER so next does not move backwards."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish release tarball
+        if: steps.main-head.outputs.current != 'false'
+        env:
+          RELEASE_TARBALL: ${{ needs.build.outputs.release-tarball }}
+          NPM_DIST_TAG: ${{ needs.build.outputs.dist-tag }}
+        run: npx npm@11.12.1 publish "$RELEASE_TARBALL" --ignore-scripts --provenance --tag "$NPM_DIST_TAG" --access public
 
   github-release:
     if: needs.publish.result == 'success' && github.repository == 'microsoft/omnichannel-chat-sdk' && startsWith(github.ref, 'refs/tags/v')
@@ -109,16 +150,11 @@ jobs:
         id: changelog
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          awk -v ver="$VERSION" '
-            $0 ~ "^## \\[" ver "\\]" {flag=1; next}
-            flag && /^## \[/ {flag=0}
-            flag {print}
-          ' CHANGELOG.md > RELEASE_NOTES.md
-          if ! grep -q '[^[:space:]]' RELEASE_NOTES.md; then
+          if bash .github/scripts/validate-release-notes.sh CHANGELOG.md "$VERSION" RELEASE_NOTES.md; then
+            echo "fallback=false" >> "$GITHUB_OUTPUT"
+          else
             echo "::warning::No CHANGELOG entry found for version $VERSION; falling back to auto-generated notes."
             echo "fallback=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "fallback=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create GitHub Release
@@ -130,3 +166,19 @@ jobs:
           generate_release_notes: ${{ steps.changelog.outputs.fallback == 'true' }}
           files: ${{ needs.publish.outputs.release-tarball }}
           fail_on_unmatched_files: true
+
+  beta-github-release:
+    if: needs.publish.result == 'success' && needs.publish.outputs.published == 'true' && github.repository == 'microsoft/omnichannel-chat-sdk' && github.ref == 'refs/heads/main'
+    needs: publish
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub beta release
+        uses: softprops/action-gh-release@72f2c25fcb47643c292f7107632f7a47c1df5cd8 # v2.3.2
+        with:
+          tag_name: v${{ needs.publish.outputs.package-version }}
+          name: v${{ needs.publish.outputs.package-version }}
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          generate_release_notes: true
