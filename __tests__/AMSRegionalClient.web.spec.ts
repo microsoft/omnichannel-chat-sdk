@@ -3,22 +3,30 @@
  */
 
 import createAMSClient from "@microsoft/omnichannel-amsclient";
+import FramedClient from "@microsoft/omnichannel-amsclient/lib/FramedClient";
 import { ChatSDKErrorName } from "../src/core/ChatSDKError";
 import OmnichannelChatSDK from "../src/OmnichannelChatSDK";
 import TelemetryEvent from "../src/telemetry/TelemetryEvent";
 import { AMSClientLoadStates } from "../src/utils/AMSClientLoadStates";
+import { createACSAdapter } from "../src/utils/chatAdapterCreators";
+import platform from "../src/utils/platform";
 
 jest.mock("@microsoft/omnichannel-amsclient", () => ({
     __esModule: true,
-    default: jest.fn().mockResolvedValue({})
+    default: jest.fn()
 }));
 
-jest.mock("../src/core/messaging/ACSClient", () => ({ __esModule: true, default: jest.fn() }));
+jest.mock("../src/core/messaging/ACSClient", () => ({
+    __esModule: true,
+    default: jest.fn(() => ({ getChatClient: jest.fn(), initialize: jest.fn(), joinConversation: jest.fn() }))
+}));
+jest.mock("../src/utils/chatAdapterCreators", () => ({ createACSAdapter: jest.fn() }));
 
 const config = { orgUrl: "https://example.omnichannelengagementhub.com", orgId: "org-id", widgetId: "widget-id" };
 
 beforeEach(() => {
-    jest.mocked(createAMSClient).mockClear();
+    jest.mocked(createAMSClient).mockReset().mockResolvedValue(new FramedClient());
+    jest.mocked(createACSAdapter).mockClear();
 });
 
 it.each([
@@ -62,7 +70,95 @@ it("records a rejected background handshake without rejecting parallel initializ
     expect(createAMSClient).toHaveBeenCalledTimes(1);
 });
 
-it("rejects sequential initialization when the default AMS iframe handshake fails", async () => {
+it("recovers the SDK and an existing adapter on the same origin after a background timeout", async () => {
+    const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
+    sdk["getChatConfig"] = jest.fn();
+    sdk["widgetSnippetBaseUrl"] = "https://oc-cdn-public.azureedge.net";
+    sdk["isAMSClientAllowed"] = true;
+    const client = new FramedClient();
+    const blob = new Blob(["example"]);
+    client.initialize = jest.fn().mockResolvedValue(undefined);
+    client.getViewStatus = jest.fn().mockResolvedValue({ view_location: "view" });
+    client.getView = jest.fn().mockResolvedValue(blob);
+    jest.mocked(createAMSClient).mockRejectedValueOnce(new Error("iframe handshake timed out")).mockResolvedValueOnce(client);
+
+    await sdk.initialize({ useParallelLoad: true });
+    sdk["chatToken"] = { chatId: "chat-id", token: "synthetic" };
+    jest.spyOn(platform, "isNode").mockReturnValueOnce(false);
+    await sdk.createChatAdapter({ ACSAdapter: { fileScan: { disabled: false } } });
+    const manager = jest.mocked(createACSAdapter).mock.calls[0][8];
+    manager.fileScanner.end();
+    expect(createAMSClient).toHaveBeenCalledTimes(1);
+
+    const [files, download] = await Promise.all([
+        manager.downloadFiles([{ fileId: "id", metadata: { fileName: "example.txt", contentType: "text/plain" } }]),
+        sdk.downloadFileAttachment({ id: "id", type: "text/plain" })
+    ]);
+    expect(files[0]).toMatchObject({ name: "example.txt", size: blob.size });
+    expect(download).toBe(blob);
+    expect(manager.fileScanner.amsClient).toBe(client);
+    expect(client.initialize).toHaveBeenCalledTimes(1);
+    expect(client.initialize).toHaveBeenCalledWith({ chatToken: sdk["chatToken"] });
+    expect(createAMSClient).toHaveBeenCalledTimes(2);
+    expect(createAMSClient).toHaveBeenLastCalledWith(expect.objectContaining({
+        baseUrl: "https://oc-cdn-public.azureedge.net/livechatwidget/amsclient"
+    }));
+});
+
+it("keeps the upload error and does not block a new chat on the previous chat's retry", async () => {
+    const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
+    sdk["getChatConfig"] = jest.fn();
+    sdk["isAMSClientAllowed"] = true;
+    const timeout = new Error("iframe handshake timed out");
+    const client = new FramedClient();
+    client.dispose = jest.fn();
+    client.initialize = jest.fn();
+    let finishRetry!: (client: FramedClient) => void;
+    jest.mocked(createAMSClient).mockRejectedValueOnce(timeout).mockRejectedValueOnce(timeout)
+        .mockImplementationOnce(() => new Promise(resolve => { finishRetry = resolve; }));
+    await sdk.initialize({ useParallelLoad: true });
+    sdk["chatToken"] = { chatId: "chat-a", token: "synthetic-a" };
+    const file = new File(["example"], "example.txt");
+    await expect(sdk.uploadFileAttachment(file)).rejects.toMatchObject({ message: ChatSDKErrorName.AttachmentClientNotLoaded });
+    expect(createAMSClient).toHaveBeenCalledTimes(2);
+
+    const upload = expect(sdk.uploadFileAttachment(file)).rejects.toMatchObject({ message: ChatSDKErrorName.AttachmentClientNotLoaded });
+    sdk["chatToken"] = {};
+    sdk.OCClient.createConversation = jest.fn().mockResolvedValue({ ChatId: "chat-b", Token: "synthetic-b", RegionGtms: "{}" });
+    let started = false;
+    const start = sdk.startChat().then(() => { started = true; });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const startedBeforeRetry = started;
+    finishRetry(client);
+    await Promise.all([start, upload]);
+    expect(startedBeforeRetry).toBe(true);
+    expect(client.initialize).not.toHaveBeenCalled();
+    expect(client.dispose).toHaveBeenCalledTimes(1);
+    expect(sdk.AMSClient).toBeNull();
+});
+
+it("lets a new chat use a parallel retry that started before the chat", async () => {
+    const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
+    sdk["getChatConfig"] = jest.fn();
+    sdk["isAMSClientAllowed"] = true;
+    const client = new FramedClient();
+    client.initialize = jest.fn();
+    let finishRetry!: (client: FramedClient) => void;
+    jest.mocked(createAMSClient).mockRejectedValueOnce(new Error("iframe handshake timed out"))
+        .mockImplementationOnce(() => new Promise(resolve => { finishRetry = resolve; }));
+    await expect(sdk.initialize()).rejects.toMatchObject({ message: ChatSDKErrorName.MessagingClientCreationFailure });
+    await sdk.initialize({ useParallelLoad: true });
+    sdk.OCClient.createConversation = jest.fn().mockResolvedValue({ ChatId: "chat-id", Token: "synthetic", RegionGtms: "{}" });
+    const start = sdk.startChat();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    finishRetry(client);
+    await start;
+    expect(sdk.AMSClient).toBe(client);
+    expect(client.initialize).toHaveBeenCalledTimes(1);
+    expect(client.initialize).toHaveBeenCalledWith({ chatToken: expect.objectContaining({ chatId: "chat-id" }) });
+});
+
+it("rejects a failed default handshake and retries on the next sequential initialization", async () => {
     const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
     sdk["getChatConfig"] = jest.fn();
     sdk["isAMSClientAllowed"] = true;
@@ -71,4 +167,11 @@ it("rejects sequential initialization when the default AMS iframe handshake fail
     await expect(sdk.initialize()).rejects.toMatchObject({ message: ChatSDKErrorName.MessagingClientCreationFailure });
     expect(createAMSClient).toHaveBeenCalledWith(expect.objectContaining({ framedMode: true, baseUrl: "" }));
     expect(createAMSClient).toHaveBeenCalledTimes(1);
+
+    const client = new FramedClient();
+    jest.mocked(createAMSClient).mockResolvedValueOnce(client);
+    await sdk.initialize();
+    expect(sdk.AMSClient).toBe(client);
+    expect(createAMSClient).toHaveBeenCalledTimes(2);
+    expect(createAMSClient).toHaveBeenLastCalledWith(expect.objectContaining({ framedMode: true, baseUrl: "" }));
 });

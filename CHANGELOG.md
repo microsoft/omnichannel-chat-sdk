@@ -28,6 +28,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- After an AMS iframe timeout, the next attachment request or explicit sequential initialization retries the same origin. Concurrent attachment requests share one retry.
 - Bug 6868921: Apply two masking rules without lookbehind on engines that reject them. Report other rejected rules in telemetry and support a leading `(?i)` modifier.
 - After exhausted transient agent-end lookups, make one additional check batch after 10 seconds. Released or replaced sessions discard it.
 - Preserve valid `errorCode` when `code` is malformed, and recognize `retry-after-ms` alongside `x-ms-retry-after-ms` and `Retry-After` on send failures.
