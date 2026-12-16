@@ -30,14 +30,20 @@ beforeEach(() => {
 });
 
 it.each([
-    [false, "https://oc-cdn-public.azureedge.net/livechatwidget/amsclient"],
-    [true, ""]
-] as const)("passes the expected framed AMS base when disableAMSRegionBasedUrl is %s", async (disableAMSRegionBasedUrl, baseUrl) => {
+    ["https://oc-cdn-public.azureedge.net", false, "https://oc-cdn-public.azureedge.net/livechatwidget/amsclient"],
+    ["https://oc-cdn-fre.azureedge.net", false, "https://oc-cdn-fre.azureedge.net/livechatwidget/amsclient"],
+    ["https://oc-cdn-gccfre.azureedge.us", false, "https://oc-cdn-gccfre.azureedge.us/livechatwidget/amsclient"],
+    ["https://oc-cdn-ocprod.azureedge.us", false, "https://oc-cdn-ocprod.azureedge.us/livechatwidget/amsclient"],
+    ["https://oc-cdn-ocprod.azureedge.us", true, ""],
+    ["https://oc-cdn-public.azureedge.net", true, ""],
+    ["https://unknown.azureedge.us", false, ""],
+    ["", false, ""]
+] as const)("passes the expected framed AMS base for '%s' when disableAMSRegionBasedUrl is %s", async (origin, disableAMSRegionBasedUrl, baseUrl) => {
     const sdk = new OmnichannelChatSDK(
         { ...config },
         { telemetry: { disable: true }, internalConfig: { disableAMSRegionBasedUrl } }
     );
-    sdk["widgetSnippetBaseUrl"] = "https://oc-cdn-public.azureedge.net";
+    sdk["widgetSnippetBaseUrl"] = origin;
     sdk["isAMSClientAllowed"] = true;
     await sdk["loadAmsClient"]();
     expect(createAMSClient).toHaveBeenLastCalledWith(expect.objectContaining({

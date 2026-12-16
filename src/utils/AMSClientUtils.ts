@@ -21,6 +21,9 @@ export const whitelistedUrls = [
 
 export const regionBasedSupportedUrls = [
     "https://oc-cdn-ppe2.azureedge.net",
+    "https://oc-cdn-fre.azureedge.net",
+    "https://oc-cdn-gccfre.azureedge.us",
+    "https://oc-cdn-ocprod.azureedge.us",
     "https://oc-cdn-public.azureedge.net",
     "https://oc-cdn-public-sam.azureedge.net",
     "https://oc-cdn-ocuae-uae.azureedge.net",
