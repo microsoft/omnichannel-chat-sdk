@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **Breaking change for hosts with a restrictive Content Security Policy (CSP):** AMS Client 1.0.0 loads `livechatwidget/amsclient/1.0.0/iframe.html` from the supported regional widget snippet origin. Before upgrading, allow that origin in `frame-src`. For missing or unsupported snippets or `disableAMSRegionBasedUrl: true`, allow `https://oc-cdn-ocprod.azureedge.net` instead. The old `comms.omnichannelengagementhub.com` origin alone no longer works. A blocked iframe can cause sequential SDK initialization to fail. Parallel initialization continues and records the attachment client failure.
+- Updated the SDK development tools, the local `axios` and `js-yaml` overrides, and the Playwright harness Babel and YAML dependencies. Published runtime dependency ranges are unchanged.
 - Main prereleases now publish with the npm `next` dist-tag and create a GitHub prerelease. Stable release tags use `latest`. Existing versions are not retagged.
 - Release builds validate version metadata as data, use lockfile-only installation, and isolate OIDC permission to tarball publishing.
 - Main prerelease versions include the workflow run number (`X.Y.Z-main.<run>.g<sha>`), so newer builds sort higher. A main publish is skipped when `main` has moved to a newer commit or `next` already has a build from the same or a later run, so re-runs cannot move `next` backwards.
