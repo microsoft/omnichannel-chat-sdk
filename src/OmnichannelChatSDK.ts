@@ -11,7 +11,7 @@ import { MessagePrinterFactory, PrinterType } from "./utils/printers/MessagePrin
 import { SDKProvider as OCSDKProvider, uuidv4 } from "@microsoft/ocsdk";
 import { createACSAdapter, createDirectLine, createIC3Adapter } from "./utils/chatAdapterCreators";
 import { createCoreServicesOrgUrl, getCoreServicesGeoName, isCoreServicesOrgUrl, unqOrgUrlPattern } from "./utils/CoreServicesUtils";
-import { defaultLocaleId, getLocaleStringFromId } from "./utils/locale";
+import { defaultLocaleId, getLocaleStringFromId, getRegionalLocaleStringFromId } from "./utils/locale";
 import exceptionThrowers, { throwAMSLoadFailure } from "./utils/exceptionThrowers";
 import { classifyNetworkError } from "./utils/errorClassifier";
 import { getRuntimeId, isClientIdNotFoundErrorMessage, isCustomerMessage } from "./utils/utilities";
@@ -3406,7 +3406,8 @@ class OmnichannelChatSDK {
                 }
 
                 // A missing provider also routes to Customer Voice.
-                const surveyLocale = !msdyn_surveyprovider || surveyProvider === SurveyProvider.CustomerVoice
+                const isCustomerVoice = !msdyn_surveyprovider || surveyProvider === SurveyProvider.CustomerVoice;
+                const surveyLocale = isCustomerVoice && this.liveChatConfig?.LcwFcbConfiguration?.liveChatSurveyRegionalLocaleFallbackEnabled !== false
                     ? this.getSessionLocale()
                     : getLocaleStringFromId(this.localeId);
                 const agentSurveyInviteLinkRequest = {
@@ -3542,6 +3543,7 @@ class OmnichannelChatSDK {
         }
 
         let getAgentAvailabilityOptionalParams: IGetQueueAvailabilityOptionalParams = {
+            // Keep pre-chat routing unchanged. Regional fallback applies only to starts and Customer Voice invites.
             initContext: { locale: getLocaleStringFromId(this.localeId) }
         };
 
@@ -3653,9 +3655,9 @@ class OmnichannelChatSDK {
     }
 
     private getSessionLocale(): string {
-        // OC SDK accepts fr-fr (1036), not fr-ca (3084), and Customer Voice uses fr-fr for standard French.
-        const useFrenchFallback = this.localeId === "3084" && this.liveChatConfig?.LcwFcbConfiguration?.lcwRegionalLocaleFallbackEnabled === true;
-        return getLocaleStringFromId(useFrenchFallback ? "1036" : this.localeId);
+        return this.liveChatConfig?.LcwFcbConfiguration?.lcwRegionalLocaleFallbackEnabled === true
+            ? getRegionalLocaleStringFromId(String(this.localeId))
+            : getLocaleStringFromId(this.localeId);
     }
 
     private populateInitChatOptionalParam = (requestOptionalParams: ISessionInitOptionalParams | IGetQueueAvailabilityOptionalParams, optionalParams: StartChatOptionalParams | GetAgentAvailabilityOptionalParams, telemetryEvent: TelemetryEvent) => {
