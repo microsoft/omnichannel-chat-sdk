@@ -128,6 +128,14 @@ const maxPendingAgentEndReconcileAttempts = 3;
 const dinersMaskingPattern = '(?<![Rr][Ee][Ff])(?<![Pp][Oo][Ll][Ii][Cc][Yy])(?<![Cc][Aa][Ss][Ee])(?<![Ii][Nn][Vv][Oo][Ii][Cc][Ee])(?<![Oo][Rr][Dd][Ee][Rr])(?<![Tt][Ii][Cc][Kk][Ee][Tt])\\d(?=\\d{0,9}(?<=\\b3(?:0[0-5]|6|8|9)\\d{0,9})\\d{4}\\b)';
 const phoneMaskingPattern = '\\b(?<!\\+)(?<!\\+\\d\\s)(?<!\\+\\d{2}\\s)(?<!\\+\\d{3}\\s)(?<!\\(0\\)\\s)[1-9]\\d{2}(?:[-\\s.]?\\d{3}){2}\\b';
 
+interface LiveWorkItemDetailsResponse {
+    State: LiveWorkItemState;
+    ConversationId: string;
+    AgentAcceptedOn?: string;
+    CanRenderPostChat?: string;
+    ParticipantType?: string;
+}
+
 class OmnichannelChatSDK {
     private debug: boolean;
     public runtimeId: string;
@@ -816,6 +824,10 @@ class OmnichannelChatSDK {
 
                 exceptionThrowers.throwClosedConversation(this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
             }
+
+            if (this.sessionId) {
+                this.OCClient.sessionId = this.sessionId;
+            }
         }
 
         // Mid-auth: capture and reset deferInitialAuth flag (set by FacadeChatSDK)
@@ -1475,7 +1487,7 @@ class OmnichannelChatSDK {
         let chatToken = this.chatToken;
         let chatId = chatToken.chatId as string;
         let reconnectId = this.reconnectId;
-        let sessionId = this.sessionId;
+        const requestSessionKey = optionalParams.liveChatContext?.sessionId;
 
         if (!this.requestId) {
             this.requestId = uuidv4();
@@ -1490,11 +1502,6 @@ class OmnichannelChatSDK {
 
         if (optionalParams.liveChatContext?.reconnectId) {
             reconnectId = optionalParams.liveChatContext.reconnectId;
-        }
-
-        if (optionalParams.liveChatContext?.sessionId) {
-            sessionId = optionalParams.liveChatContext.sessionId;
-            this.OCClient.sessionId = sessionId;
         }
 
         this.scenarioMarker.startScenario(TelemetryEvent.GetConversationDetails, {
@@ -1522,7 +1529,8 @@ class OmnichannelChatSDK {
                     getLWIDetailsOptionalParams.authenticatedUserToken = authenticatedUserToken;
                 }
 
-                return this.OCClient.getLWIDetails(requestId, getLWIDetailsOptionalParams);
+                return this.withRequestSessionKey<LiveWorkItemDetailsResponse>(requestSessionKey, () =>
+                    this.OCClient.getLWIDetails(requestId, getLWIDetailsOptionalParams));
             });
             const { State: state, ConversationId: conversationId, AgentAcceptedOn: agentAcceptedOn, CanRenderPostChat: canRenderPostChat, ParticipantType: participantType } = lwiDetails;
 
@@ -1541,10 +1549,6 @@ class OmnichannelChatSDK {
 
             if (participantType) {
                 liveWorkItemDetails.participantType = participantType;
-            }
-
-            if (this.sessionId) {
-                this.OCClient.sessionId = this.sessionId;
             }
 
             this.scenarioMarker.completeScenario(TelemetryEvent.GetConversationDetails, {

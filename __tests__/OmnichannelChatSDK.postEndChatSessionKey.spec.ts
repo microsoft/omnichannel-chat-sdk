@@ -8,7 +8,7 @@ import axios from "axios";
 // MRT validates Oc-Sessionid on v2 transcript calls and returns 401 when it is missing, including after
 // endChat. These tests run the real OCSDK request code and replace only the HTTP adapter, so they check
 // the headers that would reach MRT.
-describe('Post-endChat transcript session key', () => {
+describe('Chat session key', () => {
     AWTLogManager.initialize = jest.fn();
 
     const omnichannelConfig = {
@@ -20,6 +20,7 @@ describe('Post-endChat transcript session key', () => {
     type RecordedRequest = { method: string; url: string; headers: Record<string, string> };
     let requests: RecordedRequest[] = [];
     let conversationCount = 0;
+    let detailsStatus = 200;
     let transcriptStatus = 200;
     let holdTranscriptResponses = false;
     let heldResponses: Array<() => void> = [];
@@ -28,6 +29,7 @@ describe('Post-endChat transcript session key', () => {
     beforeEach(() => {
         requests = [];
         conversationCount = 0;
+        detailsStatus = 200;
         transcriptStatus = 200;
         holdTranscriptResponses = false;
         heldResponses = [];
@@ -50,6 +52,9 @@ describe('Post-endChat transcript session key', () => {
                 const suffix = conversationCount === 1 ? 'A' : 'B';
                 data = { ChatId: `chat-${suffix}`, Token: `token-${suffix}`, RegionGtms: '{}' };
                 responseHeaders['oc-sessionid'] = `session-${suffix}`;
+            } else if (config.url.includes('getliveworkitemdetails')) {
+                status = detailsStatus;
+                data = { State: 'Active', ConversationId: 'conversation-id' };
             } else if (isTranscriptCall) {
                 status = transcriptStatus;
                 data = config.url.includes('getchattranscripts') ? '{"Messages":[]}' : {};
@@ -97,6 +102,55 @@ describe('Post-endChat transcript session key', () => {
         }
         return matches[matches.length - 1];
     };
+
+    it('getConversationDetails preserves the active key when a context lookup fails', async () => {
+        const chatSDK = await createStartedChatSDK();
+        const liveChatContext = { ...contextWithoutSessionId(chatSDK), sessionId: 'session-explicit' };
+        detailsStatus = 401;
+
+        await expect(chatSDK.getConversationDetails({ liveChatContext })).resolves.toStrictEqual({});
+
+        expect(lastRequestMatching('getliveworkitemdetails').headers['oc-sessionid']).toBe('session-explicit');
+        expect(chatSDK.OCClient.sessionId).toBe('session-A');
+    });
+
+    it('getConversationDetails leaves the key null after endChat', async () => {
+        const chatSDK = await createStartedChatSDK();
+        const liveChatContext = await chatSDK.getCurrentLiveChatContext();
+        await chatSDK.endChat();
+
+        await expect(chatSDK.getConversationDetails({ liveChatContext })).resolves.toEqual({
+            state: 'Active', conversationId: 'conversation-id'
+        });
+
+        expect(lastRequestMatching('getliveworkitemdetails').headers['oc-sessionid']).toBe('session-A');
+        expect(chatSDK.OCClient.sessionId).toBeNull();
+    });
+
+    it('getConversationDetails keeps concurrent context keys off the active lookup', async () => {
+        const chatSDK = await createStartedChatSDK();
+        const lookup = (id: string) => chatSDK.getConversationDetails({
+            liveChatContext: { requestId: `request-${id}`, chatToken: { chatId: `chat-${id}` }, sessionId: `session-${id}` }
+        });
+
+        await Promise.all([lookup('B'), lookup('C'), chatSDK.getConversationDetails()]);
+
+        expect(lastRequestMatching('/request-b').headers['oc-sessionid']).toBe('session-B');
+        expect(lastRequestMatching('/request-c').headers['oc-sessionid']).toBe('session-C');
+        expect(lastRequestMatching(`/${chatSDK.requestId}`.toLowerCase()).headers['oc-sessionid']).toBe('session-A');
+        expect(chatSDK.OCClient.sessionId).toBe('session-A');
+    });
+
+    it('startChat restores the saved key after getConversationDetails validates a saved chat', async () => {
+        const chatSDK = await createStartedChatSDK();
+        const liveChatContext = await chatSDK.getCurrentLiveChatContext();
+        await chatSDK.endChat();
+
+        await chatSDK.startChat({ liveChatContext });
+        await chatSDK.getLiveChatTranscript();
+
+        expect(lastRequestMatching('getchattranscripts').headers['oc-sessionid']).toBe('session-A');
+    });
 
     it('getLiveChatTranscript before endChat sends the active chat session key', async () => {
         const chatSDK = await createStartedChatSDK();
