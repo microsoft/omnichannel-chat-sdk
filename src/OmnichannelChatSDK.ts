@@ -73,7 +73,6 @@ import IRegionGtms from "@microsoft/omnichannel-ic3core/lib/model/IRegionGtms";
 import ISDKConfiguration from "@microsoft/ocsdk/lib/Interfaces/ISDKConfiguration";
 import ISessionCloseOptionalParams from "@microsoft/ocsdk/lib/Interfaces/ISessionCloseOptionalParams";
 import ISessionInitOptionalParams from "@microsoft/ocsdk/lib/Interfaces/ISessionInitOptionalParams";
-import InitContext from "@microsoft/ocsdk/lib/Model/InitContext";
 import InitializeOptionalParams from "./core/InitializeOptionalParams";
 import LiveChatContext from "./core/LiveChatContext";
 import LiveChatVersion from "./core/LiveChatVersion";
@@ -890,7 +889,7 @@ class OmnichannelChatSDK {
         }
 
         let sessionInitOptionalParams: ISessionInitOptionalParams = {
-            initContext: {} as InitContext
+            initContext: { locale: this.getSessionLocale() }
         };
 
         sessionInitOptionalParams = this.populateInitChatOptionalParam(sessionInitOptionalParams, optionalParams, TelemetryEvent.StartChat);
@@ -3406,12 +3405,16 @@ class OmnichannelChatSDK {
                     return Promise.reject("GetPostChatSurveyContext : Conversation ID is mandatory.");
                 }
 
+                // A missing provider also routes to Customer Voice.
+                const surveyLocale = !msdyn_surveyprovider || surveyProvider === SurveyProvider.CustomerVoice
+                    ? this.getSessionLocale()
+                    : getLocaleStringFromId(this.localeId);
                 const agentSurveyInviteLinkRequest = {
                     "SurveyProvider": msdyn_surveyprovider,
                     "WidgetId": this.omnichannelConfig.widgetId,
                     "FormId": msfp_sourcesurveyidentifier,
                     "ConversationId": conversationId,
-                    "OCLocaleCode": getLocaleStringFromId(this.localeId)
+                    "OCLocaleCode": surveyLocale
                 };
 
                 const botSurveyInviteLinkRequest = {
@@ -3419,7 +3422,7 @@ class OmnichannelChatSDK {
                     "WidgetId": this.omnichannelConfig.widgetId,
                     "FormId": msfp_botsourcesurveyidentifier,
                     "ConversationId": conversationId,
-                    "OCLocaleCode": getLocaleStringFromId(this.localeId)
+                    "OCLocaleCode": surveyLocale
                 };
 
                 const optionalParams: any = { // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -3539,7 +3542,7 @@ class OmnichannelChatSDK {
         }
 
         let getAgentAvailabilityOptionalParams: IGetQueueAvailabilityOptionalParams = {
-            initContext: {} as InitContext
+            initContext: { locale: getLocaleStringFromId(this.localeId) }
         };
 
         getAgentAvailabilityOptionalParams = this.populateInitChatOptionalParam(getAgentAvailabilityOptionalParams, optionalParams, TelemetryEvent.GetAgentAvailability);
@@ -3649,9 +3652,13 @@ class OmnichannelChatSDK {
         return stopPolling(this.isInitialized, this.scenarioMarker, this.liveChatVersion, this.requestId, this.chatToken.chatId as string, this.conversation as ACSConversation);
     }
 
-    private populateInitChatOptionalParam = (requestOptionalParams: ISessionInitOptionalParams | IGetQueueAvailabilityOptionalParams, optionalParams: StartChatOptionalParams | GetAgentAvailabilityOptionalParams, telemetryEvent: TelemetryEvent) => {
-        requestOptionalParams.initContext!.locale = getLocaleStringFromId(this.localeId);
+    private getSessionLocale(): string {
+        // OC SDK accepts fr-fr (1036), not fr-ca (3084), and Customer Voice uses fr-fr for standard French.
+        const useFrenchFallback = this.localeId === "3084" && this.liveChatConfig?.LcwFcbConfiguration?.lcwRegionalLocaleFallbackEnabled === true;
+        return getLocaleStringFromId(useFrenchFallback ? "1036" : this.localeId);
+    }
 
+    private populateInitChatOptionalParam = (requestOptionalParams: ISessionInitOptionalParams | IGetQueueAvailabilityOptionalParams, optionalParams: StartChatOptionalParams | GetAgentAvailabilityOptionalParams, telemetryEvent: TelemetryEvent) => {
         if (optionalParams?.customContext) {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const context: any = optionalParams?.customContext;

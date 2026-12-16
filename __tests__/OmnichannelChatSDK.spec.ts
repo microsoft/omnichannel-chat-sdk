@@ -22,6 +22,7 @@ import OmnichannelErrorCodes from "../src/core/OmnichannelErrorCodes";
 import OmnichannelMessage from "../src/core/messaging/OmnichannelMessage";
 import OnNewMessageOptionalParams from "../src/core/messaging/OnNewMessageOptionalParams";
 import { SDKProvider } from "@microsoft/ocsdk";
+import axios from "axios";
 import {defaultChatSDKConfig} from "../src/validators/SDKConfigValidators";
 import libraries from "../src/utils/libraries";
 import createOmnichannelMessage from "../src/utils/createOmnichannelMessage";
@@ -624,6 +625,109 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             }));
 
             expect(chatSDK.localeId).toBe(defaultLocaleId)
+        });
+
+        describe('Canadian French request locales', () => {
+            const originalAdapter = axios.defaults.adapter;
+            const requests: { url: string; body: unknown }[] = [];
+
+            afterEach(() => {
+                axios.defaults.adapter = originalAdapter;
+                requests.length = 0;
+            });
+
+            const createSDK = async ({ flag, method, localeId = '3084', provider = '600990000' }: {
+                flag?: boolean | string, method?: string, localeId?: string, provider?: string | null
+            }) => {
+                const chatSDK = new OmnichannelChatSDK(omnichannelConfig, {
+                    telemetry: { disable: true },
+                    useCreateConversation: { disable: method === 'sessionInit' }
+                });
+                const config = {
+                    ChatWidgetLanguage: { msdyn_localeid: localeId },
+                    DataMaskingInfo: { setting: { msdyn_maskforcustomer: false } },
+                    LcwFcbConfiguration: flag === undefined ? undefined : { lcwRegionalLocaleFallbackEnabled: flag },
+                    LiveWSAndLiveChatEngJoin: {
+                        msdyn_postconversationsurveyenable: 'true',
+                        msdyn_surveyprovider: provider,
+                        msfp_sourcesurveyidentifier: 'agent-form',
+                        msfp_botsourcesurveyidentifier: 'bot-form',
+                        postConversationSurveyOwnerId: 'agent',
+                        postConversationBotSurveyOwnerId: 'bot'
+                    }
+                };
+                axios.defaults.adapter = async request => {
+                    const url = request.url ?? '';
+                    let data: object;
+                    if (url.includes('/livechatconnector/config/')) {
+                        data = config;
+                    } else if (url.endsWith('/conversation') || url.includes('/sessioninit/')) {
+                        data = { ChatId: 'chat', Token: 'token', RegionGtms: '{}' };
+                    } else if (url.includes('/getsurveyinvite/')) {
+                        data = { inviteList: [{ invitationLink: 'link' }] };
+                    } else {
+                        throw new Error(`Unexpected request: ${url}`);
+                    }
+                    if (request.method === 'post') {
+                        requests.push({ url, body: JSON.parse(request.data) });
+                    }
+                    return { data, status: 200, statusText: 'OK', headers: {}, config: request };
+                };
+                await chatSDK.initialize();
+                return chatSDK;
+            };
+
+            it.each([
+                { method: 'createConversation', flag: true, expected: 'fr-fr' },
+                { method: 'sessionInit', flag: true, expected: 'fr-fr' },
+                { method: 'createConversation', flag: false, expected: 'en-us' },
+                { method: 'sessionInit', flag: undefined, expected: 'en-us' },
+                { method: 'createConversation', flag: true, localeId: '1031', expected: 'de-de' },
+                { method: 'createConversation', flag: true, locale: 'es-es', expected: 'es-es' }
+            ])('$method sends $expected with fallback $flag', async ({ method, flag, localeId, locale, expected }) => {
+                const chatSDK = await createSDK({ flag, method, localeId });
+                jest.spyOn(chatSDK.OCClient, 'getChatToken').mockResolvedValue({ ChatId: 'chat', Token: 'token', RegionGtms: '{}' });
+                chatSDK.ACSClient.initialize = jest.fn();
+                chatSDK.ACSClient.joinConversation = jest.fn();
+
+                await chatSDK.startChat({ locale });
+
+                expect(requests).toMatchObject([{
+                    url: expect.stringContaining(method === 'sessionInit' ? '/sessioninit/' : '/conversation'),
+                    body: { locale: expected }
+                }]);
+            });
+
+            it.each([
+                { flag: true, expected: 'fr-fr' },
+                { flag: true, provider: null, expected: 'fr-fr' },
+                { flag: false, expected: 'en-us' },
+                { flag: undefined, expected: 'en-us' },
+                { flag: 'true', expected: 'en-us' },
+                { flag: true, localeId: '1036', expected: 'fr-fr' },
+                { flag: true, provider: '600990001', expected: 'en-us' }
+            ])('sets the agent and bot survey locales for %j', async ({ flag, localeId, provider, expected }) => {
+                const chatSDK = await createSDK({ flag, localeId, provider });
+                jest.spyOn(chatSDK, 'getConversationDetails').mockResolvedValue({ conversationId: 'convId' });
+                await chatSDK.getPostChatSurveyContext();
+
+                expect(requests.map(request => request.body)).toEqual(expect.arrayContaining([
+                    expect.objectContaining({ FormId: 'agent-form', OCLocaleCode: expected }),
+                    expect.objectContaining({ FormId: 'bot-form', OCLocaleCode: expected })
+                ]));
+            });
+
+            it('keeps the widget, availability and transcript locales unchanged', async () => {
+                const chatSDK = await createSDK({ flag: true });
+                const availability = jest.spyOn(chatSDK.OCClient, 'getAgentAvailability').mockResolvedValue({ isAgentAvailable: true });
+                const email = jest.spyOn(chatSDK.OCClient, 'emailTranscript').mockResolvedValue(undefined);
+                await chatSDK.getAgentAvailability();
+                await chatSDK.emailLiveChatTranscript({ emailAddress: 'test@example.com', attachmentMessage: 'Transcript' });
+                expect(chatSDK.localeId).toBe('3084');
+                expect(getLocaleStringFromId(chatSDK.localeId)).toBe('en-us');
+                expect(availability.mock.calls[0][1]).toMatchObject({ initContext: { locale: 'en-us' } });
+                expect(email.mock.calls[0][2]).toMatchObject({ CustomerLocale: 'en-us' });
+            });
         });
 
         it('ChatSDK.getChatConfig() with sendCacheHeaders set to \'true\' should be passed to OCClient.getChatConfig()', async () => {
