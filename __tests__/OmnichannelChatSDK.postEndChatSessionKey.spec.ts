@@ -55,6 +55,8 @@ describe('Chat session key', () => {
             } else if (config.url.includes('getliveworkitemdetails')) {
                 status = detailsStatus;
                 data = { State: 'Active', ConversationId: 'conversation-id' };
+            } else if (config.url.includes('validateauthchatmaprecord')) {
+                status = 403;
             } else if (isTranscriptCall) {
                 status = transcriptStatus;
                 data = config.url.includes('getchattranscripts') ? '{"Messages":[]}' : {};
@@ -341,7 +343,7 @@ describe('Chat session key', () => {
     // After a page reload, an authenticated persistent chat restores its stored liveChatContext.
     // getReconnectableChats returns a reconnectId, so the general restore is skipped and only the authenticated
     // branch runs. Without the stored key, the transcript call had no Oc-Sessionid and MRT returned 401.
-    describe('authenticated persistent chat restored after a page reload', () => {
+    describe('authenticated chat restored after a page reload', () => {
         // Persistent chat starts a token refresh interval that would keep Jest running.
         beforeEach(() => {
             jest.spyOn(global, 'setInterval').mockImplementation((() => 0) as any);
@@ -414,7 +416,7 @@ describe('Chat session key', () => {
 
         // A stored context the signed-in user doesn't own (for example, saved for another user) must not
         // leave its key on the shared client for the next chat.
-        it('sends no stored key on the next startChat after the chat record is rejected', async () => {
+        it.each([true, false])('sends no stored key on the next startChat after the chat record is rejected (persistent: %s)', async (persistent) => {
             const chatSDK = new OmnichannelChatSDK(omnichannelConfig, {
                 getAuthToken: async () => 'authenticatedUserToken',
                 persistentChat: { disable: false, tokenUpdateTime: 21600000 },
@@ -423,14 +425,16 @@ describe('Chat session key', () => {
             chatSDK.authSettings = {};
             chatSDK["isAMSClientAllowed"] = true;
             await chatSDK.initialize();
-            chatSDK.isPersistentChat = true;
+            chatSDK.isPersistentChat = persistent;
             chatSDK.ACSClient.initialize = jest.fn();
             chatSDK.ACSClient.joinConversation = jest.fn();
             chatSDK.AMSClient.initialize = jest.fn();
             chatSDK.OCClient.getReconnectableChats = jest.fn().mockResolvedValue({ reconnectid: 'reconnect-1' });
-            chatSDK.OCClient.validateAuthChatRecord = jest.fn().mockRejectedValue(new Error('not this user\'s chat'));
 
-            await expect(chatSDK.startChat({ liveChatContext: storedContext })).rejects.toBeDefined();
+            await expect(chatSDK.startChat({ liveChatContext: storedContext })).rejects.toMatchObject({
+                message: 'AuthenticatedChatConversationRetrievalFailure'
+            });
+            expect(lastRequestMatching('validateauthchatmaprecord').headers['oc-sessionid']).toBe(persistent ? undefined : 'session-A');
             expect(chatSDK.sessionId).not.toBe('session-A');
             expect(chatSDK.OCClient.sessionId).not.toBe('session-A');
 

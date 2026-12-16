@@ -781,10 +781,11 @@ class OmnichannelChatSDK {
             }
         }
 
+        let sessionKeyToRestore: string | null | undefined;
         if (optionalParams.liveChatContext && Object.keys(optionalParams.liveChatContext).length > 0 && !this.reconnectId) {
             this.chatToken = optionalParams.liveChatContext.chatToken || {};
             this.requestId = optionalParams.liveChatContext.requestId || uuidv4();
-            this.sessionId = optionalParams.liveChatContext.sessionId || null;
+            sessionKeyToRestore = optionalParams.liveChatContext.sessionId || null;
 
             // Validate conversation
             let conversationDetails: LiveWorkItemDetails;
@@ -823,10 +824,6 @@ class OmnichannelChatSDK {
                 };
 
                 exceptionThrowers.throwClosedConversation(this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
-            }
-
-            if (this.sessionId) {
-                this.OCClient.sessionId = this.sessionId;
             }
         }
 
@@ -870,10 +867,11 @@ class OmnichannelChatSDK {
                     this.requestId = optionalParams.liveChatContext.requestId || uuidv4();
 
                     try {
-                        await this.withAuthTokenRetry("ValidateAuthChatRecord", (authenticatedUserToken: string | null) => this.OCClient.validateAuthChatRecord(this.requestId, {
-                            authenticatedUserToken,
-                            chatId: this.chatToken.chatId
-                        }));
+                        await this.withAuthTokenRetry("ValidateAuthChatRecord", (authenticatedUserToken: string | null) =>
+                            this.withRequestSessionKey<void>(sessionKeyToRestore, () => this.OCClient.validateAuthChatRecord(this.requestId, {
+                                authenticatedUserToken,
+                                chatId: this.chatToken.chatId
+                            })));
                     } catch (e) {
                         const telemetryData = {
                             RequestId: this.requestId,
@@ -883,14 +881,17 @@ class OmnichannelChatSDK {
                         exceptionThrowers.throwAuthenticatedChatConversationRetrievalFailure(e, this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
                     }
 
-                    // A persistent chat restore has a reconnectId, so the restore above skipped the key. Without it,
-                    // calls the service validates against the chat's session key (transcripts) return 401. Apply it
-                    // only after the chat is confirmed to belong to the signed-in user.
-                    this.sessionId = optionalParams.liveChatContext.sessionId || null;
-                    if (this.sessionId) {
-                        this.OCClient.sessionId = this.sessionId;
-                    }
+                    // A persistent chat with a reconnectId skips the general restore above.
+                    sessionKeyToRestore = optionalParams.liveChatContext.sessionId || null;
                 }
+            }
+        }
+
+        // Keep a saved key on the shared client only after all required checks succeed.
+        if (sessionKeyToRestore !== undefined) {
+            this.sessionId = sessionKeyToRestore;
+            if (sessionKeyToRestore) {
+                this.OCClient.sessionId = sessionKeyToRestore;
             }
         }
 
