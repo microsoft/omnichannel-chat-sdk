@@ -2,6 +2,8 @@
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const OmnichannelChatSDK = require('../src/OmnichannelChatSDK').default;
 
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { AMSClientLoadStates } from "../src/utils/AMSClientLoadStates";
 import { AWTLogManager } from "../src/external/aria/webjs/AriaSDK";
 import LiveChatVersion from "../src/core/LiveChatVersion";
@@ -37,8 +39,8 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
         }
     });
 
-    const startChat = async (options: { chatSDKConfig?: any, renewalEnabled?: any, renewChatToken?: any, authenticatedUserToken?: string, reconnectId?: string, initialToken?: string } = {}) => {
-        const chatSDK = new OmnichannelChatSDK(omnichannelConfig, {
+    const startChat = async (options: { orgUrl?: string, chatSDKConfig?: any, renewalEnabled?: any, renewChatToken?: any, authenticatedUserToken?: string, reconnectId?: string, initialToken?: string } = {}) => {
+        const chatSDK = new OmnichannelChatSDK({ ...omnichannelConfig, orgUrl: options.orgUrl ?? omnichannelConfig.orgUrl }, {
             useCreateConversation: {
                 disable: true,
             },
@@ -127,6 +129,38 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
     });
 
     describe('when enabled', () => {
+        it.each(['503', 'network'])('sends one HTTP request per renewal attempt on a %s failure', async failure => {
+            const requests: string[] = [];
+            const server = createServer((request, response) => {
+                requests.push(request.url ?? '');
+                if (failure === 'network') {
+                    request.socket.destroy();
+                } else {
+                    response.writeHead(503).end();
+                }
+            });
+            server.listen(0, '127.0.0.1');
+            await once(server, 'listening');
+            try {
+                const address = server.address();
+                if (!address || typeof address === 'string') {
+                    throw new Error('Expected a TCP address');
+                }
+                const { chatSDK, tokenRefresher } = await startChat({
+                    orgUrl: `http://127.0.0.1:${address.port}`,
+                    renewalEnabled: 'true'
+                });
+                // Leave a transport retry available so that a missing per-call override is observable.
+                chatSDK.OCClient.configuration.maxRequestRetriesOnFailure = 1;
+                chatSDK.OCClient.configuration.waitTimeBetweenRetriesConfig = { renewChatToken: 1 };
+                await expect(tokenRefresher()).resolves.toBe(initialToken);
+                expect(requests).toHaveLength(1);
+                expect(requests[0]).toContain('/livechatconnector/v2/renewchattoken/');
+            } finally {
+                await new Promise<void>(resolve => server.close(() => resolve()));
+            }
+        });
+
         it.each([
             ['the string "true"', 'true'],
             ['the string "True"', 'True'],
@@ -145,7 +179,7 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
 
             await expect(tokenRefresher()).resolves.toBe(renewedToken);
 
-            expect(renewChatToken).toHaveBeenCalledWith(chatSDK.requestId, {});
+            expect(renewChatToken).toHaveBeenCalledWith(chatSDK.requestId, { maxRetries: 0 });
             const chatToken = await chatSDK.getChatToken();
             expect(chatToken.token).toBe(renewedToken);
             expect(chatToken.expiresIn).toBe('86400');
@@ -163,7 +197,7 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
 
         await tokenRefresher();
 
-        expect(renewChatToken).toHaveBeenCalledWith('reconnectId', {});
+        expect(renewChatToken).toHaveBeenCalledWith('reconnectId', { maxRetries: 0 });
         expect(chatSDK.scenarioMarker.completeScenario).toHaveBeenCalledWith(TelemetryEvent.RenewChatToken, { RequestId: chatSDK.requestId, ChatId: chatId });
     });
 
@@ -184,7 +218,7 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
 
             await tokenRefresher();
 
-            expect(renewChatToken).toHaveBeenCalledWith(chatSDK.requestId, { authenticatedUserToken: 'freshToken' });
+            expect(renewChatToken).toHaveBeenCalledWith(chatSDK.requestId, { authenticatedUserToken: 'freshToken', maxRetries: 0 });
             expect(chatSDK["authenticatedUserToken"]).toBe('startToken');
         });
 
@@ -198,7 +232,7 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
 
             await tokenRefresher();
 
-            expect(renewChatToken).toHaveBeenCalledWith(chatSDK.requestId, { authenticatedUserToken: 'startToken' });
+            expect(renewChatToken).toHaveBeenCalledWith(chatSDK.requestId, { authenticatedUserToken: 'startToken', maxRetries: 0 });
         });
 
         describe('after an HTTP error', () => {
@@ -601,7 +635,7 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
 
             await expect(recovery.recover(token, 'ChatRequest')).resolves.toBe(renewedToken);
             expect(renewChatToken).toHaveBeenLastCalledWith(
-                chatSDK.requestId, { authenticatedUserToken: 'refreshed-host-token' });
+                chatSDK.requestId, { authenticatedUserToken: 'refreshed-host-token', maxRetries: 0 });
             recovery.reportTokenResult(renewedToken, true);
             await expect(tokenRefresher()).resolves.toBe(renewedToken);
             expect(renewChatToken).toHaveBeenCalledTimes(5);
@@ -666,7 +700,7 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
                     expiresOnTimestamp: Math.floor(currentTime / 1000) * 1000 + 86400000
                 });
                 expect(renewChatToken).toHaveBeenLastCalledWith(
-                    chatSDK.requestId, { authenticatedUserToken: 'refreshed-host-token' });
+                    chatSDK.requestId, { authenticatedUserToken: 'refreshed-host-token', maxRetries: 0 });
                 expect(renewChatToken).toHaveBeenCalledTimes(4);
                 expect(listener).toHaveBeenCalledTimes(1);
             } finally {

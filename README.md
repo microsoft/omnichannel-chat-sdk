@@ -375,6 +375,17 @@ It fetches the Live Chat Config.
 const liveChatConfig = await chatSDK.getLiveChatConfig();
 ```
 
+By default, the SDK retries chat configuration requests that return HTTP 429. To turn off those retries, set
+`chatConfigRetryOn429.disable` when you create the SDK:
+
+```ts
+const chatSDK = new OmnichannelChatSDK.OmnichannelChatSDK(omnichannelConfig, {
+    chatConfigRetryOn429: { disable: true }
+});
+```
+
+This setting also applies after a Core Services URL fallback. It does not change retries for other errors or requests.
+
 ### Get Current Live Chat Context
 
 It gets the current live chat context information to be used to reconnect to the same conversation.
@@ -537,6 +548,8 @@ await chatSDK.startChat();
 
 The listener remains registered across chats on the same SDK instance; call `unsubscribe()` during cleanup.
 Token renewal works without a subscription.
+
+Each Chat SDK renewal attempt sends one OCSDK request. The Chat SDK controls the retry schedule.
 
 While the current token has not expired, failed renewal attempts keep the 60-second retry cooldown so an outage that recovers shortly before expiry can still heal the chat. After expiry, the waits double with jitter, up to 10 minutes. HTTP 429 may extend either wait using `Retry-After` delta-seconds, up to the same maximum; HTTP-date values are not parsed.
 
