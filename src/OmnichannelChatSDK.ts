@@ -399,9 +399,9 @@ class OmnichannelChatSDK {
         return this.isAMSClientAllowed;
     }
 
-    private loadAmsClient(): Promise<void> {
+    private loadAmsClient(scenario = TelemetryEvent.InitializeMessagingClient): Promise<void> {
         if (!this.amsClientLoadPromise) {
-            const load = this.createAttachmentClient().finally(() => {
+            const load = this.createAttachmentClient(scenario).finally(() => {
                 if (this.amsClientLoadPromise === load) this.amsClientLoadPromise = null;
             });
             this.amsClientLoadPromise = load;
@@ -413,8 +413,10 @@ class OmnichannelChatSDK {
         return !this.isEndingChat && generation === this.chatSessionGeneration && chatId === this.chatToken.chatId;
     }
 
-    private async createAttachmentClient(): Promise<void> {
-        this.scenarioMarker.startScenario(TelemetryEvent.InitializeMessagingClient);
+    private async createAttachmentClient(scenario: TelemetryEvent): Promise<void> {
+        // Sequential initialization already owns the InitializeChatSDK scenario.
+        const standalone = scenario === TelemetryEvent.InitializeMessagingClient;
+        if (standalone) this.scenarioMarker.startScenario(scenario);
         const generation = this.chatSessionGeneration;
         const { chatId } = this.chatToken;
         const retry = this.AMSClientLoadCurrentState === AMSClientLoadStates.ERROR;
@@ -451,13 +453,13 @@ class OmnichannelChatSDK {
                 }
             }
 
-            this.scenarioMarker.completeScenario(TelemetryEvent.InitializeMessagingClient);
+            if (standalone) this.scenarioMarker.completeScenario(scenario);
         } catch (e) {
             if (client && "dispose" in client) client.dispose();
             if (!recoveringForChat || generation === this.chatSessionGeneration) {
                 this.AMSClientLoadCurrentState = AMSClientLoadStates.ERROR;
             }
-            exceptionThrowers.throwMessagingClientCreationFailure(e, this.scenarioMarker, TelemetryEvent.InitializeMessagingClient);
+            exceptionThrowers.throwMessagingClientCreationFailure(e, this.scenarioMarker, scenario);
         }
     }
 
@@ -527,38 +529,21 @@ class OmnichannelChatSDK {
         }
 
         try {
-
             if (this.liveChatVersion === LiveChatVersion.V2) {
                 this.ACSClient = new ACSClient(this.acsClientLogger);
-
-                if (this.isAMSClientAllowed && (this.AMSClientLoadCurrentState === AMSClientLoadStates.NOT_LOADED ||
-                    this.AMSClientLoadCurrentState === AMSClientLoadStates.ERROR)) {
-                    this.AMSClientLoadCurrentState = AMSClientLoadStates.LOADING;
-                    this.debug && console.time("ams_seq_creation");
-                    const disableAMSWhitelistedUrls = this.chatSDKConfig?.internalConfig?.disableAMSWhitelistedUrls !== false;
-                    const disableAMSRegionBasedUrl = this.chatSDKConfig?.internalConfig?.disableAMSRegionBasedUrl === true;
-                    const framedMode = shouldUseFramedMode(disableAMSWhitelistedUrls);
-                    this.AMSClient = await createAMSClient({
-                        framedMode,
-                        multiClient: true,
-                        debug: (this.detailedDebugEnabled ? this.debugAMS : this.debug),
-                        logger: this.amsClientLogger as PluggableLogger,
-                        baseUrl: framedMode && !disableAMSRegionBasedUrl ? retrieveRegionBasedUrl(this.widgetSnippetBaseUrl) : ''
-                    });
-                    this.debug && console.timeEnd("ams_seq_creation");
-                    this.AMSClientLoadCurrentState = AMSClientLoadStates.LOADED;
-                }
-
             } else if (this.liveChatVersion === LiveChatVersion.V1) {
                 this.IC3Client = await this.getIC3Client();
             }
-            this.isInitialized = true;
-            this.scenarioMarker.completeScenario(TelemetryEvent.InitializeChatSDK);
         } catch (e) {
             this.AMSClientLoadCurrentState = AMSClientLoadStates.ERROR;
             exceptionThrowers.throwMessagingClientCreationFailure(e, this.scenarioMarker, TelemetryEvent.InitializeChatSDK);
         }
 
+        if (this.liveChatVersion === LiveChatVersion.V2 && this.isAMSClientAllowed) {
+            await this.loadAmsClient(TelemetryEvent.InitializeChatSDK);
+        }
+        this.isInitialized = true;
+        this.scenarioMarker.completeScenario(TelemetryEvent.InitializeChatSDK);
         return this.liveChatConfig;
     }
 

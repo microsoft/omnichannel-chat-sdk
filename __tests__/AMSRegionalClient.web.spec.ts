@@ -204,6 +204,51 @@ it("lets a new chat use a parallel retry that started before the chat", async ()
     expect(client.initialize).toHaveBeenCalledWith({ chatToken: expect.objectContaining({ chatId: "chat-id" }) });
 });
 
+it("waits for one sequential handshake before a second initialize starts chat", async () => {
+    const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
+    sdk["getChatConfig"] = jest.fn();
+    sdk["isAMSClientAllowed"] = true;
+    const client = new FramedClient();
+    client.initialize = jest.fn();
+    let finishHandshake!: (client: FramedClient) => void;
+    jest.mocked(createAMSClient).mockImplementationOnce(() => new Promise(resolve => { finishHandshake = resolve; }));
+
+    const first = sdk.initialize();
+    const second = sdk.initialize().then(() => {
+        sdk.OCClient.createConversation = jest.fn().mockResolvedValue({ ChatId: "chat-id", Token: "synthetic", RegionGtms: "{}" });
+        return sdk.startChat();
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const initializedBeforeHandshake = sdk["isInitialized"];
+    finishHandshake(client);
+    await Promise.all([first, second]);
+
+    expect(createAMSClient).toHaveBeenCalledTimes(1);
+    expect(client.initialize).toHaveBeenCalledTimes(1);
+    expect(client.initialize).toHaveBeenCalledWith({ chatToken: expect.objectContaining({ chatId: "chat-id", token: "synthetic" }) });
+    expect(initializedBeforeHandshake).toBe(false);
+});
+
+it("rejects both sequential callers on a shared handshake failure and allows a retry", async () => {
+    const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
+    sdk["getChatConfig"] = jest.fn();
+    sdk["isAMSClientAllowed"] = true;
+    let rejectHandshake!: (error: Error) => void;
+    jest.mocked(createAMSClient).mockImplementationOnce(() => new Promise((_, reject) => { rejectHandshake = reject; }));
+
+    const callers = Promise.allSettled([sdk.initialize(), sdk.initialize()]);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    rejectHandshake(new Error("iframe handshake timed out"));
+    const results = await callers;
+    for (const result of results) {
+        expect(result).toMatchObject({ status: "rejected", reason: { message: ChatSDKErrorName.MessagingClientCreationFailure } });
+    }
+    expect(createAMSClient).toHaveBeenCalledTimes(1);
+    await sdk.initialize();
+    expect(createAMSClient).toHaveBeenCalledTimes(2);
+    expect(sdk.AMSClient).not.toBeNull();
+});
+
 it("rejects a failed default handshake and retries on the next sequential initialization", async () => {
     const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
     sdk["getChatConfig"] = jest.fn();

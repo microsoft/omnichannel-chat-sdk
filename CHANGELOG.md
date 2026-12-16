@@ -28,6 +28,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Overlapping sequential `initialize()` calls now wait for the same AMS handshake so `startChat()` can initialize the attachment client with the chat token.
 - FRE, GCC First Release and GCC widget snippets now load the AMS iframe from their own CDN instead of the public default. Allow the matching origin in `frame-src`: `https://oc-cdn-fre.azureedge.net`, `https://oc-cdn-gccfre.azureedge.us` or `https://oc-cdn-ocprod.azureedge.us`.
 - After an AMS iframe timeout, the next attachment request or explicit sequential initialization retries the same origin. Concurrent attachment requests share one retry. If the chat token changes during recovery, the attachment client uses the renewed token before it handles requests.
 - Bug 6868921: Apply two masking rules without lookbehind on engines that reject them. Report other rejected rules in telemetry and support a leading `(?i)` modifier.

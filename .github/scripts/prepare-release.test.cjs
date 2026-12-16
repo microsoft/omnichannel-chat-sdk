@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { prepareRelease } = require("./prepare-release.cjs");
+const { checkAmsCdn } = require("./check-ams-cdn.cjs");
 const { execFileSync } = require("node:child_process");
 const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
@@ -88,6 +89,30 @@ test("CLI writes release metadata from the checkout and writes nothing for unsup
 		assert.equal(readFileSync(output, "utf8"), "");
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("AMS deployment fails for missing scripts and redirects on any pinned origin", async (t) => {
+	const origins = ["https://one.example", "https://two.example"];
+	const requests = t.mock.method(global, "fetch", async (url, options) => {
+		assert.equal(options.method, "HEAD");
+		assert.equal(options.redirect, "manual");
+		if (url === "https://one.example/livechatwidget/amsclient/1.2.3/iframe.html") return { status: 302 };
+		if (url === "https://two.example/livechatwidget/amsclient/1.2.3/iframe.min.js") return { status: 404 };
+		return { status: 200 };
+	});
+	await assert.rejects(checkAmsCdn(origins, "1.2.3"), /iframe\.html: HTTP 302.*iframe\.min\.js: HTTP 404/s);
+	assert.equal(requests.mock.callCount(), 4);
+	await assert.rejects(checkAmsCdn(origins, "^1.2.3"), /exact stable version/);
+});
+
+test("PR and npm release builds check the pinned AMS deployment before packing", () => {
+	for (const [file, job] of [["pull-request.yml", "release-package"], ["npm-release.yml", "build"]]) {
+		const workflow = readFileSync(path.join(__dirname, "../workflows", file), "utf8").replace(/\r\n/g, "\n");
+		const steps = workflow.split(`\n  ${job}:\n`)[1].split(/\n  [\w-]+:\n/)[0];
+		const build = steps.indexOf("run: npm run build:tsc");
+		const check = steps.indexOf("node .github/scripts/check-ams-cdn.cjs");
+		assert.ok(build >= 0 && check > build && check < steps.indexOf("npm pack"), file);
 	}
 });
 
