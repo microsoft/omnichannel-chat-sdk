@@ -3,6 +3,7 @@ import createAMSClient from "@microsoft/omnichannel-amsclient";
 import { SDKProvider } from "@microsoft/ocsdk";
 import OmnichannelChatSDK from "../src/OmnichannelChatSDK";
 import ChatConfig from "../src/core/ChatConfig";
+import type ChatSDKConfig from "../src/core/ChatSDKConfig";
 import { ChatSDKErrorName } from "../src/core/ChatSDKError";
 import LiveChatVersion from "../src/core/LiveChatVersion";
 import { AWTLogManager } from "../src/external/aria/webjs/AriaSDK";
@@ -23,7 +24,7 @@ const coreServicesOrgUrl = "https://m-org-id.eu.omnichannelengagementhub.com";
 const customUserAgents = ["customer-app/1.0", "customer-widget/2.0"];
 const originalAdapter = axios.defaults.adapter;
 let requests: Array<{ origin: string; userAgent: unknown }>;
-let failureMode: "none" | "core" | "both";
+let failureMode: "none" | "core" | "both" | "throttled";
 let fetchedConfig: ChatConfig;
 
 beforeEach(() => {
@@ -57,6 +58,11 @@ beforeEach(() => {
             throw new Error(`Unexpected config request: ${url.href}`);
         }
         requests.push({ origin: url.origin, userAgent: config.headers.get("Ms-Oc-User-Agent") });
+        if (failureMode === "throttled") {
+            throw new AxiosError("Throttled", AxiosError.ERR_BAD_REQUEST, config, undefined, {
+                status: 429, statusText: "Too Many Requests", headers: { "retry-after": "0" }, data: {}, config
+            });
+        }
         if (url.origin === coreServicesOrgUrl && failureMode !== "none") {
             throw new AxiosError("core-services config unavailable", AxiosError.ERR_NETWORK, config);
         }
@@ -82,10 +88,11 @@ interface ConfigFixture {
     evaluatedConfigurations: unknown[];
 }
 
-const makeSDK = (): ConfigFixture => {
+const makeSDK = (chatConfigRetryOn429?: ChatSDKConfig["chatConfigRetryOn429"]): ConfigFixture => {
+    const chatSDKConfig = { ocUserAgent: customUserAgents, getAuthToken: async () => "test-auth-token", chatConfigRetryOn429 };
     const sdk = new OmnichannelChatSDK(
         { orgUrl: unqOrgUrl, orgId: "org-id", widgetId: "widget-id" },
-        { ocUserAgent: customUserAgents, getAuthToken: async () => "test-auth-token" }
+        chatSDKConfig
     );
     const buildConfigurations = jest.fn(sdk["buildConfigurations"].bind(sdk));
     sdk["buildConfigurations"] = buildConfigurations;
@@ -115,6 +122,33 @@ describe.each([
     { name: "sequential", useParallelLoad: false },
     { name: "parallel", useParallelLoad: true }
 ])("$name initialization config fallback", ({ useParallelLoad }) => {
+    it("preserves the host's 429 retry opt-out after a core-services fallback", async () => {
+        failureMode = "core";
+        const { sdk } = makeSDK({ disable: true });
+
+        await sdk.initialize({ useParallelLoad });
+
+        expect(requests.map((request) => request.origin)).toEqual([coreServicesOrgUrl, unqOrgUrl]);
+        expect(sdkCreation).toHaveBeenCalledTimes(2);
+        expect(sdkCreation.mock.calls.map(([, configuration]) => configuration?.getChatConfigRetryOn429)).toEqual([false, false]);
+    });
+
+    it.each([
+        { name: "default", chatConfigRetryOn429: undefined, expectedRequests: 2 },
+        { name: "enabled", chatConfigRetryOn429: { disable: false }, expectedRequests: 2 },
+        { name: "opt-out", chatConfigRetryOn429: { disable: true }, expectedRequests: 1 }
+    ])("uses the $name 429 policy for actual config requests", async ({ chatConfigRetryOn429, expectedRequests }) => {
+        failureMode = "throttled";
+        sdkCreation.mockImplementationOnce((configuration, sdkConfiguration, logger) =>
+            realGetSDK(configuration, { ...sdkConfiguration, maxRequestRetriesOnFailure: 1 }, logger));
+        const { sdk } = makeSDK(chatConfigRetryOn429);
+
+        await expect(sdk.initialize({ useParallelLoad })).rejects.toMatchObject({
+            message: ChatSDKErrorName.ChatConfigRetrievalFailure
+        });
+        expect(requests).toHaveLength(expectedRequests);
+    });
+
     it("applies the complete unq config after a core-services ERR_NETWORK", async () => {
         failureMode = "core";
         const instance = makeSDK();
@@ -147,6 +181,11 @@ describe.each([
 
         expect(requests.map((request) => request.origin)).toEqual([coreServicesOrgUrl]);
         expect(sdkCreation).toHaveBeenCalledTimes(1);
+        const configuration = sdkCreation.mock.calls[0][1];
+        expect(configuration).not.toHaveProperty("getChatConfigRetryOn429");
+        expect(configuration).not.toHaveProperty("getChatTokenRetryCount");
+        expect(configuration).not.toHaveProperty("getChatTokenTimeBetweenRetriesOnFailure");
+        expect(configuration.getChatTokenRetryOn429).toBe(true);
         expectAppliedConfiguration(instance, result);
     });
 

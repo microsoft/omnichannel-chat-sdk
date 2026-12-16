@@ -90,6 +90,8 @@ interface ChatSDKConfig {
     ocUserAgent?: string[],
     useCreateConversation?: CreateConversationConfig,
     chatTokenRenewal?: ChatTokenRenewalConfig,
+    /** Set disable to true to skip retries when a chat configuration request returns HTTP 429. */
+    chatConfigRetryOn429?: { disable: boolean },
     authTokenPreflight?: AuthTokenPreflightConfig
 }
 
