@@ -169,7 +169,7 @@ class OmnichannelChatSDK {
     private preChatSurvey: any; // eslint-disable-line @typescript-eslint/no-explicit-any
     private conversation: IConversation | ACSConversation | null = null;
     private callingOption: CallingOptionsOptionSetNumber = CallingOptionsOptionSetNumber.NoCalling;
-    private telemetry: typeof AriaTelemetry | null = null;
+    private readonly telemetry: typeof AriaTelemetry;
     private scenarioMarker: ScenarioMarker;
     private ic3ClientLogger: IC3ClientLogger | null = null;
     private ocSdkLogger: OCSDKLogger | null = null;
@@ -221,7 +221,7 @@ class OmnichannelChatSDK {
         this.authSettings = null;
         this.preChatSurvey = null;
         this.telemetry = createTelemetry(this.debug);
-        this.scenarioMarker = new ScenarioMarker(this.omnichannelConfig);
+        this.scenarioMarker = this.createScenarioMarker();
         this.ic3ClientLogger = createIC3ClientLogger(this.omnichannelConfig);
         this.ocSdkLogger = createOCSDKLogger(this.omnichannelConfig);
         this.acsClientLogger = createACSClientLogger(this.omnichannelConfig);
@@ -229,10 +229,8 @@ class OmnichannelChatSDK {
         this.callingSdkLogger = createCallingSDKLogger(this.omnichannelConfig);
         this.amsClientLogger = createAMSClientLogger(this.omnichannelConfig);
 
-        this.scenarioMarker.useTelemetry(this.telemetry);
         loggerUtils.useTelemetry(this.telemetry, this.ocSdkLogger, this.acsClientLogger, this.acsAdapterLogger, this.callingSdkLogger, this.amsClientLogger, this.ic3ClientLogger);
 
-        this.scenarioMarker.setRuntimeId(this.runtimeId);
         loggerUtils.setRuntimeId(this.runtimeId, this.ocSdkLogger, this.acsClientLogger, this.acsAdapterLogger, this.callingSdkLogger, this.amsClientLogger, this.ic3ClientLogger);
 
         validateOmnichannelConfig(omnichannelConfig);
@@ -399,6 +397,14 @@ class OmnichannelChatSDK {
         return this.isAMSClientAllowed;
     }
 
+    private createScenarioMarker(): ScenarioMarker {
+        const marker = new ScenarioMarker(this.omnichannelConfig);
+        marker.setDebug(this.debug);
+        marker.useTelemetry(this.telemetry);
+        marker.setRuntimeId(this.runtimeId);
+        return marker;
+    }
+
     private loadAmsClient(scenario = TelemetryEvent.InitializeMessagingClient): Promise<void> {
         if (!this.amsClientLoadPromise) {
             const load = this.createAttachmentClient(scenario).finally(() => {
@@ -416,11 +422,13 @@ class OmnichannelChatSDK {
     private async createAttachmentClient(scenario: TelemetryEvent): Promise<void> {
         // Sequential initialization already owns the InitializeChatSDK scenario.
         const standalone = scenario === TelemetryEvent.InitializeMessagingClient;
-        if (standalone) this.scenarioMarker.startScenario(scenario);
         const generation = this.chatSessionGeneration;
         const { chatId } = this.chatToken;
         const retry = this.AMSClientLoadCurrentState === AMSClientLoadStates.ERROR;
         const recoveringForChat = retry && !!chatId;
+        // A released chat's recovery can outlive its session and overlap the next load.
+        const marker = standalone && recoveringForChat ? this.createScenarioMarker() : this.scenarioMarker;
+        if (standalone) marker.startScenario(scenario);
         let client: AmsClient = null;
         try {
             if (this.isAMSClientAllowed) {
@@ -453,13 +461,13 @@ class OmnichannelChatSDK {
                 }
             }
 
-            if (standalone) this.scenarioMarker.completeScenario(scenario);
+            if (standalone) marker.completeScenario(scenario);
         } catch (e) {
             if (client && "dispose" in client) client.dispose();
             if (!recoveringForChat || generation === this.chatSessionGeneration) {
                 this.AMSClientLoadCurrentState = AMSClientLoadStates.ERROR;
             }
-            exceptionThrowers.throwMessagingClientCreationFailure(e, this.scenarioMarker, scenario);
+            exceptionThrowers.throwMessagingClientCreationFailure(e, marker, scenario);
         }
     }
 

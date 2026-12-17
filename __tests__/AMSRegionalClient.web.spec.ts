@@ -6,6 +6,8 @@ import createAMSClient from "@microsoft/omnichannel-amsclient";
 import FramedClient from "@microsoft/omnichannel-amsclient/lib/FramedClient";
 import { ChatSDKErrorName } from "../src/core/ChatSDKError";
 import OmnichannelChatSDK from "../src/OmnichannelChatSDK";
+import AriaTelemetry from "../src/telemetry/AriaTelemetry";
+import { completeEvent, failEvent } from "../src/telemetry/EventMarker";
 import TelemetryEvent from "../src/telemetry/TelemetryEvent";
 import { AMSClientLoadStates } from "../src/utils/AMSClientLoadStates";
 import { createACSAdapter } from "../src/utils/chatAdapterCreators";
@@ -27,6 +29,11 @@ const config = { orgUrl: "https://example.omnichannelengagementhub.com", orgId: 
 beforeEach(() => {
     jest.mocked(createAMSClient).mockReset().mockResolvedValue(new FramedClient());
     jest.mocked(createACSAdapter).mockClear();
+});
+
+afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
 });
 
 it.each([
@@ -143,11 +150,17 @@ it("keeps the upload error and does not block a new chat on the previous chat's 
     expect(sdk.AMSClient).toBeNull();
 });
 
-it.each(["chat-a", "chat-b"])("isolates an in-flight recovery from the next session for %s", async nextChatId => {
+it.each([
+    { nextChatId: "chat-a", oldFirst: true },
+    { nextChatId: "chat-a", oldFirst: false },
+    { nextChatId: "chat-b", oldFirst: true },
+    { nextChatId: "chat-b", oldFirst: false }
+])("isolates an in-flight recovery from the next session for $nextChatId (old first: $oldFirst)", async ({ nextChatId, oldFirst }) => {
     const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
     sdk["getChatConfig"] = jest.fn();
     sdk["isAMSClientAllowed"] = true;
     let finishOldLoad!: (client: FramedClient) => void;
+    let finishNewLoad!: (client: FramedClient) => void;
     const oldClient = new FramedClient();
     oldClient.initialize = jest.fn();
     oldClient.dispose = jest.fn();
@@ -160,19 +173,38 @@ it.each(["chat-a", "chat-b"])("isolates an in-flight recovery from the next sess
     newClient.getView = jest.fn().mockResolvedValue(blob);
     jest.mocked(createAMSClient).mockRejectedValueOnce(new Error("timeout"))
         .mockImplementationOnce(() => new Promise(resolve => { finishOldLoad = resolve; }))
-        .mockResolvedValueOnce(newClient);
+        .mockImplementationOnce(() => new Promise(resolve => { finishNewLoad = resolve; }));
     await sdk.initialize({ useParallelLoad: true });
     sdk["chatToken"] = { chatId: "chat-a", token: "old" };
     jest.spyOn(platform, "isNode").mockReturnValueOnce(false);
     await sdk.createChatAdapter();
     const oldManager = jest.mocked(createACSAdapter).mock.calls[0][8];
+    const info = jest.spyOn(AriaTelemetry, "info");
+    const error = jest.spyOn(AriaTelemetry, "error");
+    jest.useFakeTimers({ now: 0 });
     const oldLoad = sdk["getAMSClient"]();
     sdk["releaseEndedChat"]();
     sdk["chatToken"] = { chatId: nextChatId, token: "new" };
+    jest.setSystemTime(100);
     const download = sdk.downloadFileAttachment({ id: "id", type: "text/plain" });
-    await new Promise(resolve => setTimeout(resolve, 0));
-    finishOldLoad(oldClient);
+    jest.setSystemTime(110);
+    if (oldFirst) {
+        finishOldLoad(oldClient);
+        await oldLoad;
+        finishNewLoad(newClient);
+    } else {
+        finishNewLoad(newClient);
+        await download;
+        finishOldLoad(oldClient);
+    }
     const [previous, current] = await Promise.all([oldLoad, download]);
+    const event = TelemetryEvent.InitializeMessagingClient;
+    expect(info.mock.calls.map(([data]) => data).filter(data => data?.Event === completeEvent(event))).toEqual([
+        expect.objectContaining({ ChatSDKRuntimeId: sdk["runtimeId"], ElapsedTimeInMilliseconds: 10 })
+    ]);
+    expect(error.mock.calls.map(([data]) => data).filter(data => data?.Event === failEvent(event))).toEqual([
+        expect.objectContaining({ ElapsedTimeInMilliseconds: 110 })
+    ]);
     expect(previous).toBeNull();
     expect(oldClient.initialize).not.toHaveBeenCalled();
     expect(oldClient.dispose).toHaveBeenCalledTimes(1);
