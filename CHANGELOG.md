@@ -22,6 +22,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 - Prerelease `v*-*` tags no longer start the npm or package release workflows.
 - The stable release-notes check no longer counts Setext underlines, reference-title lines, HTML entities, or empty-text links as notes.
 - Updated supported Azure Communication and test dependencies, and patched vulnerable transitive dependencies in this repository's install.
+- Pin [IC3Core 0.1.6](https://github.com/microsoft/omnichannel-ic3core/releases/tag/v0.1.6) so hosts install the same version as the SDK build.
 - `@azure/communication-common` 2.5.0 accepts non-empty undecodable chat tokens as opaque values and assigns a fallback expiry. The SDK does not validate token format during initialization, so ACS can reject an unusable token on a later request. Empty tokens also construct. The credential reports an error when it refreshes them.
 - The `axios`, `follow-redirects`, and `js-yaml` overrides apply only to this repository's install. They do not fix consumers' installs.
 - After participant removal, failed lookups record `ConversationDetailsLookupFailed` telemetry. HTTP 401 retains the existing pending check when authenticated-token preflight is enabled. Other non-404 failures keep polling without a pending authentication check, even when preflight is off or disabled.
