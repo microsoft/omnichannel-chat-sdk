@@ -238,6 +238,7 @@ it("lets a new chat use a parallel retry that started before the chat", async ()
 
 it("waits for one sequential handshake before a second initialize starts chat", async () => {
     const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
+    const info = jest.spyOn(AriaTelemetry, "info");
     sdk["getChatConfig"] = jest.fn();
     sdk["isAMSClientAllowed"] = true;
     const client = new FramedClient();
@@ -259,10 +260,37 @@ it("waits for one sequential handshake before a second initialize starts chat", 
     expect(client.initialize).toHaveBeenCalledTimes(1);
     expect(client.initialize).toHaveBeenCalledWith({ chatToken: expect.objectContaining({ chatId: "chat-id", token: "synthetic" }) });
     expect(initializedBeforeHandshake).toBe(false);
+    expect(info.mock.calls.filter(([data]) => data?.Event === completeEvent(TelemetryEvent.InitializeChatSDK))).toHaveLength(2);
+});
+
+it("records the sequential failure when a parallel load owns the shared handshake", async () => {
+    const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
+    const error = jest.spyOn(AriaTelemetry, "error");
+    sdk["isAMSClientAllowed"] = true;
+    let releaseConfig!: () => void;
+    const configReady = new Promise<void>(resolve => { releaseConfig = resolve; });
+    sdk["getChatConfig"] = jest.fn().mockResolvedValueOnce(undefined).mockReturnValueOnce(configReady);
+    let rejectHandshake!: (error: Error) => void;
+    jest.mocked(createAMSClient).mockImplementationOnce(() => new Promise((_, reject) => { rejectHandshake = reject; }));
+
+    const parallel = sdk.initialize({ useParallelLoad: true });
+    const sequential = sdk.initialize();
+    await parallel;
+    releaseConfig();
+    await configReady;
+    rejectHandshake(new Error("iframe handshake timed out"));
+    await expect(sequential).rejects.toMatchObject({ message: ChatSDKErrorName.MessagingClientCreationFailure });
+
+    expect(createAMSClient).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls.map(([data]) => data?.Event)).toEqual([
+        failEvent(TelemetryEvent.InitializeMessagingClient),
+        failEvent(TelemetryEvent.InitializeChatSDK)
+    ]);
 });
 
 it("rejects both sequential callers on a shared handshake failure and allows a retry", async () => {
     const sdk = new OmnichannelChatSDK({ ...config }, { telemetry: { disable: true } });
+    const error = jest.spyOn(AriaTelemetry, "error");
     sdk["getChatConfig"] = jest.fn();
     sdk["isAMSClientAllowed"] = true;
     let rejectHandshake!: (error: Error) => void;
@@ -275,6 +303,7 @@ it("rejects both sequential callers on a shared handshake failure and allows a r
     for (const result of results) {
         expect(result).toMatchObject({ status: "rejected", reason: { message: ChatSDKErrorName.MessagingClientCreationFailure } });
     }
+    expect(error.mock.calls.filter(([data]) => data?.Event === failEvent(TelemetryEvent.InitializeChatSDK))).toHaveLength(2);
     expect(createAMSClient).toHaveBeenCalledTimes(1);
     await sdk.initialize();
     expect(createAMSClient).toHaveBeenCalledTimes(2);
