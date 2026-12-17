@@ -143,6 +143,28 @@ describe('Chat session key', () => {
         expect(chatSDK.OCClient.sessionId).toBe('session-A');
     });
 
+    const contextWithoutKey = { requestId: 'request-B', chatToken: { chatId: 'chat-B', token: 'token-B', regionGTMS: {} } };
+
+    it('getConversationDetails does not send the active key for a different chat without a saved key', async () => {
+        const chatSDK = await createStartedChatSDK();
+
+        await chatSDK.getConversationDetails({ liveChatContext: contextWithoutKey });
+
+        expect(lastRequestMatching('getliveworkitemdetails').headers['oc-sessionid']).toBeUndefined();
+        expect(chatSDK.OCClient.sessionId).toBe('session-A');
+    });
+
+    it('startChat clears the previous key when the restored chat has no saved key', async () => {
+        const chatSDK = await createStartedChatSDK();
+        expect(chatSDK.OCClient.sessionId).toBe('session-A');
+
+        await chatSDK.startChat({ liveChatContext: contextWithoutKey });
+
+        expect(chatSDK.sessionId).toBeNull();
+        expect(chatSDK.OCClient.sessionId).toBeNull();
+        expect(lastRequestMatching('getliveworkitemdetails').headers['oc-sessionid']).toBeUndefined();
+    });
+
     it('startChat restores the saved key after getConversationDetails validates a saved chat', async () => {
         const chatSDK = await createStartedChatSDK();
         const liveChatContext = await chatSDK.getCurrentLiveChatContext();

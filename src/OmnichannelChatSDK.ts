@@ -874,7 +874,7 @@ class OmnichannelChatSDK {
 
                     try {
                         await this.withAuthTokenRetry("ValidateAuthChatRecord", (authenticatedUserToken: string | null) =>
-                            this.withRequestSessionKey<void>(sessionKeyToRestore, () => this.OCClient.validateAuthChatRecord(this.requestId, {
+                            this.withRequestSessionKey<void>(sessionKeyToRestore ?? null, () => this.OCClient.validateAuthChatRecord(this.requestId, {
                                 authenticatedUserToken,
                                 chatId: this.chatToken.chatId
                             })));
@@ -896,9 +896,7 @@ class OmnichannelChatSDK {
         // Keep a saved key on the shared client only after all required checks succeed.
         if (sessionKeyToRestore !== undefined) {
             this.sessionId = sessionKeyToRestore;
-            if (sessionKeyToRestore) {
-                this.OCClient.sessionId = sessionKeyToRestore;
-            }
+            this.OCClient.sessionId = sessionKeyToRestore;
         }
 
         if (this.chatSDKConfig.useCreateConversation?.disable && this.chatToken && Object.keys(this.chatToken).length === 0) {
@@ -1494,7 +1492,7 @@ class OmnichannelChatSDK {
         let chatToken = this.chatToken;
         let chatId = chatToken.chatId as string;
         let reconnectId = this.reconnectId;
-        const requestSessionKey = optionalParams.liveChatContext?.sessionId;
+        const requestSessionKey = optionalParams.liveChatContext ? optionalParams.liveChatContext.sessionId || null : undefined;
 
         if (!this.requestId) {
             this.requestId = uuidv4();
@@ -3252,18 +3250,19 @@ class OmnichannelChatSDK {
     }
 
     /**
-     * Returns the ended chat's session key when the call targets that chat, or null.
+     * Returns the ended chat's session key when the call targets that chat.
      */
-    private getEndedChatSessionKey(chatId: string | undefined): string | null {
-        return chatId && this.endedChatSessionKey?.chatId === chatId ? this.endedChatSessionKey.sessionId : null;
+    private getEndedChatSessionKey(chatId: string | undefined): string | undefined {
+        return chatId && this.endedChatSessionKey?.chatId === chatId ? this.endedChatSessionKey.sessionId : undefined;
     }
 
     /**
      * Sends the session key on one OCSDK request without leaving it on the shared client. OCSDK copies the
      * key into the request headers before its first await, so the previous key is restored before the HTTP wait.
+     * Undefined keeps the active key. Null omits the header for a context without its own key.
      */
     private withRequestSessionKey<T>(sessionKey: string | null | undefined, request: () => Promise<T>): Promise<T> {
-        if (!sessionKey) {
+        if (sessionKey === undefined) {
             return request();
         }
 
