@@ -790,7 +790,13 @@ class OmnichannelChatSDK {
             // Validate conversation
             let conversationDetails: LiveWorkItemDetails;
             try {
-                conversationDetails = await this.fetchConversationDetails({}, true);
+                conversationDetails = await this.fetchConversationDetails({
+                    liveChatContext: {
+                        requestId: this.requestId,
+                        chatToken: this.chatToken,
+                        sessionId: optionalParams.liveChatContext.sessionId
+                    }
+                }, true);
             } catch (error) {
                 if (error instanceof ChatSDKError && error.message === ChatSDKErrorName.AuthContactIdNotFoundFailure) {
                     throw error;

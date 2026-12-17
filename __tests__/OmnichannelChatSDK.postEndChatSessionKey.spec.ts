@@ -149,9 +149,27 @@ describe('Chat session key', () => {
         await chatSDK.endChat();
 
         await chatSDK.startChat({ liveChatContext });
+        expect(lastRequestMatching('getliveworkitemdetails').headers['oc-sessionid']).toBe('session-A');
         await chatSDK.getLiveChatTranscript();
 
         expect(lastRequestMatching('getchattranscripts').headers['oc-sessionid']).toBe('session-A');
+    });
+
+    it('startChat uses the saved key only for validation when the details lookup fails', async () => {
+        const chatSDK = await createStartedChatSDK();
+        const liveChatContext = await chatSDK.getCurrentLiveChatContext();
+        await chatSDK.endChat();
+        detailsStatus = 403;
+
+        await expect(chatSDK.startChat({ liveChatContext })).rejects.toMatchObject({
+            message: 'ConversationDetailsRetrievalFailure'
+        });
+
+        expect(lastRequestMatching('getliveworkitemdetails').headers['oc-sessionid']).toBe('session-A');
+        expect(chatSDK.sessionId).toBeNull();
+        expect(chatSDK.OCClient.sessionId).toBeNull();
+        await chatSDK.startChat();
+        expect(lastRequestMatching('/conversation').headers['oc-sessionid']).toBeUndefined();
     });
 
     it('getLiveChatTranscript before endChat sends the active chat session key', async () => {
