@@ -776,14 +776,16 @@ class OmnichannelChatSDK {
         }
 
         const context = optionalParams.liveChatContext;
+        const chatReconnectEnabled = this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat;
         const savedChat = context && Object.keys(context).length > 0 ? {
             requestId: context.requestId || uuidv4(),
             chatToken: context.chatToken || {},
+            reconnectId: chatReconnectEnabled ? context.reconnectId : undefined,
             sessionId: context.sessionId
         } : undefined;
         // Only an explicit reconnect or a fresh service result can skip restore validation.
         let reconnectId = savedChat ? null : this.reconnectId;
-        if (this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat && optionalParams.reconnectId) {
+        if (chatReconnectEnabled && optionalParams.reconnectId) {
             reconnectId = optionalParams.reconnectId;
         }
 
@@ -930,7 +932,7 @@ class OmnichannelChatSDK {
         }
         this.chatToken = savedChat.chatToken;
         this.requestId = savedChat.requestId;
-        this.reconnectId = reconnectId;
+        this.reconnectId = reconnectId || savedChat.reconnectId || null;
         this.sessionId = savedChat.sessionId || null;
         this.OCClient.sessionId = this.sessionId;
         try {

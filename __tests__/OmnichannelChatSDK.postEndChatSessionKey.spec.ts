@@ -26,6 +26,7 @@ describe('Chat session key', () => {
     let heldValidation = '';
     let heldResponses: Array<() => void> = [];
     const originalAdapter = axios.defaults.adapter;
+    const renewedToken = `test.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url')}.signature`;
 
     beforeEach(() => {
         requests = [];
@@ -39,7 +40,7 @@ describe('Chat session key', () => {
             const headers: Record<string, string> = {};
             const rawHeaders = config.headers?.toJSON ? config.headers.toJSON() : config.headers;
             Object.keys(rawHeaders || {}).forEach((key) => { headers[key.toLowerCase()] = rawHeaders[key]; });
-            requests.push({ method: (config.method || '').toUpperCase(), url: config.url, headers });
+            requests.push({ method: (config.method || '').toUpperCase(), url: axios.getUri(config), headers });
 
             const isTranscriptCall = config.url.includes('getchattranscripts') || config.url.includes('createemailrequest');
             if ((holdTranscriptResponses && isTranscriptCall) || (heldValidation && config.url.includes(heldValidation))) {
@@ -57,6 +58,8 @@ describe('Chat session key', () => {
             } else if (config.url.includes('getliveworkitemdetails')) {
                 status = detailsStatus;
                 data = { State: 'Active', ConversationId: 'conversation-id' };
+            } else if (config.url.includes('renewchattoken')) {
+                data = { ChatId: 'chat-A', Token: renewedToken };
             } else if (config.url.includes('validateauthchatmaprecord')) {
                 status = 403;
             } else if (isTranscriptCall) {
@@ -80,7 +83,7 @@ describe('Chat session key', () => {
         axios.defaults.adapter = originalAdapter;
     });
 
-    const createStartedChatSDK = async (chatSDKConfig: any = {}) => {
+    const createStartedChatSDK = async (chatSDKConfig: any = {}, reconnectId?: string) => {
         const chatSDK = new OmnichannelChatSDK(omnichannelConfig, chatSDKConfig);
         chatSDK.getChatConfig = jest.fn();
         chatSDK["isAMSClientAllowed"] = true;
@@ -90,7 +93,8 @@ describe('Chat session key', () => {
         chatSDK.ACSClient.joinConversation = jest.fn();
         chatSDK.AMSClient.initialize = jest.fn();
 
-        await chatSDK.startChat();
+        if (reconnectId) chatSDK.isChatReconnect = true;
+        await chatSDK.startChat({ reconnectId });
         return chatSDK;
     };
 
@@ -391,10 +395,37 @@ describe('Chat session key', () => {
         expect(chatSDK.OCClient.sessionId).toBe('session-A');
     });
 
+    it('validates and renews a nonpersistent reconnect after a public context round trip', async () => {
+        const chatSDK = await createStartedChatSDK({ chatReconnect: { disable: false } }, 'reconnect-A');
+        const saved = await chatSDK.getCurrentLiveChatContext();
+        expect(saved.requestId).not.toBe('reconnect-A');
+        expect(saved.reconnectId).toBe('reconnect-A');
+        chatSDK.liveChatConfig = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: 'true' } };
+
+        await chatSDK.startChat({ liveChatContext: saved });
+        const restored = await chatSDK.getCurrentLiveChatContext();
+        const { tokenRefresher } = chatSDK.ACSClient.initialize.mock.calls[1][0];
+        await expect(tokenRefresher()).resolves.toBe(renewedToken);
+
+        const lookup = lastRequestMatching('getliveworkitemdetails');
+        expect(lookup.url).toContain(`/${saved.requestId}/reconnect-A`);
+        expect(lookup.headers['oc-sessionid']).toBe('session-A');
+        expect(restored).toEqual(saved);
+        expect(new URL(lastRequestMatching('renewchattoken').url).pathname).toBe('/livechatconnector/v2/renewchattoken/org-id/widget-id/reconnect-A');
+    });
+
+    it('does not skip validation for a saved reconnect ID that matches the active chat', async () => {
+        const chatSDK = await createStartedChatSDK({ chatReconnect: { disable: false } }, 'reconnect-A');
+        const saved = await chatSDK.getCurrentLiveChatContext();
+        detailsStatus = 403;
+
+        await expect(chatSDK.startChat({ liveChatContext: saved })).rejects.toMatchObject({ message: 'ConversationDetailsRetrievalFailure' });
+        expect(lastRequestMatching('getliveworkitemdetails').url).toContain('reconnect-A');
+        expect(await chatSDK.getCurrentLiveChatContext()).toEqual(saved);
+    });
+
     it('publishes the complete saved chat only after validation, without reusing a previous reconnect ID', async () => {
-        const chatSDK = await createStartedChatSDK({ chatReconnect: { disable: false } });
-        chatSDK.isChatReconnect = true;
-        chatSDK.reconnectId = 'reconnect-A';
+        const chatSDK = await createStartedChatSDK({ chatReconnect: { disable: false } }, 'reconnect-A');
         const active = await chatSDK.getCurrentLiveChatContext();
         const saved = { ...contextWithoutKey, sessionId: 'session-B' };
         heldValidation = 'getliveworkitemdetails';
