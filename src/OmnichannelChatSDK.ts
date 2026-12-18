@@ -1517,7 +1517,9 @@ class OmnichannelChatSDK {
         let chatToken = this.chatToken;
         let chatId = chatToken.chatId as string;
         let reconnectId = this.reconnectId;
-        const requestSessionKey = optionalParams.liveChatContext ? optionalParams.liveChatContext.sessionId || null : undefined;
+        const requestSessionKey: string | null = (optionalParams.liveChatContext
+            ? optionalParams.liveChatContext.sessionId
+            : this.OCClient?.sessionId) || null;
 
         if (!this.requestId) {
             this.requestId = uuidv4();

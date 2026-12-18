@@ -116,6 +116,29 @@ describe('Chat session key', () => {
         expect(chatSDK.OCClient.sessionId).toBe('session-A');
     });
 
+    it('getConversationDetails retries the original request with its own key if the active chat changes during refresh', async () => {
+        const getAuthToken = jest.fn().mockResolvedValue('auth-A');
+        const chatSDK = await createStartedChatSDK({ getAuthToken });
+        chatSDK.authenticatedUserToken = 'auth-A';
+        const originalRequestId = chatSDK.requestId;
+        detailsStatus = 401;
+        getAuthToken.mockImplementationOnce(async () => {
+            detailsStatus = 200;
+            chatSDK.requestId = 'request-B';
+            chatSDK.chatToken = { chatId: 'chat-B' };
+            chatSDK.sessionId = 'session-B';
+            chatSDK.OCClient.sessionId = 'session-B';
+            return 'auth-B';
+        });
+
+        await expect(chatSDK.getConversationDetails()).resolves.toMatchObject({ state: 'Active' });
+
+        const lookups = requestsMatching('getliveworkitemdetails');
+        expect(lookups.map(r => r.url)).toEqual([expect.stringContaining(originalRequestId), expect.stringContaining(originalRequestId)]);
+        expect(lookups.map(r => r.headers['oc-sessionid'])).toEqual(['session-A', 'session-A']);
+        expect(chatSDK.OCClient.sessionId).toBe('session-B');
+    });
+
     it('getConversationDetails leaves the key null after endChat', async () => {
         const chatSDK = await createStartedChatSDK();
         const liveChatContext = await chatSDK.getCurrentLiveChatContext();

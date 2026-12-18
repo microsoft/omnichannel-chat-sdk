@@ -29,7 +29,6 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- Conversation details requests and retries, including those during `startChat`, now use the saved chat's session key without changing the active key. A saved chat without a key no longer inherits the active key. `startChat` keeps the saved key only after validation succeeds.
 - Overlapping AMS recovery attempts across chat sessions now report separate `InitializeMessagingClient` results and elapsed times. Each sequential `initialize()` call reports its own result even when it shares a handshake.
 - Overlapping sequential `initialize()` calls now wait for the same AMS handshake so `startChat()` can initialize the attachment client with the chat token.
 - FRE, GCC First Release and GCC widget snippets now load the AMS iframe from their own CDN instead of the public default. Allow the matching origin in `frame-src`: `https://oc-cdn-fre.azureedge.net`, `https://oc-cdn-gccfre.azureedge.us` or `https://oc-cdn-ocprod.azureedge.us`.
@@ -39,6 +38,7 @@ All notable changes to this project will be documented in this file.
 - Preserve valid `errorCode` when `code` is malformed, and recognize `retry-after-ms` alongside `x-ms-retry-after-ms` and `Retry-After` on send failures.
 - Retain renewed ACS chat tokens regardless of their expiry relative to the previous token.
 - When `startChat` cleans up after a conversation join failure, the session is now always released, even if the cleanup close fails with `AuthenticationExpired` or `ConversationClosureRetryable`. Previously a 401 during this cleanup with `retainSessionOnAuthExpired` kept the failed session's request id and chat token.
+- `getConversationDetails` and restore lookups now use the original chat's session key for each request and retry. A saved chat without a key no longer inherits the active key. `startChat` keeps the saved key only after validation succeeds.
 - Conversation-details lookup failures no longer end the chat or stop polling after participant removal, regardless of authentication-preflight configuration. Only HTTP 404 or a confirmed `WrapUp`/`Closed` state ends the chat. Restoring saved context now throws `ConversationDetailsRetrievalFailure` for lookup failures instead of `InvalidConversation`; HTTP 404 still throws `InvalidConversation`. Public `getConversationDetails()` keeps its existing empty-result fallback.
 - Agent-end checks ignore terminal responses from an ending or replaced chat. A retained session gets a fresh check after `endChat` rejects. A replaced session discards the old check.
 - Pending agent-end checks now treat HTTP 404 during token-refresh reconciliation as terminal only for the current chat.
