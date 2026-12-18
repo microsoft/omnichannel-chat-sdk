@@ -53,7 +53,7 @@
     "@azure/communication-common": "2.5.0",
     "@microsoft/botframework-webchat-adapter-azure-communication-chat": "0.0.1-beta.8",
     "@microsoft/ocsdk": "0.6.0-main.316a2fa",
-    "@microsoft/omnichannel-amsclient": "0.2.0",
+    "@microsoft/omnichannel-amsclient": "1.0.0",
     "@microsoft/omnichannel-ic3core": "^0.1.5"
   },
   "overrides": {

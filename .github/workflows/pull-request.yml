@@ -52,6 +52,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Use Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -63,6 +64,13 @@ jobs:
 
       - name: Build
         run: npm run build:tsc
+
+      - name: Check AMS deployment for dependency or routing changes
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD -- package.json src/utils/AMSClientUtils.ts .github/scripts/check-ams-cdn.cjs)
+          if [ -n "$changed" ]; then
+            node .github/scripts/check-ams-cdn.cjs
+          fi
 
       - name: Prepare main release metadata
         id: release
