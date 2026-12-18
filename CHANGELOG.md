@@ -43,6 +43,7 @@ All notable changes to this project will be documented in this file.
 - Pending agent-end checks now treat HTTP 404 during token-refresh reconciliation as terminal only for the current chat.
 - A final lookup failure during `endChat` now preserves a fresh agent-end check if the close failure retains the same session.
 - Bug 6876298: Replace every matched masking span at its own position and evaluate fallback filters against unchanged input for each rule.
+- When `lcwRegionalLocaleFallbackEnabled` is `true`, chat starts and Customer Voice invites use a supported regional fallback. Setting `liveChatSurveyRegionalLocaleFallbackEnabled` to `false` disables it only for surveys.
 
 ## [2.1.0] - 2026-11-17
 
