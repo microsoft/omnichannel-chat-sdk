@@ -15,16 +15,15 @@
   "author": "Microsoft Corporation",
   "license": "MIT",
   "devDependencies": {
-    "@babel/cli": "^7.26.10",
-    "@babel/core": "^7.26.10",
-    "@babel/preset-env": "^7.26.10",
+    "@babel/cli": "^7.29.17",
+    "@babel/core": "^7.29.17",
+    "@babel/preset-env": "^7.28.6",
     "@playwright/test": "^1.28.1",
     "esbuild": "^0.25.12",
     "esbuild-plugin-polyfill-node": "^0.3.0",
-    "yaml": "^2.2.2"
+    "yaml": "^2.9.1"
   },
   "overrides": {
-    "@babel/core": "^7.26.10",
-    "@babel/runtime-corejs3": "^7.26.10"
+    "@babel/core": "^7.29.17"
   }
 }

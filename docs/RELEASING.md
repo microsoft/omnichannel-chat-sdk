@@ -6,6 +6,10 @@ This package uses **GitHub Actions OIDC trusted publishing** — no npm tokens o
 
 The build job validates release metadata, installs with `npm ci --ignore-scripts`, and builds and packs the package. The publish job receives OIDC permission and publishes only that tarball.
 
+Before changing the AMS pin, deploy the matching `iframe.html` and `iframe.min.js` to every origin in `regionBasedSupportedUrls`. After `npm run build:tsc`, run `node .github/scripts/check-ams-cdn.cjs`. The PR package job runs this check for changes to `package.json`, `AMSClientUtils.ts` or the check itself. The npm release build always runs it before packing. Each file must return HTTP 200 without a redirect. This checks availability, not the browser handshake.
+
+For the AMS 1.0.0 upgrade, keep the breaking `frame-src` migration notice in the stable release notes. A regional failure does not switch the iframe to a different origin.
+
 ### Dev Versions (Automatic)
 
 Every push to `main` automatically publishes a dev version to npm:

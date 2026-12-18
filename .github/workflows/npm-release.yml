@@ -63,6 +63,9 @@ jobs:
       - name: Build
         run: npm run build:tsc
 
+      - name: Check pinned AMS deployment
+        run: node .github/scripts/check-ams-cdn.cjs
+
       - name: Pack release tarball
         id: pack-release
         env:

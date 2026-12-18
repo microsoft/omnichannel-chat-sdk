@@ -47,6 +47,40 @@ const localeList: any = { // eslint-disable-line @typescript-eslint/no-explicit-
     "1028": "zh-tw"
 }
 
+const primaryLanguageMask = 0x3ff;
+const supportedLocaleIds = Object.keys(localeList).sort((a, b) => Number(a) - Number(b));
+
+// Chinese and Serbian/Croatian share primary IDs across scripts. Only map known variants.
+const regionalOverrides: Record<string, string> = {
+    "4100": "2052", // zh-SG
+    "5124": "3076", // zh-MO
+    "4122": "1050", // hr-BA
+    "6170": "2074", // sr-Latn-BA
+    "9242": "2074", // sr-Latn-RS
+    "11290": "2074", // sr-Latn-ME
+    "7194": "3098", // sr-Cyrl-BA
+    "10266": "3098", // sr-Cyrl-RS
+    "12314": "3098" // sr-Cyrl-ME
+};
+
+export const getRegionalLocaleStringFromId = (id: string): string => {
+    if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) {
+        return defaultLocaleString;
+    }
+
+    if (supportedLocaleIds.includes(id)) {
+        return getLocaleStringFromId(id);
+    }
+
+    const primaryLanguage = Number(id) & primaryLanguageMask;
+    if (primaryLanguage === 0x04 || primaryLanguage === 0x1a) {
+        return getLocaleStringFromId(regionalOverrides[id] ?? defaultLocaleId);
+    }
+
+    const fallback = supportedLocaleIds.find(key => (Number(key) & primaryLanguageMask) === primaryLanguage);
+    return getLocaleStringFromId(fallback ?? defaultLocaleId);
+}
+
 export const getLocaleStringFromId = (id: string): string => {
     const localeId = Object.keys(localeList).find(key => key === id);
 

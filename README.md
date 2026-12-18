@@ -653,7 +653,7 @@ const blobResponse = await chatsdk.downloadFileAttachment(message.fileMetadata, 
 
 The SDK uses the scan verdict and view URL from the same status response. Only `scan.status === 'passed'` permits the download. Malware, in-progress, absent, and unknown verdicts reject without a file request. The status read and file request are not atomic.
 
-The scan option does not check the file request's HTTP status. AMS 0.2.0 can return an HTTP error body as a successful `Blob` in both framed and frameless mode. Before enabling guarded history downloads, update the AMS client to 1.0.0 and verify that the deployed iframe also rejects failed HTTP responses. A passed scan alone does not establish a successful file response.
+A passed scan permits the file request but does not guarantee a successful download. In both frameless and framed modes, AMS 1.0.0 rejects non-success HTTP responses before it reads the file bytes. The SDK reports `DownloadFileAttachmentFailed` without a scan failure reason.
 
 Live Chat V1 cannot provide this verdict. With `requireScanVerdict: true`, V1 rejects with message `DownloadFileAttachmentFailed` and reason `FileScanVerdictMissing` before downloading bytes.
 

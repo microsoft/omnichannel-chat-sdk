@@ -11,12 +11,12 @@ import { MessagePrinterFactory, PrinterType } from "./utils/printers/MessagePrin
 import { SDKProvider as OCSDKProvider, uuidv4 } from "@microsoft/ocsdk";
 import { createACSAdapter, createDirectLine, createIC3Adapter } from "./utils/chatAdapterCreators";
 import { createCoreServicesOrgUrl, getCoreServicesGeoName, isCoreServicesOrgUrl, unqOrgUrlPattern } from "./utils/CoreServicesUtils";
-import { defaultLocaleId, getLocaleStringFromId } from "./utils/locale";
+import { defaultLocaleId, getLocaleStringFromId, getRegionalLocaleStringFromId } from "./utils/locale";
 import exceptionThrowers, { throwAMSLoadFailure } from "./utils/exceptionThrowers";
 import { classifyNetworkError } from "./utils/errorClassifier";
 import { getRuntimeId, isClientIdNotFoundErrorMessage, isCustomerMessage } from "./utils/utilities";
 import { getMessageVersion, isMessageEdited, MessageUpdateTracker } from "./utils/messageUpdates";
-import { loadScript, removeElementById, sleep } from "./utils/WebUtils";
+import { loadScript, removeElementById } from "./utils/WebUtils";
 import { retrieveRegionBasedUrl, shouldUseFramedMode } from "./utils/AMSClientUtils";
 import validateSDKConfig, { defaultChatSDKConfig } from "./validators/SDKConfigValidators";
 
@@ -75,7 +75,6 @@ import IRegionGtms from "@microsoft/omnichannel-ic3core/lib/model/IRegionGtms";
 import ISDKConfiguration from "@microsoft/ocsdk/lib/Interfaces/ISDKConfiguration";
 import ISessionCloseOptionalParams from "@microsoft/ocsdk/lib/Interfaces/ISessionCloseOptionalParams";
 import ISessionInitOptionalParams from "@microsoft/ocsdk/lib/Interfaces/ISessionInitOptionalParams";
-import InitContext from "@microsoft/ocsdk/lib/Model/InitContext";
 import InitializeOptionalParams from "./core/InitializeOptionalParams";
 import LiveChatContext from "./core/LiveChatContext";
 import LiveChatVersion from "./core/LiveChatVersion";
@@ -171,7 +170,7 @@ class OmnichannelChatSDK {
     private preChatSurvey: any; // eslint-disable-line @typescript-eslint/no-explicit-any
     private conversation: IConversation | ACSConversation | null = null;
     private callingOption: CallingOptionsOptionSetNumber = CallingOptionsOptionSetNumber.NoCalling;
-    private telemetry: typeof AriaTelemetry | null = null;
+    private readonly telemetry: typeof AriaTelemetry;
     private scenarioMarker: ScenarioMarker;
     private ic3ClientLogger: IC3ClientLogger | null = null;
     private ocSdkLogger: OCSDKLogger | null = null;
@@ -186,6 +185,7 @@ class OmnichannelChatSDK {
     private endedChatSessionKey: { chatId: string; sessionId: string } | null = null;
     private refreshTokenTimer: NodeJS.Timeout | string | number | null = null;
     private AMSClientLoadCurrentState: AMSClientLoadStates = AMSClientLoadStates.NOT_LOADED;
+    private amsClientLoadPromise: Promise<void> | null = null;
     private isMaskingDisabled = false;
     private maskingCharacter = "#";
     private botCSPId: string | null = null;
@@ -222,7 +222,7 @@ class OmnichannelChatSDK {
         this.authSettings = null;
         this.preChatSurvey = null;
         this.telemetry = createTelemetry(this.debug);
-        this.scenarioMarker = new ScenarioMarker(this.omnichannelConfig);
+        this.scenarioMarker = this.createScenarioMarker();
         this.ic3ClientLogger = createIC3ClientLogger(this.omnichannelConfig);
         this.ocSdkLogger = createOCSDKLogger(this.omnichannelConfig);
         this.acsClientLogger = createACSClientLogger(this.omnichannelConfig);
@@ -230,10 +230,8 @@ class OmnichannelChatSDK {
         this.callingSdkLogger = createCallingSDKLogger(this.omnichannelConfig);
         this.amsClientLogger = createAMSClientLogger(this.omnichannelConfig);
 
-        this.scenarioMarker.useTelemetry(this.telemetry);
         loggerUtils.useTelemetry(this.telemetry, this.ocSdkLogger, this.acsClientLogger, this.acsAdapterLogger, this.callingSdkLogger, this.amsClientLogger, this.ic3ClientLogger);
 
-        this.scenarioMarker.setRuntimeId(this.runtimeId);
         loggerUtils.setRuntimeId(this.runtimeId, this.ocSdkLogger, this.acsClientLogger, this.acsAdapterLogger, this.callingSdkLogger, this.amsClientLogger, this.ic3ClientLogger);
 
         validateOmnichannelConfig(omnichannelConfig);
@@ -346,22 +344,6 @@ class OmnichannelChatSDK {
         loggerUtils.setDebugDetailed(this.debug, this.debugACS, this.debugAMS, this.ocSdkLogger, this.acsClientLogger, this.acsAdapterLogger, this.callingSdkLogger, this.amsClientLogger);
     }
 
-    private async retryLoadAMSClient(): Promise<AmsClient> {
-        // Constants for retry logic
-        const RETRY_DELAY_MS = 1000;
-        const MAX_RETRY_COUNT = 30;
-        let retryCount = 0;
-
-        while (retryCount < MAX_RETRY_COUNT) {
-            if (this.AMSClient) {
-                return this.AMSClient;
-            }
-            await sleep(RETRY_DELAY_MS);
-            retryCount++;
-        }
-        return null;
-    }
-
     private async getAMSClient(): Promise<AmsClient> {
 
         //return null to do not break promise creation
@@ -372,21 +354,18 @@ class OmnichannelChatSDK {
         if (this.AMSClientLoadCurrentState === AMSClientLoadStates.NOT_LOADED && this.liveChatVersion === LiveChatVersion.V1) {
             return null;
         }
-        switch (this.AMSClientLoadCurrentState) {
-        case AMSClientLoadStates.LOADED:
-            this.debug && console.log("Attachment handler is already loaded");
-            return this.AMSClient;
-        case AMSClientLoadStates.LOADING:
-            this.debug && console.log("Attachment handler is loading, waiting for it to be ready");
-            return await this.retryLoadAMSClient();
-        case AMSClientLoadStates.ERROR:
-        case AMSClientLoadStates.NOT_LOADED:
-            this.debug && console.log("Attachment handler is not loaded, loading now");
-            await this.loadAmsClient();
-            return this.AMSClient;
-        default:
-            return null;
+        if (this.AMSClientLoadCurrentState !== AMSClientLoadStates.LOADED) {
+            try {
+                await this.loadAmsClient();
+            } catch (error) {
+                // The loader records the failure. Attachment callers report their own operation-specific errors.
+                if (error instanceof ChatSDKError && error.message === ChatSDKErrorName.MessagingClientCreationFailure) {
+                    return null;
+                }
+                throw error;
+            }
         }
+        return this.AMSClient;
     }
 
     private async loadInitComponents(): Promise<void> {
@@ -419,32 +398,85 @@ class OmnichannelChatSDK {
         return this.isAMSClientAllowed;
     }
 
-    private async loadAmsClient(): Promise<void> {
-        this.scenarioMarker.startScenario(TelemetryEvent.InitializeMessagingClient);
+    private createScenarioMarker(): ScenarioMarker {
+        const marker = new ScenarioMarker(this.omnichannelConfig);
+        marker.setDebug(this.debug);
+        marker.useTelemetry(this.telemetry);
+        marker.setRuntimeId(this.runtimeId);
+        return marker;
+    }
+
+    private loadAmsClient(sequentialMarker?: ScenarioMarker): Promise<void> {
+        if (!this.amsClientLoadPromise) {
+            const load = this.createAttachmentClient(sequentialMarker).finally(() => {
+                if (this.amsClientLoadPromise === load) this.amsClientLoadPromise = null;
+            });
+            this.amsClientLoadPromise = load;
+        } else if (sequentialMarker) {
+            // The shared load records its owner's failure, not this caller's InitializeChatSDK.
+            return this.amsClientLoadPromise.catch(error => {
+                sequentialMarker.failScenario(TelemetryEvent.InitializeChatSDK, {
+                    ExceptionDetails: error instanceof ChatSDKError ? JSON.stringify(error.exceptionDetails) : String(error)
+                });
+                throw error;
+            });
+        }
+        return this.amsClientLoadPromise;
+    }
+
+    private isCurrentAttachmentSession(chatId: string | undefined, generation: number): boolean {
+        return !this.isEndingChat && generation === this.chatSessionGeneration && chatId === this.chatToken.chatId;
+    }
+
+    private async createAttachmentClient(sequentialMarker?: ScenarioMarker): Promise<void> {
+        // Sequential initialization already owns the InitializeChatSDK scenario.
+        const scenario = sequentialMarker ? TelemetryEvent.InitializeChatSDK : TelemetryEvent.InitializeMessagingClient;
+        const generation = this.chatSessionGeneration;
+        const { chatId } = this.chatToken;
+        const retry = this.AMSClientLoadCurrentState === AMSClientLoadStates.ERROR;
+        const recoveringForChat = retry && !!chatId;
+        // A released chat's recovery can outlive its session and overlap the next load.
+        const marker = sequentialMarker ?? (recoveringForChat ? this.createScenarioMarker() : this.scenarioMarker);
+        if (!sequentialMarker) marker.startScenario(scenario);
+        let client: AmsClient = null;
         try {
             if (this.isAMSClientAllowed) {
-                if (this.AMSClientLoadCurrentState === AMSClientLoadStates.NOT_LOADED) {
-                    this.AMSClientLoadCurrentState = AMSClientLoadStates.LOADING;
+                if (retry || this.AMSClientLoadCurrentState === AMSClientLoadStates.NOT_LOADED) {
+                    const isCurrentChat = () => this.isCurrentAttachmentSession(chatId, generation);
+                    this.AMSClientLoadCurrentState = recoveringForChat ? AMSClientLoadStates.RECOVERING : AMSClientLoadStates.LOADING;
                     this.debug && console.time("ams_creation");
                     const disableAMSWhitelistedUrls = this.chatSDKConfig?.internalConfig?.disableAMSWhitelistedUrls !== false;
                     const disableAMSRegionBasedUrl = this.chatSDKConfig?.internalConfig?.disableAMSRegionBasedUrl === true;
                     const framedMode = shouldUseFramedMode(disableAMSWhitelistedUrls);
-                    this.AMSClient = await createAMSClient({
+                    client = await createAMSClient({
                         framedMode,
                         multiClient: true,
                         debug: (this.detailedDebugEnabled ? this.debugAMS : this.debug),
                         logger: this.amsClientLogger as PluggableLogger,
                         baseUrl: framedMode && !disableAMSRegionBasedUrl ? retrieveRegionBasedUrl(this.widgetSnippetBaseUrl) : ''
                     });
+                    // Renewal only updates LOADED clients. Catch up before publishing this one.
+                    let initializedToken: string | undefined;
+                    while (recoveringForChat && isCurrentChat() && this.chatToken.token && this.chatToken.token !== initializedToken) {
+                        initializedToken = this.chatToken.token;
+                        await client.initialize({ chatToken: this.chatToken as OmnichannelChatToken });
+                    }
+                    if (recoveringForChat && !isCurrentChat()) {
+                        throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
+                    }
+                    this.AMSClient = client;
                     this.debug && console.timeEnd("ams_creation");
                     this.AMSClientLoadCurrentState = AMSClientLoadStates.LOADED;
                 }
             }
 
-            this.scenarioMarker.completeScenario(TelemetryEvent.InitializeMessagingClient);
+            if (!sequentialMarker) marker.completeScenario(scenario);
         } catch (e) {
-            this.AMSClientLoadCurrentState = AMSClientLoadStates.ERROR;
-            exceptionThrowers.throwMessagingClientCreationFailure(e, this.scenarioMarker, TelemetryEvent.InitializeMessagingClient);
+            if (client && "dispose" in client) client.dispose();
+            if (!recoveringForChat || generation === this.chatSessionGeneration) {
+                this.AMSClientLoadCurrentState = AMSClientLoadStates.ERROR;
+            }
+            exceptionThrowers.throwMessagingClientCreationFailure(e, marker, scenario);
         }
     }
 
@@ -459,8 +491,9 @@ class OmnichannelChatSDK {
 
             this.useCoreServicesOrgUrlIfNotSet();
             await Promise.all([this.loadInitComponents(), this.loadChatConfig(optionalParams)]);
-            // this will load ams in the background, without holding the load
-            this.loadAmsClient();
+            void this.loadAmsClient().catch(() => {
+                // The background load already recorded the failure and set the attachment client state to ERROR.
+            });
             this.isInitialized = true;
             this.scenarioMarker.completeScenario(TelemetryEvent.InitializeChatSDKParallel);
         } catch (error) {
@@ -479,10 +512,11 @@ class OmnichannelChatSDK {
     // We will keep this logic for backward compatibility for customers with unknown implementation, so they can test before fully adoption
     private async sequentialInitialization(optionalParams: InitializeOptionalParams = {}) {
 
-        this.scenarioMarker.startScenario(TelemetryEvent.InitializeChatSDK);
+        const marker = this.createScenarioMarker();
+        marker.startScenario(TelemetryEvent.InitializeChatSDK);
 
         if (this.isInitialized) {
-            this.scenarioMarker.completeScenario(TelemetryEvent.InitializeChatSDK);
+            marker.completeScenario(TelemetryEvent.InitializeChatSDK);
             return this.liveChatConfig;
         }
 
@@ -493,7 +527,7 @@ class OmnichannelChatSDK {
             this.OCSDKProvider = OCSDKProvider;
             this.OCClient = await OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, createOcSDKConfiguration(useCoreServices, this.chatSDKConfig?.ocUserAgent) as ISDKConfiguration, this.ocSdkLogger as OCSDKLogger);
         } catch (e) {
-            exceptionThrowers.throwOmnichannelClientInitializationFailure(e, this.scenarioMarker, TelemetryEvent.InitializeChatSDK);
+            exceptionThrowers.throwOmnichannelClientInitializationFailure(e, marker, TelemetryEvent.InitializeChatSDK);
         }
 
         try {
@@ -504,46 +538,30 @@ class OmnichannelChatSDK {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const clientElapsedMs = (e as any).__chatConfigElapsedMs;
             const diagnosticData = this.createGetChatConfigDiagnosticData(e, clientElapsedMs);
-            exceptionThrowers.throwChatConfigRetrievalFailure(e, this.scenarioMarker, TelemetryEvent.InitializeChatSDK, diagnosticData);
+            exceptionThrowers.throwChatConfigRetrievalFailure(e, marker, TelemetryEvent.InitializeChatSDK, diagnosticData);
         }
 
         const supportedLiveChatVersions = [LiveChatVersion.V1, LiveChatVersion.V2];
         if (!supportedLiveChatVersions.includes(this.liveChatVersion)) {
-            exceptionThrowers.throwUnsupportedLiveChatVersionFailure(new Error(ChatSDKErrorName.UnsupportedLiveChatVersion), this.scenarioMarker, TelemetryEvent.InitializeChatSDK);
+            exceptionThrowers.throwUnsupportedLiveChatVersionFailure(new Error(ChatSDKErrorName.UnsupportedLiveChatVersion), marker, TelemetryEvent.InitializeChatSDK);
         }
 
         try {
-
             if (this.liveChatVersion === LiveChatVersion.V2) {
                 this.ACSClient = new ACSClient(this.acsClientLogger);
-
-                if (this.isAMSClientAllowed && this.AMSClientLoadCurrentState === AMSClientLoadStates.NOT_LOADED) {
-                    this.AMSClientLoadCurrentState = AMSClientLoadStates.LOADING;
-                    this.debug && console.time("ams_seq_creation");
-                    const disableAMSWhitelistedUrls = this.chatSDKConfig?.internalConfig?.disableAMSWhitelistedUrls !== false;
-                    const disableAMSRegionBasedUrl = this.chatSDKConfig?.internalConfig?.disableAMSRegionBasedUrl === true;
-                    const framedMode = shouldUseFramedMode(disableAMSWhitelistedUrls);
-                    this.AMSClient = await createAMSClient({
-                        framedMode,
-                        multiClient: true,
-                        debug: (this.detailedDebugEnabled ? this.debugAMS : this.debug),
-                        logger: this.amsClientLogger as PluggableLogger,
-                        baseUrl: framedMode && !disableAMSRegionBasedUrl ? retrieveRegionBasedUrl(this.widgetSnippetBaseUrl) : ''
-                    });
-                    this.debug && console.timeEnd("ams_seq_creation");
-                    this.AMSClientLoadCurrentState = AMSClientLoadStates.LOADED;
-                }
-
             } else if (this.liveChatVersion === LiveChatVersion.V1) {
                 this.IC3Client = await this.getIC3Client();
             }
-            this.isInitialized = true;
-            this.scenarioMarker.completeScenario(TelemetryEvent.InitializeChatSDK);
         } catch (e) {
             this.AMSClientLoadCurrentState = AMSClientLoadStates.ERROR;
-            exceptionThrowers.throwMessagingClientCreationFailure(e, this.scenarioMarker, TelemetryEvent.InitializeChatSDK);
+            exceptionThrowers.throwMessagingClientCreationFailure(e, marker, TelemetryEvent.InitializeChatSDK);
         }
 
+        if (this.liveChatVersion === LiveChatVersion.V2 && this.isAMSClientAllowed) {
+            await this.loadAmsClient(marker);
+        }
+        this.isInitialized = true;
+        marker.completeScenario(TelemetryEvent.InitializeChatSDK);
         return this.liveChatConfig;
     }
 
@@ -892,7 +910,7 @@ class OmnichannelChatSDK {
         }
 
         let sessionInitOptionalParams: ISessionInitOptionalParams = {
-            initContext: {} as InitContext
+            initContext: { locale: this.getSessionLocale() }
         };
 
         sessionInitOptionalParams = this.populateInitChatOptionalParam(sessionInitOptionalParams, optionalParams, TelemetryEvent.StartChat);
@@ -1054,7 +1072,9 @@ class OmnichannelChatSDK {
         const attachmentClientPromise = async (): Promise<void> => {
             try {
                 if (this.liveChatVersion === LiveChatVersion.V2) {
-                    if (!this.isAMSClientAllowed) return;
+                    // Do not delay chat for another handshake. The next attachment operation can retry.
+                    if (!this.isAMSClientAllowed || this.AMSClientLoadCurrentState === AMSClientLoadStates.ERROR ||
+                        this.AMSClientLoadCurrentState === AMSClientLoadStates.RECOVERING) return;
                     // will wait till the AMSClient is loaded, and then initialize it
                     this.debug && console.time("ams_promise_initialization");
                     const amsClient = await this.getAMSClient();
@@ -1278,6 +1298,11 @@ class OmnichannelChatSDK {
         }
 
         this.chatSessionGeneration++;
+        // A retry belongs to the released session, even if the next chat reuses its ID.
+        if (this.AMSClientLoadCurrentState === AMSClientLoadStates.RECOVERING) {
+            this.amsClientLoadPromise = null;
+            this.AMSClientLoadCurrentState = AMSClientLoadStates.ERROR;
+        }
         this.conversation?.disconnect();
         this.conversation = null;
         this.pendingAgentEndCheck = null;
@@ -3325,7 +3350,13 @@ class OmnichannelChatSDK {
                 fileScan: optionalParams.ACSAdapter?.fileScan
             };
 
-            const fileManager = new AMSFileManager(this.AMSClient as FramedClient, this.acsAdapterLogger, options);
+            const chatId = this.chatToken.chatId;
+            const generation = this.chatSessionGeneration;
+            const fileManager = new AMSFileManager(this.AMSClient, this.acsAdapterLogger, options, async () => {
+                if (!this.isCurrentAttachmentSession(chatId, generation)) return null;
+                const client = await this.getAMSClient();
+                return this.isCurrentAttachmentSession(chatId, generation) ? client : null;
+            });
             return createACSAdapter(optionalParams, this.chatSDKConfig, this.liveChatVersion, ChatAdapterProtocols.ACS, this.telemetry as typeof AriaTelemetry, this.scenarioMarker, this.omnichannelConfig, this.chatToken, fileManager, this.ACSClient?.getChatClient() as ChatClient, this.acsAdapterLogger as ACSAdapterLogger);
 
         } else if (protocol === ChatAdapterProtocols.IC3 || this.liveChatVersion === LiveChatVersion.V1) {
@@ -3446,12 +3477,17 @@ class OmnichannelChatSDK {
                     return Promise.reject("GetPostChatSurveyContext : Conversation ID is mandatory.");
                 }
 
+                // A missing provider also routes to Customer Voice.
+                const isCustomerVoice = !msdyn_surveyprovider || surveyProvider === SurveyProvider.CustomerVoice;
+                const surveyLocale = isCustomerVoice && this.liveChatConfig?.LcwFcbConfiguration?.liveChatSurveyRegionalLocaleFallbackEnabled !== false
+                    ? this.getSessionLocale()
+                    : getLocaleStringFromId(this.localeId);
                 const agentSurveyInviteLinkRequest = {
                     "SurveyProvider": msdyn_surveyprovider,
                     "WidgetId": this.omnichannelConfig.widgetId,
                     "FormId": msfp_sourcesurveyidentifier,
                     "ConversationId": conversationId,
-                    "OCLocaleCode": getLocaleStringFromId(this.localeId)
+                    "OCLocaleCode": surveyLocale
                 };
 
                 const botSurveyInviteLinkRequest = {
@@ -3459,7 +3495,7 @@ class OmnichannelChatSDK {
                     "WidgetId": this.omnichannelConfig.widgetId,
                     "FormId": msfp_botsourcesurveyidentifier,
                     "ConversationId": conversationId,
-                    "OCLocaleCode": getLocaleStringFromId(this.localeId)
+                    "OCLocaleCode": surveyLocale
                 };
 
                 const optionalParams: any = { // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -3579,7 +3615,8 @@ class OmnichannelChatSDK {
         }
 
         let getAgentAvailabilityOptionalParams: IGetQueueAvailabilityOptionalParams = {
-            initContext: {} as InitContext
+            // Keep pre-chat routing unchanged. Regional fallback applies only to starts and Customer Voice invites.
+            initContext: { locale: getLocaleStringFromId(this.localeId) }
         };
 
         getAgentAvailabilityOptionalParams = this.populateInitChatOptionalParam(getAgentAvailabilityOptionalParams, optionalParams, TelemetryEvent.GetAgentAvailability);
@@ -3689,9 +3726,13 @@ class OmnichannelChatSDK {
         return stopPolling(this.isInitialized, this.scenarioMarker, this.liveChatVersion, this.requestId, this.chatToken.chatId as string, this.conversation as ACSConversation);
     }
 
-    private populateInitChatOptionalParam = (requestOptionalParams: ISessionInitOptionalParams | IGetQueueAvailabilityOptionalParams, optionalParams: StartChatOptionalParams | GetAgentAvailabilityOptionalParams, telemetryEvent: TelemetryEvent) => {
-        requestOptionalParams.initContext!.locale = getLocaleStringFromId(this.localeId);
+    private getSessionLocale(): string {
+        return this.liveChatConfig?.LcwFcbConfiguration?.lcwRegionalLocaleFallbackEnabled === true
+            ? getRegionalLocaleStringFromId(String(this.localeId))
+            : getLocaleStringFromId(this.localeId);
+    }
 
+    private populateInitChatOptionalParam = (requestOptionalParams: ISessionInitOptionalParams | IGetQueueAvailabilityOptionalParams, optionalParams: StartChatOptionalParams | GetAgentAvailabilityOptionalParams, telemetryEvent: TelemetryEvent) => {
         if (optionalParams?.customContext) {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const context: any = optionalParams?.customContext;
