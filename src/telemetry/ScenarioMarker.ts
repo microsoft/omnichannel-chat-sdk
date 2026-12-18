@@ -38,6 +38,15 @@ class ScenarioMarker {
         this.telemetry = telemetry;
     }
 
+    public createScope(): ScenarioMarker {
+        const scope = new ScenarioMarker(this.omnichannelConfig);
+        scope.debug = this.debug;
+        scope.runtimeId = this.runtimeId;
+        scope.telemetry = this.telemetry;
+        scope.scenarioType = this.scenarioType;
+        return scope;
+    }
+
     public startScenario(event: string, additionalProperties: AWTEventData["properties"] = {}): void {
         this.debug && console.log(`[ScenarioMarker][startScenario]`);
 
