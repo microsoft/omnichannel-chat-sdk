@@ -913,8 +913,21 @@ class OmnichannelChatSDK {
             reconnectId: this.reconnectId,
             sessionId: this.sessionId,
             clientSessionId: this.OCClient.sessionId,
-            recovery: this.chatTokenUnauthorizedRecovery
+            recovery: this.chatTokenUnauthorizedRecovery,
+            conversation: this.conversation,
+            acsClient: this.ACSClient,
+            amsClient: this.AMSClient,
+            amsState: this.AMSClientLoadCurrentState
         };
+        // Both clients replace credentials in place. Keep the live conversation's clients intact until the join succeeds.
+        const switchingChat = this.liveChatVersion === LiveChatVersion.V2 && !!previous.conversation;
+        if (switchingChat) {
+            this.ACSClient = new ACSClient(this.acsClientLogger);
+            if (previous.amsClient) {
+                this.AMSClient = null;
+                this.AMSClientLoadCurrentState = AMSClientLoadStates.NOT_LOADED;
+            }
+        }
         this.chatToken = savedChat.chatToken;
         this.requestId = savedChat.requestId;
         this.reconnectId = reconnectId;
@@ -923,14 +936,26 @@ class OmnichannelChatSDK {
         try {
             await this.initializeChat(optionalParams);
         } catch (error) {
+            const failedClient = this.AMSClient;
             this.chatToken = previous.chatToken;
             this.requestId = previous.requestId;
             this.reconnectId = previous.reconnectId;
             this.sessionId = previous.sessionId;
             this.OCClient.sessionId = previous.clientSessionId;
             this.chatTokenUnauthorizedRecovery = previous.recovery;
+            this.conversation = previous.conversation;
+            this.ACSClient = previous.acsClient;
+            if (switchingChat && failedClient !== previous.amsClient) {
+                this.AMSClient = previous.amsClient;
+                this.AMSClientLoadCurrentState = previous.amsState;
+                if (failedClient && "dispose" in failedClient) failedClient.dispose();
+            }
             loggerUtils.setChatId(this.chatToken.chatId || '', this.ocSdkLogger, this.acsClientLogger, this.acsAdapterLogger, this.callingSdkLogger, this.amsClientLogger, this.ic3ClientLogger);
             throw error;
+        }
+        if (switchingChat) {
+            await previous.conversation?.disconnect();
+            if (previous.amsClient && previous.amsClient !== this.AMSClient && "dispose" in previous.amsClient) previous.amsClient.dispose();
         }
     }
 
@@ -1132,9 +1157,13 @@ class OmnichannelChatSDK {
             await sessionInitPromise(); // Await the session initialization
         }
 
+        const messaging = messagingClientPromise();
+        const attachments = attachmentClientPromise();
         try {
-            await Promise.all([messagingClientPromise(), attachmentClientPromise()]);
+            await Promise.all([messaging, attachments]);
         } catch (error) {
+            // Do not let a late attachment initialization write the rejected chat's token after rollback.
+            if (optionalParams.liveChatContext) await attachments;
             // If conversation joining fails after conversation was created, clean up the conversation
             // Only cleanup conversations that were freshly created (not existing ones being reconnected to)
             await this.handleConversationJoinFailure(error as Error, optionalParams);
