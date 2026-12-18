@@ -21,7 +21,80 @@ function gate() {
 
 afterEach(() => {
     jest.restoreAllMocks();
-    jest.clearAllMocks();
+    jest.resetAllMocks();
+});
+
+function attachmentClient(uploads: string[][], beforeInitialize?: (token: string) => Promise<void>) {
+    const client = new FramedClient();
+    let credential = "";
+    client.initialize = jest.fn(async ({ chatToken }) => {
+        await beforeInitialize?.(chatToken.token);
+        credential = chatToken.token;
+    });
+    client.createObject = jest.fn().mockImplementation(async (id: string) => {
+        uploads.push([id, credential]);
+        return { id: "file" };
+    });
+    client.uploadDocument = jest.fn().mockResolvedValue({ id: "file" });
+    client.dispose = jest.fn();
+    return client;
+}
+
+async function startChatA(useParallelLoad = false) {
+    const sdk = new OmnichannelChatSDK({ orgUrl: "https://org.test", orgId: "org", widgetId: "widget" }, { telemetry: { disable: true } });
+    sdk["getChatConfig"] = jest.fn();
+    sdk["isAMSClientAllowed"] = true;
+    await sdk.initialize({ useParallelLoad });
+    sdk.OCClient.createConversation = jest.fn().mockResolvedValue({
+        ChatId: "chat-A", Token: "token-A", ACSEndpoint: "https://a.test", RegionGtms: "{}"
+    });
+    sdk.OCClient.getLWIDetails = jest.fn().mockResolvedValue({ State: "Active" });
+    await sdk.startChat();
+    return sdk;
+}
+
+it.each([true, false])("can upload after a failed same-chat restore (recovery finishes first: %s)", async (recoveryFirst) => {
+    const joinStarted = gate();
+    const join = gate();
+    const recovery = gate();
+    const sendMessage = jest.fn();
+    let joins = 0;
+    jest.mocked(ChatClient).mockImplementation(function (this: ChatClient) {
+        this.getChatThreadClient = jest.fn().mockReturnValue({ sendMessage });
+        this.startRealtimeNotifications = async () => {
+            if (++joins === 1) return;
+            joinStarted.release();
+            await join.promise;
+            throw new Error("Join failed");
+        };
+        return this;
+    });
+    const uploads: string[][] = [];
+    const pendingClient = attachmentClient(uploads);
+    jest.mocked(createAMSClient).mockRejectedValueOnce(new Error("Initial handshake failed"))
+        .mockImplementationOnce(async () => { await recovery.promise; return pendingClient; })
+        .mockImplementation(async () => attachmentClient(uploads));
+    const sdk = await startChatA(true);
+    const load = sdk["getAMSClient"]();
+    const restore = expect(sdk.startChat({ liveChatContext: {
+        requestId: "request-B", sessionId: "session-B",
+        chatToken: { chatId: "chat-A", token: "token-B", acsEndpoint: "https://a.test" }
+    } })).rejects.toMatchObject({ message: "MessagingClientConversationJoinFailure" });
+    await joinStarted.promise;
+    if (recoveryFirst) {
+        recovery.release();
+        await load;
+    }
+    join.release();
+    await restore;
+    const upload = sdk.uploadFileAttachment(new File(["data"], "example.txt"));
+    recovery.release();
+    const [, message] = await Promise.all([load, upload]);
+    expect(message).toMatchObject({ fileMetadata: { id: "file" } });
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(uploads).toEqual([["chat-A", "token-A"]]);
+    expect(pendingClient.dispose).toHaveBeenCalledTimes(recoveryFirst ? 1 : 0);
+    expect(createAMSClient).toHaveBeenCalledTimes(recoveryFirst ? 3 : 2);
 });
 
 it.each([
@@ -48,33 +121,16 @@ it.each([
         return this;
     });
     jest.mocked(createAMSClient).mockImplementation(async () => {
-        const client = new FramedClient();
-        clients.push(client);
-        let credential = "";
-        client.initialize = jest.fn(async ({ chatToken }) => {
-            if (chatToken.token === "token-B") {
+        const client = attachmentClient(uploads, async token => {
+            if (token === "token-B") {
                 attachmentStarted.release();
                 await attachment.promise;
             }
-            credential = chatToken.token;
         });
-        client.createObject = jest.fn().mockImplementation(async (id: string) => {
-            uploads.push([id, credential]);
-            return { id: "file" };
-        });
-        client.uploadDocument = jest.fn();
-        client.dispose = jest.fn();
+        clients.push(client);
         return client;
     });
-    const sdk = new OmnichannelChatSDK({ orgUrl: "https://org.test", orgId: "org", widgetId: "widget" }, { telemetry: { disable: true } });
-    sdk["getChatConfig"] = jest.fn();
-    sdk["isAMSClientAllowed"] = true;
-    await sdk.initialize();
-    sdk.OCClient.createConversation = jest.fn().mockResolvedValue({
-        ChatId: "chat-A", Token: "token-A", ACSEndpoint: "https://a.test", RegionGtms: "{}"
-    });
-    sdk.OCClient.getLWIDetails = jest.fn().mockResolvedValue({ State: "Active" });
-    await sdk.startChat();
+    const sdk = await startChatA();
     const original = sdk.ACSClient?.getChatClient();
     const restore = sdk.startChat({ liveChatContext: {
         requestId: "request-B", sessionId: "session-B",

@@ -947,7 +947,8 @@ class OmnichannelChatSDK {
             this.ACSClient = previous.acsClient;
             if (switchingChat && failedClient !== previous.amsClient) {
                 this.AMSClient = previous.amsClient;
-                this.AMSClientLoadCurrentState = previous.amsState;
+                // A recovery that published a client during the join is no longer pending.
+                this.AMSClientLoadCurrentState = previous.amsClient ? previous.amsState : AMSClientLoadStates.ERROR;
                 if (failedClient && "dispose" in failedClient) failedClient.dispose();
             }
             loggerUtils.setChatId(this.chatToken.chatId || '', this.ocSdkLogger, this.acsClientLogger, this.acsAdapterLogger, this.callingSdkLogger, this.amsClientLogger, this.ic3ClientLogger);
