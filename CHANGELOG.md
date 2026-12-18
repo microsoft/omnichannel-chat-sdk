@@ -16,21 +16,28 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 
 ### Changed
 
+- **Breaking change for hosts with a restrictive Content Security Policy (CSP):** AMS Client 1.0.0 loads `livechatwidget/amsclient/1.0.0/iframe.html` from the supported regional widget snippet origin. Before upgrading, allow that origin in `frame-src`. For missing or unsupported snippets or `disableAMSRegionBasedUrl: true`, allow `https://oc-cdn-ocprod.azureedge.net` instead. The old `comms.omnichannelengagementhub.com` origin alone no longer works. A blocked iframe can cause sequential SDK initialization to fail. Parallel initialization continues and records the attachment client failure.
+- Updated the SDK development tools, the local `axios` and `js-yaml` overrides, and the Playwright harness Babel and YAML dependencies.
 - Main prereleases now publish with the npm `next` dist-tag and create a GitHub prerelease. Stable release tags use `latest`. Existing versions are not retagged.
 - Release builds validate version metadata as data, use lockfile-only installation, and isolate OIDC permission to tarball publishing.
 - Main prerelease versions include the workflow run number (`X.Y.Z-main.<run>.g<sha>`), so newer builds sort higher. A main publish is skipped when `main` has moved to a newer commit or `next` already has a build from the same or a later run, so re-runs cannot move `next` backwards.
 - Prerelease `v*-*` tags no longer start the npm or package release workflows.
 - The stable release-notes check no longer counts Setext underlines, reference-title lines, HTML entities, or empty-text links as notes.
 - Updated supported Azure Communication and test dependencies, and patched vulnerable transitive dependencies in this repository's install.
-- Pin [IC3Core 0.1.6](https://github.com/microsoft/omnichannel-ic3core/releases/tag/v0.1.6) so hosts install the same version as the SDK build.
+- Pin [OCSDK 1.0.0](https://github.com/microsoft/omnichannel-sdk/releases/tag/v1.0.0) and [IC3Core 0.1.6](https://github.com/microsoft/omnichannel-ic3core/releases/tag/v0.1.6) so hosts install the same versions as the SDK build.
 - `@azure/communication-common` 2.5.0 accepts non-empty undecodable chat tokens as opaque values and assigns a fallback expiry. The SDK does not validate token format during initialization, so ACS can reject an unusable token on a later request. Empty tokens also construct. The credential reports an error when it refreshes them.
 - The `axios`, `follow-redirects`, and `js-yaml` overrides apply only to this repository's install. They do not fix consumers' installs.
+- Updated the Playwright test harness dev dependencies (`esbuild` 0.25, plus patched `brace-expansion`, `minimatch`, `picomatch`, `browserslist` and Babel packages in `playwright/package-lock.json`). Dev-only; the published package is unchanged.
 - After participant removal, failed lookups record `ConversationDetailsLookupFailed` telemetry. HTTP 401 retains the existing pending check when authenticated-token preflight is enabled. Other non-404 failures keep polling without a pending authentication check, even when preflight is off or disabled.
 - `getUnreadMessageCount` now requires initialization and returns a typed result with optional `hasActiveConversation`. Hosts that match error names must update their handlers. Calls before initialization change from `UndefinedAuthToken` to `UninitializedChatSDK`. HTTP 401/403 changes from `UnreadMessageCountRetrievalFailure` to `AuthenticationFailure`. HTTP 404 with `Unsupported` changes from `InvalidConversation` to `FeatureDisabled`. Other failures keep their previous names.
 - `sendMessage` failures no longer copy raw error text into `exceptionDetails.errorObject` or the `SendMessages` and ACS `SendMessage` failure telemetry. Both failure events report validated status in `HttpStatus` (`"None"` when unavailable), without logging transport codes, payloads or headers.
 
 ### Fixed
 
+- Overlapping AMS recovery attempts across chat sessions now report separate `InitializeMessagingClient` results and elapsed times. Each sequential `initialize()` call reports its own result even when it shares a handshake.
+- Overlapping sequential `initialize()` calls now wait for the same AMS handshake so `startChat()` can initialize the attachment client with the chat token.
+- FRE, GCC First Release and GCC widget snippets now load the AMS iframe from their own CDN instead of the public default. Allow the matching origin in `frame-src`: `https://oc-cdn-fre.azureedge.net`, `https://oc-cdn-gccfre.azureedge.us` or `https://oc-cdn-ocprod.azureedge.us`.
+- After an AMS iframe timeout, the next attachment request or explicit sequential initialization retries the same origin. Concurrent attachment requests share one retry. If the chat token changes during recovery, the attachment client uses the renewed token before it handles requests.
 - Bug 6868921: Apply two masking rules without lookbehind on engines that reject them. Report other rejected rules in telemetry and support a leading `(?i)` modifier.
 - After exhausted transient agent-end lookups, make one additional check batch after 10 seconds. Released or replaced sessions discard it.
 - Preserve valid `errorCode` when `code` is malformed, and recognize `retry-after-ms` alongside `x-ms-retry-after-ms` and `Retry-After` on send failures.
@@ -41,6 +48,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 - Pending agent-end checks now treat HTTP 404 during token-refresh reconciliation as terminal only for the current chat.
 - A final lookup failure during `endChat` now preserves a fresh agent-end check if the close failure retains the same session.
 - Bug 6876298: Replace every matched masking span at its own position and evaluate fallback filters against unchanged input for each rule.
+- When `lcwRegionalLocaleFallbackEnabled` is `true`, chat starts and Customer Voice invites use a supported regional fallback. Setting `liveChatSurveyRegionalLocaleFallbackEnabled` to `false` disables it only for surveys.
 
 ## [2.1.0] - 2026-11-17
 
