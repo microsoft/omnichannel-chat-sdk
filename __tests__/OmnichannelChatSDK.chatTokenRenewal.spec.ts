@@ -8,6 +8,7 @@ import LiveChatVersion from "../src/core/LiveChatVersion";
 import TelemetryEvent from "../src/telemetry/TelemetryEvent";
 import { AzureCommunicationTokenCredential } from "@azure/communication-common";
 import { ChatTokenUnauthorizedRecoveryCredential } from "../src/utils/chatTokenUnauthorizedRecovery";
+import FramedlessClient from "@microsoft/omnichannel-amsclient/lib/FramedlessClient";
 
 describe('Omnichannel Chat SDK, chat token renewal', () => {
     AWTLogManager.initialize = jest.fn();
@@ -426,6 +427,31 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
             expect(initialize.mock.calls[0][0].chatToken).toBe(chatSDK["chatToken"]);
             expect(initialize.mock.calls[0][0].chatToken).toEqual(expect.objectContaining({ chatId, token: renewedToken, visitorId: 'visitorId', acsEndpoint: 'acsEndpoint' }));
             expect(chatSDK.scenarioMarker.completeScenario).toHaveBeenCalledWith(TelemetryEvent.RefreshAttachmentClientToken, { RequestId: chatSDK.requestId, ChatId: chatId });
+        });
+
+        it('applies a renewal during recovery before publishing the attachment client', async () => {
+            const renewedToken = createJwt(86400);
+            const renewChatToken = jest.fn().mockResolvedValue({ ChatId: chatId, Token: renewedToken });
+            const { chatSDK, tokenRefresher } = await startChat({ renewalEnabled: 'true', renewChatToken });
+            chatSDK["isAMSClientAllowed"] = true;
+            chatSDK["AMSClientLoadCurrentState"] = AMSClientLoadStates.ERROR;
+            const publicationStates: AMSClientLoadStates[] = [];
+            const initialize = jest.spyOn(FramedlessClient.prototype, 'initialize')
+                .mockImplementation(async ({ chatToken }) => {
+                    publicationStates.push(chatSDK["AMSClientLoadCurrentState"]);
+                    if (chatToken.token === initialToken) await tokenRefresher();
+                });
+            try {
+                const client = await chatSDK["getAMSClient"]();
+                expect(chatSDK["chatToken"].token).toBe(renewedToken);
+                expect(initialize.mock.calls[0][0].chatToken.token).toBe(initialToken);
+                expect(initialize).toHaveBeenLastCalledWith({ chatToken: chatSDK["chatToken"] });
+                expect(publicationStates).toEqual([AMSClientLoadStates.RECOVERING, AMSClientLoadStates.RECOVERING]);
+                expect(client).toBeInstanceOf(FramedlessClient);
+                expect(client).toBe(chatSDK.AMSClient);
+            } finally {
+                initialize.mockRestore();
+            }
         });
 
         it('is not changed when renewal fails', async () => {

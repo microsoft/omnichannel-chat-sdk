@@ -1,6 +1,7 @@
 import { AMSViewScanStatus } from "./AMSFileManager";
 import FileMetadata from "@microsoft/omnichannel-amsclient/lib/FileMetadata";
-import FramedClient from "@microsoft/omnichannel-amsclient/lib/FramedClient";
+import type { AmsClient } from "../../types/config";
+import { ChatSDKError, ChatSDKErrorName } from "../../core/ChatSDKError";
 import WebUtils from "../../utils/WebUtils";
 import activityUtils from "./activityUtils";
 
@@ -24,13 +25,13 @@ interface AMSFileScannerOptions {
 }
 
 class AMSFileScanner {
-    public amsClient: FramedClient;
+    public amsClient: AmsClient;
     public scanResults: Map<string, FileScanResult> | null = null;
     private shouldQueueScan: boolean;
     private test: boolean;
     private options: AMSFileScannerOptions;
 
-    constructor(amsClient: FramedClient, options: AMSFileScannerOptions = {}) {
+    constructor(amsClient: AmsClient, options: AMSFileScannerOptions = {}) {
         this.amsClient = amsClient;
         this.scanResults = new Map<string, FileScanResult>();
         this.shouldQueueScan = false;
@@ -81,7 +82,7 @@ class AMSFileScanner {
     public async scanFileCallback(scanResult: FileScanResult, id: string): Promise<void> {
         const { fileMetadata, next, activity, scan } = scanResult;
 
-        if (scan?.status === AMSViewScanStatus.INPROGRESS) {
+        if (scan?.status === AMSViewScanStatus.INPROGRESS && this.amsClient) {
             try {
                 const response: any = await this.amsClient.getViewStatus(fileMetadata); // eslint-disable-line @typescript-eslint/no-explicit-any
                 const { view_location, scan } = response;
@@ -116,6 +117,7 @@ class AMSFileScanner {
     }
 
     private async retrieveFileBlob(fileMetadata: FileMetadata, view_location: any) { // eslint-disable-line @typescript-eslint/no-explicit-any
+        if (!this.amsClient) throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
         let blob: any; // eslint-disable-line @typescript-eslint/no-explicit-any
 
         try {

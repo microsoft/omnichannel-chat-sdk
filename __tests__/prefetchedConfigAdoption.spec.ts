@@ -230,7 +230,7 @@ describe('Prefetched live chat config under parallel initialization', () => {
         // Narrow the test to the config path: component and attachment loading
         // are what run *concurrently* with it, not what it is asserting.
         chatSDK.loadInitComponents = jest.fn();
-        chatSDK.loadAmsClient = jest.fn();
+        chatSDK.loadAmsClient = jest.fn().mockResolvedValue(undefined);
         return chatSDK;
     };
 
