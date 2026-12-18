@@ -23,6 +23,7 @@ describe('Chat session key', () => {
     let detailsStatus = 200;
     let transcriptStatus = 200;
     let holdTranscriptResponses = false;
+    let heldValidation = '';
     let heldResponses: Array<() => void> = [];
     const originalAdapter = axios.defaults.adapter;
 
@@ -32,6 +33,7 @@ describe('Chat session key', () => {
         detailsStatus = 200;
         transcriptStatus = 200;
         holdTranscriptResponses = false;
+        heldValidation = '';
         heldResponses = [];
         axios.defaults.adapter = (async (config: any) => {
             const headers: Record<string, string> = {};
@@ -40,7 +42,7 @@ describe('Chat session key', () => {
             requests.push({ method: (config.method || '').toUpperCase(), url: config.url, headers });
 
             const isTranscriptCall = config.url.includes('getchattranscripts') || config.url.includes('createemailrequest');
-            if (holdTranscriptResponses && isTranscriptCall) {
+            if ((holdTranscriptResponses && isTranscriptCall) || (heldValidation && config.url.includes(heldValidation))) {
                 await new Promise<void>((resolve) => heldResponses.push(resolve));
             }
 
@@ -345,6 +347,88 @@ describe('Chat session key', () => {
     const releaseHeldResponses = (): void => {
         heldResponses.splice(0).forEach((release) => release());
     };
+
+    it.each([
+        { validation: 'getliveworkitemdetails', persistent: false },
+        { validation: 'validateauthchatmaprecord', persistent: false },
+        { validation: 'validateauthchatmaprecord', persistent: true }
+    ])('keeps the active identity during and after rejected $validation (persistent: $persistent)', async ({ validation, persistent }) => {
+        const chatSDK = await createStartedChatSDK({
+            getAuthToken: async () => 'auth-A',
+            persistentChat: { disable: false, tokenUpdateTime: 21600000 }
+        });
+        const active = await chatSDK.getCurrentLiveChatContext();
+        chatSDK.authSettings = {};
+        chatSDK.authenticatedUserToken = 'auth-A';
+        chatSDK.isPersistentChat = persistent;
+        chatSDK.OCClient.getReconnectableChats = jest.fn().mockResolvedValue({ reconnectid: 'reconnect-B' });
+        heldValidation = validation;
+        const details = validation === 'getliveworkitemdetails';
+        detailsStatus = details ? 403 : 200;
+        const restore = chatSDK.startChat({ liveChatContext: { ...contextWithoutKey, sessionId: 'session-B' } });
+        await waitForRequests(validation, 1);
+        const pending = await chatSDK.getCurrentLiveChatContext();
+        releaseHeldResponses();
+        await expect(restore).rejects.toMatchObject({
+            message: details ? 'ConversationDetailsRetrievalFailure' : 'AuthenticatedChatConversationRetrievalFailure'
+        });
+
+        expect(lastRequestMatching(validation).url).toContain('request-B');
+        expect(lastRequestMatching(validation).headers['oc-sessionid']).toBe(persistent ? undefined : 'session-B');
+        expect(pending).toEqual(active);
+        expect(await chatSDK.getCurrentLiveChatContext()).toEqual(active);
+        expect(chatSDK.OCClient.sessionId).toBe('session-A');
+    });
+
+    it('omits the active key for transcript and email requests for a different keyless chat', async () => {
+        const chatSDK = await createStartedChatSDK();
+        const options = { liveChatContext: contextWithoutKey };
+        await chatSDK.getLiveChatTranscript(options);
+        await chatSDK.emailLiveChatTranscript({ emailAddress: 'a@b.test', attachmentMessage: 'msg' }, options);
+
+        expect(lastRequestMatching('getchattranscripts/chat-b/').headers['oc-sessionid']).toBeUndefined();
+        expect(lastRequestMatching('createemailrequest').headers['oc-sessionid']).toBeUndefined();
+        expect(chatSDK.OCClient.sessionId).toBe('session-A');
+    });
+
+    it('keeps the original transcript key across a 401 and a keyless restore', async () => {
+        const getAuthToken = jest.fn().mockResolvedValue('auth-A');
+        const chatSDK = await createStartedChatSDK({ getAuthToken });
+        chatSDK.authenticatedUserToken = 'auth-A';
+        holdTranscriptResponses = true;
+        transcriptStatus = 401;
+        const transcript = chatSDK.getLiveChatTranscript();
+        await waitForRequests('getchattranscripts/chat-a/', 1);
+        await chatSDK.startChat({ liveChatContext: contextWithoutKey });
+        holdTranscriptResponses = false;
+        getAuthToken.mockImplementationOnce(async () => {
+            transcriptStatus = 200;
+            return 'refreshed-auth';
+        });
+        releaseHeldResponses();
+        await transcript;
+
+        expect(requestsMatching('getchattranscripts/chat-a/').map(r => r.headers['oc-sessionid'])).toEqual(['session-A', 'session-A']);
+        expect(chatSDK.OCClient.sessionId).toBeNull();
+    });
+
+    it('uses the active key when persistent transcript retrieval selects the active chat over a saved chat', async () => {
+        const chatSDK = await createStartedChatSDK({ persistentChat: { disable: false, tokenUpdateTime: 21600000 } });
+        chatSDK.isPersistentChat = true;
+        await chatSDK.getLiveChatTranscript({ liveChatContext: { ...contextWithoutKey, sessionId: 'session-B' } });
+
+        expect(lastRequestMatching('getchattranscripts/chat-a/').headers['oc-sessionid']).toBe('session-A');
+    });
+
+    it('keeps the original email key across a keyless restore during preflight without replaying the email', async () => {
+        const chatSDK = await createStartedChatSDK();
+        jest.spyOn(chatSDK, 'ensureFreshAuthToken').mockImplementationOnce(() => chatSDK.startChat({ liveChatContext: contextWithoutKey }));
+
+        await chatSDK.emailLiveChatTranscript({ emailAddress: 'a@b.test', attachmentMessage: 'msg' });
+
+        expect(requestsMatching('createemailrequest').map(r => r.headers['oc-sessionid'])).toEqual(['session-A']);
+        expect(chatSDK.OCClient.sessionId).toBeNull();
+    });
 
     // Transcript and email calls don't hold the start/end lock, so other requests can run while one waits
     // for MRT. The key a transcript call needs must not reach those requests.

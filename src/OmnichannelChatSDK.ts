@@ -775,8 +775,9 @@ class OmnichannelChatSDK {
             this.IC3Client = await this.getIC3Client();
         }
 
+        let reconnectId = this.reconnectId;
         if (this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat && optionalParams.reconnectId) {
-            this.reconnectId = optionalParams.reconnectId as string;
+            reconnectId = optionalParams.reconnectId;
         }
 
         if (this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) {
@@ -789,7 +790,7 @@ class OmnichannelChatSDK {
                 const reconnectableChatsResponse = await this.withAuthTokenRetry("GetReconnectableChats", (authenticatedUserToken: string | null) => this.OCClient.getReconnectableChats({ ...reconnectableChatsParams, authenticatedUserToken: authenticatedUserToken as string }));
 
                 if (reconnectableChatsResponse && reconnectableChatsResponse.reconnectid) {
-                    this.reconnectId = reconnectableChatsResponse.reconnectid;
+                    reconnectId = reconnectableChatsResponse.reconnectid;
                 }
             } catch (e) {
                 const telemetryData = {
@@ -801,31 +802,28 @@ class OmnichannelChatSDK {
             }
         }
 
-        let sessionKeyToRestore: string | null | undefined;
-        if (optionalParams.liveChatContext && Object.keys(optionalParams.liveChatContext).length > 0 && !this.reconnectId) {
-            this.chatToken = optionalParams.liveChatContext.chatToken || {};
-            this.requestId = optionalParams.liveChatContext.requestId || uuidv4();
-            sessionKeyToRestore = optionalParams.liveChatContext.sessionId || null;
+        const context = optionalParams.liveChatContext;
+        const savedChat = context && Object.keys(context).length > 0 ? {
+            requestId: context.requestId || uuidv4(),
+            chatToken: context.chatToken || {},
+            sessionId: context.sessionId
+        } : undefined;
+        let restoreChat = false;
+        if (savedChat && !reconnectId) {
+            const telemetryData = {
+                RequestId: savedChat.requestId,
+                ChatId: savedChat.chatToken.chatId as string,
+            };
 
             // Validate conversation
             let conversationDetails: LiveWorkItemDetails;
             try {
-                conversationDetails = await this.fetchConversationDetails({
-                    liveChatContext: {
-                        requestId: this.requestId,
-                        chatToken: this.chatToken,
-                        sessionId: optionalParams.liveChatContext.sessionId
-                    }
-                }, true);
+                conversationDetails = await this.fetchConversationDetails({ liveChatContext: savedChat }, true);
             } catch (error) {
                 if (error instanceof ChatSDKError && error.message === ChatSDKErrorName.AuthContactIdNotFoundFailure) {
                     throw error;
                 }
 
-                const telemetryData = {
-                    RequestId: this.requestId,
-                    ChatId: this.chatToken.chatId as string,
-                };
                 const statusCode = (error as { response?: { status?: number } })?.response?.status;
                 exceptionThrowers.throwChatSDKError(
                     statusCode === 404 ? ChatSDKErrorName.InvalidConversation : ChatSDKErrorName.ConversationDetailsRetrievalFailure,
@@ -834,23 +832,14 @@ class OmnichannelChatSDK {
                 return;
             }
             if (Object.keys(conversationDetails).length === 0) {
-                const telemetryData = {
-                    RequestId: this.requestId,
-                    ChatId: this.chatToken.chatId as string,
-                };
-
                 exceptionThrowers.throwInvalidConversation(this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
             }
 
             if (conversationDetails.state === LiveWorkItemState.WrapUp || conversationDetails.state === LiveWorkItemState.Closed) {
                 console.error(`Unable to join conversation that's in '${conversationDetails.state}' state`);
-                const telemetryData = {
-                    RequestId: this.requestId,
-                    ChatId: this.chatToken.chatId as string,
-                };
-
                 exceptionThrowers.throwClosedConversation(this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
             }
+            restoreChat = true;
         }
 
         // Mid-auth: capture and reset deferInitialAuth flag (set by FacadeChatSDK)
@@ -888,35 +877,36 @@ class OmnichannelChatSDK {
                     await this.setAuthTokenProvider(this.chatSDKConfig.getAuthToken, { throwError: true });
                 }
 
-                if (optionalParams.liveChatContext && Object.keys(optionalParams.liveChatContext).length > 0) {
-                    this.chatToken = optionalParams.liveChatContext.chatToken || {};
-                    this.requestId = optionalParams.liveChatContext.requestId || uuidv4();
-
+                if (savedChat) {
+                    // A reconnect skips the details lookup. Check ownership without a session key first.
+                    const validationKey = reconnectId ? null : savedChat.sessionId || null;
                     try {
                         await this.withAuthTokenRetry("ValidateAuthChatRecord", (authenticatedUserToken: string | null) =>
-                            this.withRequestSessionKey<void>(sessionKeyToRestore ?? null, () => this.OCClient.validateAuthChatRecord(this.requestId, {
+                            this.withRequestSessionKey<void>(validationKey, () => this.OCClient.validateAuthChatRecord(savedChat.requestId, {
                                 authenticatedUserToken,
-                                chatId: this.chatToken.chatId
+                                chatId: savedChat.chatToken.chatId
                             })));
                     } catch (e) {
                         const telemetryData = {
-                            RequestId: this.requestId,
-                            ChatId: this.chatToken.chatId as string,
+                            RequestId: savedChat.requestId,
+                            ChatId: savedChat.chatToken.chatId as string,
                         };
 
                         exceptionThrowers.throwAuthenticatedChatConversationRetrievalFailure(e, this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
                     }
 
-                    // A persistent chat with a reconnectId skips the general restore above.
-                    sessionKeyToRestore = optionalParams.liveChatContext.sessionId || null;
+                    restoreChat = true;
                 }
             }
         }
 
-        // Keep a saved key on the shared client only after all required checks succeed.
-        if (sessionKeyToRestore !== undefined) {
-            this.sessionId = sessionKeyToRestore;
-            this.OCClient.sessionId = sessionKeyToRestore;
+        // Publish the identity and key together only after all required checks succeed.
+        this.reconnectId = reconnectId;
+        if (restoreChat && savedChat) {
+            this.chatToken = savedChat.chatToken;
+            this.requestId = savedChat.requestId;
+            this.sessionId = savedChat.sessionId || null;
+            this.OCClient.sessionId = this.sessionId;
         }
 
         if (this.chatSDKConfig.useCreateConversation?.disable && this.chatToken && Object.keys(this.chatToken).length === 0) {
@@ -3204,7 +3194,7 @@ class OmnichannelChatSDK {
             chatId = chatToken.chatId as string;
         }
 
-        const requestSessionKey = optionalParams.liveChatContext?.sessionId || this.getEndedChatSessionKey(chatId);
+        const requestSessionKey = this.getTranscriptSessionKey(chatId, optionalParams.liveChatContext);
 
         this.scenarioMarker.startScenario(TelemetryEvent.EmailLiveChatTranscript, {
             RequestId: requestId,
@@ -3283,7 +3273,7 @@ class OmnichannelChatSDK {
             exceptionThrowers.throwUninitializedChatSDK(this.scenarioMarker, TelemetryEvent.GetLiveChatTranscript);
         }
 
-        const requestSessionKey = optionalParams.liveChatContext?.sessionId || this.getEndedChatSessionKey(chatId);
+        const requestSessionKey = this.getTranscriptSessionKey(chatId, optionalParams.liveChatContext);
 
         try {
             // by definition, OCSDK returns a string (JSON)
@@ -3316,23 +3306,22 @@ class OmnichannelChatSDK {
         }
     }
 
-    /**
-     * Returns the ended chat's session key when the call targets that chat.
-     */
-    private getEndedChatSessionKey(chatId: string | undefined): string | undefined {
-        return chatId && this.endedChatSessionKey?.chatId === chatId ? this.endedChatSessionKey.sessionId : undefined;
+    private getTranscriptSessionKey(chatId: string, context?: LiveChatContext): string | null {
+        if (context?.sessionId && context.chatToken.chatId === chatId) {
+            return context.sessionId;
+        }
+        if (chatId && this.endedChatSessionKey?.chatId === chatId) {
+            return this.endedChatSessionKey.sessionId;
+        }
+        return chatId && this.chatToken.chatId === chatId ? this.OCClient?.sessionId || null : null;
     }
 
     /**
      * Sends the session key on one OCSDK request without leaving it on the shared client. OCSDK copies the
      * key into the request headers before its first await, so the previous key is restored before the HTTP wait.
-     * Undefined keeps the active key. Null omits the header for a context without its own key.
+     * Null omits the header for a context without its own key.
      */
-    private withRequestSessionKey<T>(sessionKey: string | null | undefined, request: () => Promise<T>): Promise<T> {
-        if (sessionKey === undefined) {
-            return request();
-        }
-
+    private withRequestSessionKey<T>(sessionKey: string | null, request: () => Promise<T>): Promise<T> {
         const previousSessionKey = this.OCClient.sessionId;
         this.OCClient.sessionId = sessionKey;
         try {
