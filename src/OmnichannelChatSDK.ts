@@ -775,7 +775,14 @@ class OmnichannelChatSDK {
             this.IC3Client = await this.getIC3Client();
         }
 
-        let reconnectId = this.reconnectId;
+        const context = optionalParams.liveChatContext;
+        const savedChat = context && Object.keys(context).length > 0 ? {
+            requestId: context.requestId || uuidv4(),
+            chatToken: context.chatToken || {},
+            sessionId: context.sessionId
+        } : undefined;
+        // Only an explicit reconnect or a fresh service result can skip restore validation.
+        let reconnectId = savedChat ? null : this.reconnectId;
         if (this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat && optionalParams.reconnectId) {
             reconnectId = optionalParams.reconnectId;
         }
@@ -802,12 +809,6 @@ class OmnichannelChatSDK {
             }
         }
 
-        const context = optionalParams.liveChatContext;
-        const savedChat = context && Object.keys(context).length > 0 ? {
-            requestId: context.requestId || uuidv4(),
-            chatToken: context.chatToken || {},
-            sessionId: context.sessionId
-        } : undefined;
         let restoreChat = false;
         if (savedChat && !reconnectId) {
             const telemetryData = {
@@ -900,15 +901,40 @@ class OmnichannelChatSDK {
             }
         }
 
-        // Publish the identity and key together only after all required checks succeed.
-        this.reconnectId = reconnectId;
-        if (restoreChat && savedChat) {
-            this.chatToken = savedChat.chatToken;
-            this.requestId = savedChat.requestId;
-            this.sessionId = savedChat.sessionId || null;
-            this.OCClient.sessionId = this.sessionId;
+        if (!restoreChat || !savedChat) {
+            this.reconnectId = reconnectId;
+            return this.initializeChat(optionalParams);
         }
 
+        // Messaging initialization needs the validated identity for token renewal.
+        const previous = {
+            requestId: this.requestId,
+            chatToken: this.chatToken,
+            reconnectId: this.reconnectId,
+            sessionId: this.sessionId,
+            clientSessionId: this.OCClient.sessionId,
+            recovery: this.chatTokenUnauthorizedRecovery
+        };
+        this.chatToken = savedChat.chatToken;
+        this.requestId = savedChat.requestId;
+        this.reconnectId = reconnectId;
+        this.sessionId = savedChat.sessionId || null;
+        this.OCClient.sessionId = this.sessionId;
+        try {
+            await this.initializeChat(optionalParams);
+        } catch (error) {
+            this.chatToken = previous.chatToken;
+            this.requestId = previous.requestId;
+            this.reconnectId = previous.reconnectId;
+            this.sessionId = previous.sessionId;
+            this.OCClient.sessionId = previous.clientSessionId;
+            this.chatTokenUnauthorizedRecovery = previous.recovery;
+            loggerUtils.setChatId(this.chatToken.chatId || '', this.ocSdkLogger, this.acsClientLogger, this.acsAdapterLogger, this.callingSdkLogger, this.amsClientLogger, this.ic3ClientLogger);
+            throw error;
+        }
+    }
+
+    private async initializeChat(optionalParams: StartChatOptionalParams): Promise<void> {
         if (this.chatSDKConfig.useCreateConversation?.disable && this.chatToken && Object.keys(this.chatToken).length === 0) {
             await this.getChatToken(false);
         }
@@ -1508,7 +1534,9 @@ class OmnichannelChatSDK {
         let requestId = this.requestId;
         let chatToken = this.chatToken;
         let chatId = chatToken.chatId as string;
-        let reconnectId = this.reconnectId;
+        const reconnectId = optionalParams.liveChatContext
+            ? optionalParams.liveChatContext.reconnectId
+            : this.reconnectId;
         const requestSessionKey: string | null = (optionalParams.liveChatContext
             ? optionalParams.liveChatContext.sessionId
             : this.OCClient?.sessionId) || null;
@@ -1522,10 +1550,6 @@ class OmnichannelChatSDK {
             requestId = optionalParams.liveChatContext.requestId;
             chatToken = optionalParams.liveChatContext.chatToken;
             chatId = chatToken.chatId as string;
-        }
-
-        if (optionalParams.liveChatContext?.reconnectId) {
-            reconnectId = optionalParams.liveChatContext.reconnectId;
         }
 
         this.scenarioMarker.startScenario(TelemetryEvent.GetConversationDetails, {

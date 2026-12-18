@@ -391,6 +391,43 @@ describe('Chat session key', () => {
         expect(chatSDK.OCClient.sessionId).toBe('session-A');
     });
 
+    it('publishes the complete saved chat only after validation, without reusing a previous reconnect ID', async () => {
+        const chatSDK = await createStartedChatSDK({ chatReconnect: { disable: false } });
+        chatSDK.isChatReconnect = true;
+        chatSDK.reconnectId = 'reconnect-A';
+        const active = await chatSDK.getCurrentLiveChatContext();
+        const saved = { ...contextWithoutKey, sessionId: 'session-B' };
+        heldValidation = 'getliveworkitemdetails';
+        const restore = chatSDK.startChat({ liveChatContext: saved });
+        await waitForRequests(heldValidation, 1);
+        const pending = await chatSDK.getCurrentLiveChatContext();
+        releaseHeldResponses();
+        await restore;
+
+        expect(lastRequestMatching('getliveworkitemdetails').url).not.toContain('reconnect-A');
+        expect(pending).toEqual(active);
+        expect(await chatSDK.getCurrentLiveChatContext()).toEqual(saved);
+        expect(chatSDK.OCClient.sessionId).toBe('session-B');
+    });
+
+    it.each([
+        ['initialize', 'MessagingClientInitializationFailure'],
+        ['joinConversation', 'MessagingClientConversationJoinFailure']
+    ])('keeps the active context when %s fails after restore validation', async (method, message) => {
+        const chatSDK = await createStartedChatSDK();
+        chatSDK.reconnectId = 'reconnect-A';
+        const active = await chatSDK.getCurrentLiveChatContext();
+        chatSDK.ACSClient[method].mockRejectedValueOnce(new Error('Messaging failure'));
+
+        await expect(chatSDK.startChat({ liveChatContext: { ...contextWithoutKey, sessionId: 'session-B' } }))
+            .rejects.toMatchObject({ message });
+
+        expect(lastRequestMatching('getliveworkitemdetails').headers['oc-sessionid']).toBe('session-B');
+        expect(await chatSDK.getCurrentLiveChatContext()).toEqual(active);
+        await chatSDK.getLiveChatTranscript();
+        expect(lastRequestMatching('getchattranscripts/chat-a/').headers['oc-sessionid']).toBe('session-A');
+    });
+
     it('keeps the original transcript key across a 401 and a keyless restore', async () => {
         const getAuthToken = jest.fn().mockResolvedValue('auth-A');
         const chatSDK = await createStartedChatSDK({ getAuthToken });
@@ -423,11 +460,15 @@ describe('Chat session key', () => {
     it('keeps the original email key across a keyless restore during preflight without replaying the email', async () => {
         const chatSDK = await createStartedChatSDK();
         jest.spyOn(chatSDK, 'ensureFreshAuthToken').mockImplementationOnce(() => chatSDK.startChat({ liveChatContext: contextWithoutKey }));
+        transcriptStatus = 401;
 
         await chatSDK.emailLiveChatTranscript({ emailAddress: 'a@b.test', attachmentMessage: 'msg' });
 
         expect(requestsMatching('createemailrequest').map(r => r.headers['oc-sessionid'])).toEqual(['session-A']);
         expect(chatSDK.OCClient.sessionId).toBeNull();
+        transcriptStatus = 200;
+        await chatSDK.emailLiveChatTranscript({ emailAddress: 'b@b.test', attachmentMessage: 'msg' });
+        expect(requestsMatching('createemailrequest').map(r => r.headers['oc-sessionid'])).toEqual(['session-A', undefined]);
     });
 
     // Transcript and email calls don't hold the start/end lock, so other requests can run while one waits
@@ -540,6 +581,14 @@ describe('Chat session key', () => {
             expect(transcriptRequest.headers['oc-sessionid']).toBe('session-A');
             // The restored key is part of the context the host persists for the next reload.
             expect((await chatSDK.getCurrentLiveChatContext()).sessionId).toBe('session-A');
+        });
+
+        it('uses the current service reconnect ID on both reloads, not a stale stored ID', async () => {
+            const restored = await createRestoredPersistentChatSDK({ ...storedContext, reconnectId: 'old-reconnect' });
+            const saved = await restored.getCurrentLiveChatContext();
+            expect(saved).toEqual({ ...storedContext, reconnectId: 'reconnect-1' });
+            const reloaded = await createRestoredPersistentChatSDK(saved);
+            expect(await reloaded.getCurrentLiveChatContext()).toEqual(saved);
         });
 
         it('keeps the restored key for a transcript call after endChat', async () => {
