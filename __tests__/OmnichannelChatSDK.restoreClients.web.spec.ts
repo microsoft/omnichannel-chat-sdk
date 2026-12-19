@@ -309,7 +309,8 @@ it.each([
     const clientDuringJoin = sdk.ACSClient?.getChatClient();
     (attachmentFirst ? attachment : join).release();
     await new Promise(resolve => setTimeout(resolve, 0));
-    const settledEarly = settled;
+    const settledBeforeSecondOperation = settled;
+    const lockReleased = !sdk["chatOperationInProgress"];
     const duringSecondOperation = await sdk.getCurrentLiveChatContext();
     if (attachmentFirst) await sdk.uploadFileAttachment(new File(["pending"], "pending.txt"));
     (attachmentFirst ? join : attachment).release();
@@ -323,10 +324,12 @@ it.each([
     expect(duringJoin).toEqual(active);
     expect(clientDuringJoin).toBe(original);
     expect(duringSecondOperation).toEqual(active);
-    expect({ chatId, token, originalClient: client === original, uploads, sent, settledEarly }).toEqual({
+    expect(settledBeforeSecondOperation).toBe(joinFails && !attachmentFirst);
+    expect(lockReleased).toBe(joinFails && !attachmentFirst);
+    expect({ chatId, token, originalClient: client === original, uploads, sent }).toEqual({
         chatId: `chat-${expected}`, token: `token-${expected}`, originalClient: joinFails,
         uploads: [...(attachmentFirst ? [["chat-A", "token-A"]] : []), [`chat-${expected}`, `token-${expected}`]],
-        sent: [...(attachmentFirst ? ["chat-A"] : []), `chat-${expected}`], settledEarly: false
+        sent: [...(attachmentFirst ? ["chat-A"] : []), `chat-${expected}`]
     });
     expect(client).toBe(jest.mocked(ChatClient).mock.instances[joinFails ? 0 : 1]);
     expect(clients[joinFails ? 1 : 0].dispose).toHaveBeenCalledTimes(1);

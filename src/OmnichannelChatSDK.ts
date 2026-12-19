@@ -1090,7 +1090,9 @@ class OmnichannelChatSDK {
                     this.AMSClientLoadCurrentState === AMSClientLoadStates.RECOVERING) return null;
                 this.debug && console.time("ams_promise_initialization");
                 client = switchingChat ? await this.createConfiguredAMSClient() : await this.getAMSClient();
-                await client?.initialize({ chatToken: chatToken as OmnichannelChatToken });
+                if (restore?.state !== "failed") {
+                    await client?.initialize({ chatToken: chatToken as OmnichannelChatToken });
+                }
                 this.debug && console.timeEnd("ams_promise_initialization");
                 return client;
             } catch {
@@ -1120,8 +1122,12 @@ class OmnichannelChatSDK {
         } catch (error) {
             if (restore) {
                 if (restore.state === "pending") restore.state = "failed";
-                const unused = await attachments;
-                if (switchingChat && unused && "dispose" in unused) unused.dispose();
+                // A failed join must release the start/end lock even if AMS is still waiting for auth.
+                if (switchingChat) {
+                    void attachments.then(unused => {
+                        if (unused && "dispose" in unused) unused.dispose();
+                    }).catch(() => this.scenarioMarker.singleRecord("AMSLoadError", telemetryData));
+                }
             } else {
                 await this.handleConversationJoinFailure(error as Error, optionalParams);
             }
