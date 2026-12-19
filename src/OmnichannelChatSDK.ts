@@ -69,6 +69,7 @@ import IGetQueueAvailabilityOptionalParams from "@microsoft/ocsdk/lib/Interfaces
 import IInitializationInfo from "@microsoft/omnichannel-ic3core/lib/model/IInitializationInfo";
 import IMessage from "@microsoft/omnichannel-ic3core/lib/model/IMessage";
 import IOmnichannelConfiguration from "@microsoft/ocsdk/lib/Interfaces/IOmnichannelConfiguration";
+import type OCSDK from "@microsoft/ocsdk/lib/SDK";
 import IRawMessage from "@microsoft/omnichannel-ic3core/lib/model/IRawMessage";
 import IRawThread from "@microsoft/omnichannel-ic3core/lib/interfaces/IRawThread";
 import IReconnectableChatsParams from "@microsoft/ocsdk/lib/Interfaces/IReconnectableChatsParams";
@@ -140,6 +141,7 @@ interface LiveWorkItemDetailsResponse {
 
 interface ChatRestore extends LiveChatContext {
     state: "pending" | "committed" | "failed";
+    stoppedReason?: ChatTokenRenewalStopReason;
 }
 
 class OmnichannelChatSDK {
@@ -198,6 +200,7 @@ class OmnichannelChatSDK {
     private endedChatSessionKey: { chatId: string; requestId: string; token: string; sessionId: string } | null = null;
     private attachmentOperations = new AttachmentOperations();
     private refreshTokenTimer: NodeJS.Timeout | string | number | null = null;
+    private ocConfiguration!: ISDKConfiguration;
     private AMSClientLoadCurrentState: AMSClientLoadStates = AMSClientLoadStates.NOT_LOADED;
     private amsClientLoadPromise: Promise<void> | null = null;
     private isMaskingDisabled = false;
@@ -460,6 +463,7 @@ class OmnichannelChatSDK {
         // Sequential initialization already owns the InitializeChatSDK scenario.
         const scenario = sequentialMarker ? TelemetryEvent.InitializeChatSDK : TelemetryEvent.InitializeMessagingClient;
         const generation = this.chatSessionGeneration;
+        const owner = this.attachmentOperations;
         const { chatId } = this.chatToken;
         const retry = this.AMSClientLoadCurrentState === AMSClientLoadStates.ERROR;
         const recoveringForChat = retry && !!chatId;
@@ -480,7 +484,7 @@ class OmnichannelChatSDK {
                         initializedToken = this.chatToken.token;
                         await client.initialize({ chatToken: this.chatToken as OmnichannelChatToken });
                     }
-                    if (recoveringForChat && !isCurrentChat()) {
+                    if (owner !== this.attachmentOperations || (recoveringForChat && !isCurrentChat())) {
                         throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
                     }
                     this.AMSClient = client;
@@ -492,11 +496,17 @@ class OmnichannelChatSDK {
             if (!sequentialMarker) marker.completeScenario(scenario);
         } catch (e) {
             if (client && "dispose" in client) client.dispose();
-            if (!recoveringForChat || generation === this.chatSessionGeneration) {
+            if (owner === this.attachmentOperations && (!recoveringForChat || generation === this.chatSessionGeneration)) {
                 this.AMSClientLoadCurrentState = AMSClientLoadStates.ERROR;
             }
             exceptionThrowers.throwMessagingClientCreationFailure(e, marker, scenario);
         }
+    }
+
+    private createOCClient(useCoreServices: boolean) {
+        // OCSDK updates the supplied configuration with defaults and the latest authentication nonce.
+        this.ocConfiguration = createOcSDKConfiguration(useCoreServices, this.chatSDKConfig?.ocUserAgent) as ISDKConfiguration;
+        return OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, this.ocConfiguration, this.ocSdkLogger as OCSDKLogger);
     }
 
     private async parallelInitialization(optionalParams: InitializeOptionalParams = {}) {
@@ -544,7 +554,7 @@ class OmnichannelChatSDK {
         const useCoreServices = isCoreServicesOrgUrl(this.omnichannelConfig.orgUrl);
         try {
             this.OCSDKProvider = OCSDKProvider;
-            this.OCClient = await OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, createOcSDKConfiguration(useCoreServices, this.chatSDKConfig?.ocUserAgent) as ISDKConfiguration, this.ocSdkLogger as OCSDKLogger);
+            this.OCClient = await this.createOCClient(useCoreServices);
         } catch (e) {
             exceptionThrowers.throwOmnichannelClientInitializationFailure(e, marker, TelemetryEvent.InitializeChatSDK);
         }
@@ -606,7 +616,7 @@ class OmnichannelChatSDK {
 
         try {
             this.OCSDKProvider = OCSDKProvider;
-            this.OCClient = OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, createOcSDKConfiguration(useCoreServices, this.chatSDKConfig?.ocUserAgent) as ISDKConfiguration, this.ocSdkLogger as OCSDKLogger);
+            this.OCClient = this.createOCClient(useCoreServices);
         } catch (e) {
             exceptionThrowers.throwOmnichannelClientInitializationFailure(e, this.scenarioMarker, TelemetryEvent.InitializeLoadChatConfig);
         }
@@ -790,7 +800,7 @@ class OmnichannelChatSDK {
         const savedChat = context && Object.keys(context).length > 0 ? {
             requestId: context.requestId || uuidv4(),
             chatToken: { ...context.chatToken },
-            reconnectId: chatReconnectEnabled ? context.reconnectId : undefined,
+            reconnectId: chatReconnectEnabled ? context.reconnectId || optionalParams.reconnectId : undefined,
             sessionId: context.sessionId
         } : undefined;
         // A saved chat owns its lookup ID. Only a fresh persistent-chat result can replace it.
@@ -1081,6 +1091,7 @@ class OmnichannelChatSDK {
             }
         };
 
+        let initializedToken = chatToken;
         const attachmentClientPromise = async (): Promise<AmsClient> => {
             let client: AmsClient = null;
             try {
@@ -1091,7 +1102,8 @@ class OmnichannelChatSDK {
                 this.debug && console.time("ams_promise_initialization");
                 client = switchingChat ? await this.createConfiguredAMSClient() : await this.getAMSClient();
                 if (restore?.state !== "failed") {
-                    await client?.initialize({ chatToken: chatToken as OmnichannelChatToken });
+                    initializedToken = restore?.chatToken ?? this.chatToken;
+                    await client?.initialize({ chatToken: initializedToken as OmnichannelChatToken });
                 }
                 this.debug && console.timeEnd("ams_promise_initialization");
                 return client;
@@ -1107,14 +1119,13 @@ class OmnichannelChatSDK {
         let attachmentClient: AmsClient;
         try {
             [, attachmentClient] = await Promise.all([messaging, attachments]);
-            // Signaling can renew a saved token while the attachment client initializes.
-            let initializedToken = chatToken;
-            while (restore && attachmentClient && initializedToken !== restore.chatToken) {
-                initializedToken = restore.chatToken;
+            // Signaling can renew the token while the attachment client initializes.
+            while (attachmentClient && initializedToken !== (restore?.chatToken ?? this.chatToken)) {
+                initializedToken = restore?.chatToken ?? this.chatToken;
                 try {
                     await attachmentClient.initialize({ chatToken: initializedToken as OmnichannelChatToken });
                 } catch {
-                    if ("dispose" in attachmentClient) attachmentClient.dispose();
+                    if (switchingChat && "dispose" in attachmentClient) attachmentClient.dispose();
                     attachmentClient = null;
                     this.scenarioMarker.singleRecord("AMSLoadError", telemetryData);
                 }
@@ -1141,7 +1152,7 @@ class OmnichannelChatSDK {
         if (restore && this.liveChatVersion === LiveChatVersion.V2) {
             this.commitRestoreIdentity(restore);
             if (this.isAMSClientAllowed) {
-                if (switchingChat) this.attachmentOperations = new AttachmentOperations();
+                if (switchingChat || previousAttachment !== attachmentClient) this.attachmentOperations = new AttachmentOperations();
                 this.amsClientLoadPromise = null;
                 this.AMSClient = attachmentClient;
                 this.AMSClientLoadCurrentState = attachmentClient ? AMSClientLoadStates.LOADED : AMSClientLoadStates.ERROR;
@@ -1150,34 +1161,78 @@ class OmnichannelChatSDK {
         this.ACSClient = acsClient;
         this.conversation = conversation;
         this.chatTokenUnauthorizedRecovery = recovery;
+        if (previousOperations !== this.attachmentOperations) previousOperations.retire(previousAttachment);
         if (restore) {
             loggerUtils.setChatId(chatToken.chatId || '', this.ocSdkLogger, this.acsClientLogger, this.acsAdapterLogger, this.callingSdkLogger, this.amsClientLogger, this.ic3ClientLogger);
             if (restore.chatToken !== chatToken && chatToken.chatId) {
                 this.notifyChatTokenRenewed(requestId, chatToken.chatId);
             }
+            if (restore.stoppedReason && chatToken.chatId) {
+                this.notifyChatTokenRenewalStopped(requestId, chatToken.chatId, restore.stoppedReason);
+            }
         }
         this.scenarioMarker.completeScenario(TelemetryEvent.StartChat, telemetryData);
         if (switchingChat) {
             await previousConversation?.disconnect();
-            if (previousOperations !== this.attachmentOperations) previousOperations.retire(previousAttachment);
         }
         if (this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) {
-            if (this.refreshTokenTimer !== null) clearInterval(this.refreshTokenTimer);
-            // OCSDK writes the session key on a token response. Serialize this write with start and end.
-            const generation = this.chatSessionGeneration;
-            this.refreshTokenTimer = setInterval(() => this.executeWithLock(async () => {
-                if (generation !== this.chatSessionGeneration) return;
-                try {
-                    await this.getChatToken(false);
-                    this.updateChatToken(this.chatToken.token as string, this.chatToken.regionGTMS);
-                } catch (error) {
-                    if (this.refreshTokenTimer !== null) {
-                        clearInterval(this.refreshTokenTimer);
-                        this.refreshTokenTimer = null;
-                    }
-                }
-            }), this.chatSDKConfig.persistentChat?.tokenUpdateTime);
+            this.startPersistentTokenRefresh();
         }
+    }
+
+    private startPersistentTokenRefresh(): void {
+        if (this.refreshTokenTimer !== null) clearInterval(this.refreshTokenTimer);
+        const generation = this.chatSessionGeneration;
+        let refreshing = false;
+        const isCurrent = () => generation === this.chatSessionGeneration && this.refreshTokenTimer === timer;
+        const timer = setInterval(async () => {
+            if (refreshing || !isCurrent()) return;
+            refreshing = true;
+            const shared: OCSDK = this.OCClient;
+            const key = shared.sessionId;
+            const token = this.chatToken;
+            const ownsRequest = () => isCurrent() && shared === this.OCClient && token === this.chatToken && key === shared.sessionId;
+            const marker = this.createScenarioMarker();
+            const telemetry = { RequestId: this.requestId, ChatId: this.chatToken.chatId as string };
+            marker.startScenario(TelemetryEvent.GetChatToken, telemetry);
+            try {
+                await this.ensureFreshAuthToken("GetChatToken");
+                // OCSDK writes response headers even when its promise never settles. Isolate those
+                // writes and serialize only dispatch and publication, never the network wait.
+                const request = await this.executeWithLock(async () => {
+                    if (!ownsRequest()) return;
+                    const configuration = { ...this.ocConfiguration, ocUserAgent: shared.ocUserAgent };
+                    const client = OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, configuration, this.ocSdkLogger as OCSDKLogger) as OCSDK;
+                    client.liveChatVersion = shared.liveChatVersion;
+                    client.sessionId = key;
+                    const nonce = configuration.authCodeNonce;
+                    const response = client.getChatToken(this.requestId, this.getChatTokenParams());
+                    return { client, configuration, nonce, response };
+                });
+                if (request) {
+                    const result = await request.response;
+                    await this.executeWithLock(async () => {
+                        if (!ownsRequest()) return;
+                        const { client, configuration, nonce } = request;
+                        this.setChatToken(result);
+                        shared.sessionId = client.sessionId;
+                        this.sessionId = client.sessionId || null;
+                        if (this.ocConfiguration.authCodeNonce === nonce) this.ocConfiguration.authCodeNonce = configuration.authCodeNonce;
+                        void this.updateChatToken(this.chatToken.token as string, this.chatToken.regionGTMS);
+                    });
+                }
+                marker.completeScenario(TelemetryEvent.GetChatToken, telemetry);
+            } catch {
+                if (ownsRequest()) {
+                    clearInterval(timer);
+                    this.refreshTokenTimer = null;
+                }
+                marker.failScenario(TelemetryEvent.GetChatToken, { ...telemetry, ExceptionDetails: ChatSDKErrorName.ChatTokenRetrievalFailure });
+            } finally {
+                refreshing = false;
+            }
+        }, this.chatSDKConfig.persistentChat?.tokenUpdateTime);
+        this.refreshTokenTimer = timer;
     }
 
     private async closeChat(endChatOptionalParams: EndChatOptionalParams): Promise<void> {
@@ -1678,6 +1733,18 @@ class OmnichannelChatSDK {
         return this.getChatConfig({ sendCacheHeaders: optionalParams?.sendCacheHeaders || false });
     }
 
+    private getChatTokenParams(optionalParams?: GetChatTokenOptionalParams): IGetChatTokenOptionalParams {
+        const params: IGetChatTokenOptionalParams = {};
+        if (this.authenticatedUserToken) params.authenticatedUserToken = this.authenticatedUserToken;
+        if ((this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) ||
+            (this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat)) {
+            params.reconnectId = this.reconnectId as string;
+        }
+        if (optionalParams?.refreshToken === true) params.refreshToken = true;
+        if (this.botCSPId) params.MsOcBotApplicationId = this.botCSPId;
+        return params;
+    }
+
     public async getChatToken(cached = true, optionalParams?: GetChatTokenOptionalParams): Promise<IChatToken> {
         this.scenarioMarker.startScenario(TelemetryEvent.GetChatToken, {
             RequestId: this.requestId
@@ -1690,28 +1757,7 @@ class OmnichannelChatSDK {
         if (!cached) {
             try {
                 await this.ensureFreshAuthToken("GetChatToken");
-                const getChatTokenOptionalParams: IGetChatTokenOptionalParams = {};
-                if (this.authenticatedUserToken) {
-                    getChatTokenOptionalParams.authenticatedUserToken = this.authenticatedUserToken;
-                }
-
-                if (this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) {
-                    getChatTokenOptionalParams.reconnectId = this.reconnectId as string;
-                }
-
-                if (this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat) {
-                    getChatTokenOptionalParams.reconnectId = this.reconnectId as string;
-                }
-
-                if (optionalParams?.refreshToken === true) {
-                    getChatTokenOptionalParams.refreshToken = optionalParams?.refreshToken;
-                }
-
-                if (this.botCSPId) {
-                    getChatTokenOptionalParams.MsOcBotApplicationId = this.botCSPId;
-                }
-
-                const chatToken = await this.OCClient.getChatToken(this.requestId, getChatTokenOptionalParams);
+                const chatToken = await this.OCClient.getChatToken(this.requestId, this.getChatTokenParams(optionalParams));
                 this.setChatToken(chatToken)
                 this.scenarioMarker.completeScenario(TelemetryEvent.GetChatToken, {
                     RequestId: this.requestId,
@@ -1782,7 +1828,6 @@ class OmnichannelChatSDK {
             }
 
             const generation = this.chatSessionGeneration;
-            const sessionKey = restore ? restore.sessionId || null : this.OCClient.sessionId;
             const isChatActive = () => {
                 if (this.isEndingChat || restore?.state === "failed") return false;
                 if (restore?.state === "pending") return this.chatSessionGeneration === generation;
@@ -1801,6 +1846,7 @@ class OmnichannelChatSDK {
                 chatId,
                 isChatActive,
                 renewChatToken: async () => {
+                    const sessionKey = restore?.state === "pending" ? restore.sessionId || null : this.OCClient.sessionId;
                     const renewChatTokenOptionalParams: { authenticatedUserToken?: string } = {};
                     const authenticatedUserToken = await this.getAuthenticatedUserTokenForChatTokenRenewal();
                     if (authenticatedUserToken) {
@@ -1863,7 +1909,9 @@ class OmnichannelChatSDK {
                         // Telemetry failures must not stop the notification
                     }
 
-                    if (restore?.state !== "pending" && isChatActive()) {
+                    if (restore?.state === "pending") {
+                        restore.stoppedReason = details.reason;
+                    } else if (isChatActive()) {
                         this.notifyChatTokenRenewalStopped(requestId, chatId, details.reason);
                     }
                 }
@@ -4168,7 +4216,7 @@ class OmnichannelChatSDK {
             // Fallback on orgUrl which got converted to Core Services orgUrl
             if (isCoreServicesOrgUrlDNSError(error, this.coreServicesOrgUrl, this.dynamicsLocationCode)) {
                 this.omnichannelConfig.orgUrl = this.unqServicesOrgUrl as string;
-                this.OCClient = await OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, createOcSDKConfiguration(false, this.chatSDKConfig?.ocUserAgent) as ISDKConfiguration, this.ocSdkLogger as OCSDKLogger);
+                this.OCClient = await this.createOCClient(false);
                 liveChatConfig = await this.OCClient.getChatConfig(this.requestId, bypassCache); // Bubble up error by default to throw ChatConfigRetrievalFailure
             } else {
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any

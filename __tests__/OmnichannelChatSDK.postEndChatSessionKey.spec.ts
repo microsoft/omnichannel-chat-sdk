@@ -17,10 +17,13 @@ describe('Chat session key', () => {
         widgetId: 'widget-id'
     };
 
-    type RecordedRequest = { method: string; url: string; headers: Record<string, string> };
+    type RecordedRequest = { method: string; url: string; headers: Record<string, string>; timeout: number };
     let requests: RecordedRequest[] = [];
     let conversationCount = 0;
     let detailsStatus = 200;
+    let tokenBodyless = false;
+    let tokenStatus = 200;
+    let renewalStatus = 200;
     let transcriptStatus = 200;
     let holdTranscriptResponses = false;
     let heldValidation = '';
@@ -32,6 +35,9 @@ describe('Chat session key', () => {
         requests = [];
         conversationCount = 0;
         detailsStatus = 200;
+        tokenBodyless = false;
+        tokenStatus = 200;
+        renewalStatus = 200;
         transcriptStatus = 200;
         holdTranscriptResponses = false;
         heldValidation = '';
@@ -40,7 +46,7 @@ describe('Chat session key', () => {
             const headers: Record<string, string> = {};
             const rawHeaders = config.headers?.toJSON ? config.headers.toJSON() : config.headers;
             Object.keys(rawHeaders || {}).forEach((key) => { headers[key.toLowerCase()] = rawHeaders[key]; });
-            requests.push({ method: (config.method || '').toUpperCase(), url: axios.getUri(config), headers });
+            requests.push({ method: (config.method || '').toUpperCase(), url: axios.getUri(config), headers, timeout: config.timeout });
 
             const isTranscriptCall = config.url.includes('getchattranscripts') || config.url.includes('createemailrequest');
             if ((holdTranscriptResponses && isTranscriptCall) || (heldValidation && config.url.includes(heldValidation))) {
@@ -58,7 +64,13 @@ describe('Chat session key', () => {
             } else if (config.url.includes('getliveworkitemdetails')) {
                 status = detailsStatus;
                 data = { State: 'Active', ConversationId: 'conversation-id' };
+            } else if (config.url.includes('/getchattoken/')) {
+                status = tokenStatus;
+                responseHeaders['oc-sessionid'] = 'session-new';
+                responseHeaders.authcodenonce = 'nonce-new';
+                data = tokenBodyless ? '' : { ChatId: 'chat-A', Token: 'token-refreshed', RegionGtms: '{}' };
             } else if (config.url.includes('renewchattoken')) {
+                status = renewalStatus;
                 data = { ChatId: 'chat-A', Token: headers['oc-sessionid'] === 'session-new' ? nextToken : renewedToken };
             } else if (config.url.includes('validateauthchatmaprecord')) {
                 status = 403;
@@ -457,11 +469,30 @@ describe('Chat session key', () => {
     it('validates a saved chat even when an explicit reconnect ID accompanies it', async () => {
         const chatSDK = await createStartedChatSDK({ chatReconnect: { disable: false } }, 'reconnect-A');
         const saved = { ...contextWithoutKey, sessionId: 'session-B', reconnectId: 'reconnect-B' };
-        await chatSDK.startChat({ liveChatContext: saved, reconnectId: 'reconnect-B' });
+        await chatSDK.startChat({ liveChatContext: saved, reconnectId: 'fallback-only' });
         const lookup = lastRequestMatching('getliveworkitemdetails');
         expect(lookup.url).toContain('/request-B/reconnect-B');
         expect(lookup.headers['oc-sessionid']).toBe('session-B');
         expect(await chatSDK.getCurrentLiveChatContext()).toEqual(saved);
+    });
+
+    it.each([200, 403])('uses an explicit reconnect fallback without skipping validation (%s)', async status => {
+        const sdk = await createStartedChatSDK({ chatReconnect: { disable: false } }, 'old-id');
+        const active = await sdk.getCurrentLiveChatContext();
+        const saved = { ...contextWithoutSessionId(sdk), requestId: 'new-request', sessionId: 'session-new' };
+        sdk.liveChatConfig = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: 'true' } };
+        detailsStatus = status;
+        const restore = sdk.startChat({ liveChatContext: saved, reconnectId: 'explicit-id' });
+        if (status === 403) {
+            await expect(restore).rejects.toMatchObject({ message: 'ConversationDetailsRetrievalFailure' });
+            expect(await sdk.getCurrentLiveChatContext()).toEqual(active);
+        } else {
+            await restore;
+            await sdk.ACSClient.initialize.mock.calls[1][0].tokenRefresher();
+            expect(lastRequestMatching('renewchattoken').url).toContain('/widget-id/explicit-id');
+            expect((await sdk.getCurrentLiveChatContext()).reconnectId).toBe('explicit-id');
+        }
+        expect(lastRequestMatching('getliveworkitemdetails').url).toContain('/new-request/explicit-id');
     });
 
     it('publishes the complete saved chat only after validation, without reusing a previous reconnect ID', async () => {
@@ -521,6 +552,46 @@ describe('Chat session key', () => {
     });
 
     const nextToken = renewedToken.replace('.signature', '.new');
+
+    it.each([false, true])('captures the rotated key per renewal before auth (rotate during auth: %s)', async rotateAgain => {
+        const getAuthToken = jest.fn().mockResolvedValue('auth');
+        const sdk = await createStartedChatSDK({ getAuthToken });
+        sdk.liveChatConfig = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: 'true' } };
+        await sdk.startChat({ liveChatContext: await sdk.getCurrentLiveChatContext() });
+        const refresh = sdk.ACSClient.initialize.mock.calls[1][0].tokenRefresher;
+        await sdk.getChatToken(false);
+        expect(sdk.OCClient.sessionId).toBe('session-new');
+        sdk.authenticatedUserToken = 'auth';
+        if (rotateAgain) getAuthToken.mockImplementationOnce(async () => {
+            sdk.OCClient.sessionId = 'session-later';
+            return 'auth';
+        });
+        await refresh();
+        expect(lastRequestMatching('renewchattoken').headers['oc-sessionid']).toBe('session-new');
+        expect(sdk.OCClient.sessionId).toBe(rotateAgain ? 'session-later' : 'session-new');
+    });
+
+    it.each([false, true])('delivers a renewal stop only after a successful restore (failed join: %s)', async failJoin => {
+        const sdk = await createStartedChatSDK();
+        sdk.liveChatConfig = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: 'true' } };
+        const stopped = jest.fn(({ reason }) => [reason, sdk.requestId]);
+        sdk.onChatTokenRenewalStopped(stopped);
+        renewalStatus = 404;
+        let duringJoin = -1;
+        sdk.ACSClient.joinConversation.mockImplementationOnce(async () => {
+            const refresh = sdk.ACSClient.initialize.mock.calls[1][0].tokenRefresher;
+            await refresh();
+            await refresh();
+            duringJoin = stopped.mock.calls.length;
+            if (failJoin) throw new Error('Join failed');
+        });
+        const restore = sdk.startChat({ liveChatContext: { ...contextWithoutSessionId(sdk), requestId: 'request-new' } });
+        if (failJoin) await expect(restore).rejects.toMatchObject({ message: 'MessagingClientConversationJoinFailure' });
+        else await restore;
+        expect(requestsMatching('renewchattoken')).toHaveLength(1);
+        expect(duringJoin).toBe(0);
+        expect(stopped.mock.results.map(result => result.value)).toEqual(failJoin ? [] : [['NonRetriableStatus', 'request-new']]);
+    });
 
     it.each([true, false])('keeps signaling renewal private until the join succeeds (failed join: %s)', async (failJoin) => {
         const chatSDK = await createStartedChatSDK();
@@ -753,15 +824,166 @@ describe('Chat session key', () => {
             const timers = jest.mocked(setInterval).mock.calls;
             const oldRefresh = timers[timers.length - 1][0];
             const next = { ...storedContext, sessionId: 'session-new', chatToken: { ...storedContext.chatToken, token: 'token-new' } };
-            sdk.OCClient.getChatToken = jest.fn().mockResolvedValue({ ChatId: 'chat-A', Token: 'token-refreshed', RegionGtms: '{}' });
             const restore = sdk.startChat({ liveChatContext: next });
             const oldTick = oldRefresh();
             await Promise.all([restore, oldTick]);
-            expect(sdk.OCClient.getChatToken).not.toHaveBeenCalled();
+            expect(requestsMatching('/getchattoken/')).toHaveLength(0);
             await timers[timers.length - 1][0]();
-            expect(sdk.OCClient.getChatToken).toHaveBeenCalledTimes(1);
+            expect(requestsMatching('/getchattoken/')).toHaveLength(1);
             await sdk.getLiveChatTranscript();
             expect(lastRequestMatching('getchattranscripts').headers).toMatchObject({ authorization: 'token-refreshed', 'oc-sessionid': 'session-new' });
+        });
+
+        it.each(['empty 200', 'never', 'late success', 'late failure'])('keeps start and end independent of persistent refresh (%s)', async outcome => {
+            const sdk = await createRestoredPersistentChatSDK(storedContext);
+            const timers = jest.mocked(setInterval).mock.calls;
+            const refresh = timers[timers.length - 1][0];
+            tokenBodyless = outcome === 'empty 200';
+            if (!tokenBodyless) heldValidation = '/getchattoken/';
+            let finished = false;
+            const tick = Promise.resolve(refresh()).then(() => { finished = true; });
+            await waitForRequests('/getchattoken/', 1);
+            void refresh();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            const pendingRequests = requestsMatching('/getchattoken/').length;
+            const originalKey = sdk.OCClient.sessionId;
+            const originalNonce = sdk.OCClient.configuration.authCodeNonce;
+            const completed: string[] = [];
+            const next = { ...storedContext, sessionId: 'replacement', chatToken: { ...storedContext.chatToken, token: 'next' } };
+            const end = sdk.endChat({ isSessionEnded: true }).then(() => completed.push('end'));
+            const start = sdk.startChat({ liveChatContext: next }).then(() => completed.push('start'));
+            await new Promise(resolve => setTimeout(resolve, 0));
+            const beforeResponse = [...completed];
+            expect(finished).toBe(false);
+            expect(beforeResponse).toEqual(['end', 'start']);
+            await Promise.all([end, start]);
+            expect(pendingRequests).toBe(1);
+            expect(originalKey).toBe('session-A');
+            expect(originalNonce).not.toBe('nonce-new');
+            sdk.OCClient.configuration.authCodeNonce = 'nonce-replacement';
+            if (outcome.startsWith('late')) {
+                if (outcome === 'late failure') tokenStatus = 403;
+                releaseHeldResponses();
+                await tick;
+            }
+            expect(await sdk.getCurrentLiveChatContext()).toMatchObject(next);
+            expect(sdk.OCClient.sessionId).toBe('replacement');
+            expect(sdk.OCClient.configuration.authCodeNonce).toBe('nonce-replacement');
+            expect(sdk.refreshTokenTimer).not.toBeNull();
+            heldValidation = '';
+            tokenBodyless = false;
+            tokenStatus = 200;
+            await timers[timers.length - 1][0]();
+            expect(lastRequestMatching('/getchattoken/').headers['oc-sessionid']).toBe('replacement');
+            expect(await sdk.getCurrentLiveChatContext()).toMatchObject({ sessionId: 'session-new', chatToken: { token: 'token-refreshed' } });
+            if (!outcome.startsWith('late')) expect(finished).toBe(false);
+        });
+
+        it.each(['authenticated', 'signature', 'legacy'])('matches direct token dispatch and rotates only the owning client (%s)', async route => {
+            const sdk = await createRestoredPersistentChatSDK(storedContext);
+            const timers = jest.mocked(setInterval).mock.calls;
+            const client = sdk.OCClient;
+            client.configuration.defaultRequestTimeout = 12345;
+            client.configuration.useUnauthReconnectIdSigQueryParam = route === 'signature';
+            client.ocUserAgent = ['test-agent'];
+            client.liveChatVersion = route === 'legacy' ? 1 : 2;
+            if (route === 'authenticated') sdk.botCSPId = 'bot-id';
+            const expired = `test.${Buffer.from('{"exp":1}').toString('base64url')}.signature`;
+            const prepare = () => {
+                sdk.authenticatedUserToken = route === 'signature' ? null : expired;
+                client.configuration.authCodeNonce = 'nonce-A';
+                client.sessionId = 'session-A';
+            };
+            prepare();
+            await sdk.getChatToken(false);
+            const direct = lastRequestMatching('/getchattoken/');
+            prepare();
+            await timers[timers.length - 1][0]();
+            expect(requestsMatching('/getchattoken/')).toEqual([direct, direct]);
+            expect(direct.timeout).toBe(12345);
+            expect(direct.headers).toMatchObject({
+                'oc-sessionid': 'session-A', 'x-ms-client-request-id': 'request-A', 'ms-oc-user-agent': expect.stringContaining('test-agent')
+            });
+            if (route === 'signature') {
+                expect(direct.url).toContain('sig=reconnect-1');
+                expect(direct.headers.authenticatedusertoken).toBeUndefined();
+            } else {
+                expect(direct.url).toContain('/request-A/reconnect-1');
+                expect(direct.headers).toMatchObject({ authenticatedusertoken: 'authenticatedUserToken', authcodenonce: 'nonce-A' });
+                if (route === 'authenticated') expect(direct.url).toContain('Ms-Oc-Bot-Application-Id=bot-id');
+            }
+            expect(sdk.OCClient).toBe(client);
+            expect(client.configuration.authCodeNonce).toBe('nonce-new');
+            expect(client.sessionId).toBe('session-new');
+            await sdk.getLiveChatTranscript();
+            expect(lastRequestMatching('getchattranscripts').headers).toMatchObject({ authorization: 'token-refreshed', 'oc-sessionid': 'session-new' });
+        });
+
+        it('stops the owning timer on failure without publishing a token or key', async () => {
+            const sdk = await createRestoredPersistentChatSDK(storedContext);
+            const timers = jest.mocked(setInterval).mock.calls;
+            tokenStatus = 403;
+            await timers[timers.length - 1][0]();
+            expect(sdk.refreshTokenTimer).toBeNull();
+            expect(await sdk.getCurrentLiveChatContext()).toMatchObject(storedContext);
+            expect(sdk.OCClient.sessionId).toBe('session-A');
+        });
+
+        it.each([true, false])('commits a pending refresh only if the restore fails (failed join: %s)', async fail => {
+            const sdk = await createRestoredPersistentChatSDK(storedContext);
+            const timers = jest.mocked(setInterval).mock.calls;
+            heldValidation = '/getchattoken/';
+            const tick = timers[timers.length - 1][0]();
+            await waitForRequests('/getchattoken/', 1);
+            const replacement = { ...storedContext, sessionId: 'replacement', chatToken: { ...storedContext.chatToken, token: 'next' } };
+            let releaseJoin!: () => void;
+            const join = new Promise<void>(resolve => { releaseJoin = resolve; });
+            const started = new Promise<void>(resolve => {
+                sdk.ACSClient.joinConversation.mockImplementationOnce(async () => {
+                    resolve();
+                    await join;
+                    if (fail) throw new Error('Join failed');
+                });
+            });
+            const restore = sdk.startChat({ liveChatContext: replacement });
+            await started;
+            releaseHeldResponses();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            const pending = await sdk.getCurrentLiveChatContext();
+            const key = sdk.OCClient.sessionId;
+            const nonce = sdk.OCClient.configuration.authCodeNonce;
+            releaseJoin();
+            if (fail) await expect(restore).rejects.toMatchObject({ message: 'MessagingClientConversationJoinFailure' });
+            else await restore;
+            await tick;
+            expect(pending).toMatchObject(storedContext);
+            expect(key).toBe('session-A');
+            expect(nonce).not.toBe('nonce-new');
+            await sdk.getLiveChatTranscript();
+            expect(lastRequestMatching('getchattranscripts').headers).toMatchObject({
+                authorization: fail ? 'token-refreshed' : 'next', 'oc-sessionid': fail ? 'session-new' : 'replacement'
+            });
+        });
+
+        it.each([200, 403])('ignores an older timer response after a same-session key rotation (%s)', async status => {
+            const sdk = await createRestoredPersistentChatSDK(storedContext);
+            const timers = jest.mocked(setInterval).mock.calls;
+            heldValidation = '/getchattoken/';
+            const tick = timers[timers.length - 1][0]();
+            await waitForRequests('/getchattoken/', 1);
+            sdk.OCClient.sessionId = 'rotated';
+            sdk.OCClient.configuration.authCodeNonce = 'rotated-nonce';
+            tokenStatus = status;
+            releaseHeldResponses();
+            await tick;
+            expect(sdk.OCClient.sessionId).toBe('rotated');
+            expect(sdk.OCClient.configuration.authCodeNonce).toBe('rotated-nonce');
+            expect(sdk.refreshTokenTimer).not.toBeNull();
+            heldValidation = '';
+            tokenStatus = 200;
+            await timers[timers.length - 1][0]();
+            expect(lastRequestMatching('/getchattoken/').headers['oc-sessionid']).toBe('rotated');
+            expect(sdk.OCClient.sessionId).toBe('session-new');
         });
 
         it('keeps the restored key for a transcript call after endChat', async () => {

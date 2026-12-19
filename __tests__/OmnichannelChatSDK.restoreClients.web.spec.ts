@@ -2,6 +2,7 @@
  * @jest-environment jsdom
  */
 import { ChatClient } from "@azure/communication-chat";
+import { AzureCommunicationTokenCredential } from "@azure/communication-common";
 import { createACSAdapter } from "@microsoft/botframework-webchat-adapter-azure-communication-chat";
 import createAMSClient from "@microsoft/omnichannel-amsclient";
 import FramedClient, { LoadIframeState } from "@microsoft/omnichannel-amsclient/lib/FramedClient";
@@ -57,6 +58,112 @@ async function startChatA(useParallelLoad = false) {
     await sdk.startChat();
     return sdk;
 }
+
+async function setupAttachmentRestore(parallel: boolean, onJoin: () => Promise<void>) {
+    jest.mocked(ChatClient).mockImplementation(function (this: ChatClient) {
+        this.getChatThreadClient = jest.fn().mockReturnValue({ sendMessage: jest.fn() });
+        this.startRealtimeNotifications = onJoin;
+        return this;
+    });
+    const sdk = new OmnichannelChatSDK({ orgUrl: "https://org.test", orgId: "org", widgetId: "widget" }, { telemetry: { disable: true } });
+    sdk["getChatConfig"] = jest.fn();
+    sdk["isAMSClientAllowed"] = true;
+    await sdk.initialize({ useParallelLoad: parallel });
+    sdk.OCClient.getLWIDetails = jest.fn().mockResolvedValue({ State: "Active" });
+    return sdk;
+}
+
+const savedChat = (id: string) => ({
+    requestId: `request-${id}`, sessionId: `session-${id}`,
+    chatToken: { chatId: `chat-${id}`, token: `token-${id}`, acsEndpoint: "https://a.test" }
+});
+
+async function refreshFirstCredential() {
+    const [credential] = jest.mocked(AzureCommunicationTokenCredential).mock.calls[0];
+    if (typeof credential === "string" || !("tokenRefresher" in credential) || typeof credential.tokenRefresher !== "function") throw new Error("Missing refresher");
+    await credential.tokenRefresher();
+}
+
+it.each([false, true])("protects the replacement from a late initial AMS handshake (load fails: %s)", async fail => {
+    const pending = gate();
+    const uploads: string[][] = [];
+    const initial = attachmentClient(uploads);
+    const replacement = attachmentClient(uploads);
+    jest.mocked(createAMSClient).mockImplementationOnce(async () => {
+        await pending.promise;
+        if (fail) throw new Error("Handshake failed");
+        return initial;
+    }).mockResolvedValueOnce(replacement).mockImplementation(async () => attachmentClient(uploads));
+    const sdk = await setupAttachmentRestore(true, jest.fn().mockRejectedValueOnce(new Error("Join failed")).mockResolvedValue(undefined));
+    const firstLoad = sdk["amsClientLoadPromise"];
+    await expect(sdk.startChat({ liveChatContext: savedChat("A") })).rejects.toMatchObject({ message: "MessagingClientConversationJoinFailure" });
+    let committed = false;
+    const second = sdk.startChat({ liveChatContext: savedChat("B") }).then(() => { committed = true; });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const switchedBeforeHandshake = committed;
+    pending.release();
+    await Promise.allSettled([firstLoad]);
+    await second;
+    await sdk.uploadFileAttachment(new File(["data"], "after.txt"));
+    expect(uploads).toEqual([["chat-B", "token-B"]]);
+    expect(switchedBeforeHandshake).toBe(true);
+    expect(createAMSClient).toHaveBeenCalledTimes(2);
+    expect(sdk.AMSClient).toBe(replacement);
+    expect(initial.dispose).toHaveBeenCalledTimes(fail ? 0 : 1);
+    expect(replacement.dispose).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("uses the latest token when fresh chat awaits initial AMS (renewal fails: %s)", async fail => {
+    const pending = gate();
+    const uploads: string[][] = [];
+    const renewed = `test.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }))}.signature`;
+    jest.mocked(createAMSClient).mockImplementationOnce(async () => { await pending.promise; return attachmentClient(uploads); });
+    const sdk = await setupAttachmentRestore(true, async () => {
+        await refreshFirstCredential();
+        pending.release();
+    });
+    sdk["liveChatConfig"] = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: "true" } };
+    sdk.OCClient.createConversation = jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: "token-A", ACSEndpoint: "https://a.test", RegionGtms: "{}" });
+    sdk.OCClient.renewChatToken = fail ? jest.fn().mockRejectedValue(new Error("Renewal failed"))
+        : jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: renewed });
+    await sdk.startChat();
+    await sdk.uploadFileAttachment(new File(["data"], "fresh.txt"));
+    expect(sdk.OCClient.renewChatToken).toHaveBeenCalledTimes(1);
+    expect(await sdk.getChatToken()).toMatchObject({ token: fail ? "token-A" : renewed });
+    expect(uploads).toEqual([["chat-A", fail ? "token-A" : renewed]]);
+});
+
+it.each(["initial", "catch-up", "failed join"])("retires the failed shared AMS client only on restore commit (%s)", async outcome => {
+    const uploads: string[][] = [];
+    const shared = attachmentClient(uploads);
+    const initialized = gate();
+    const renewed = `test.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }))}.signature`;
+    if (outcome === "catch-up") {
+        jest.mocked(shared.initialize).mockImplementationOnce(async () => { initialized.release(); });
+    }
+    jest.mocked(shared.initialize).mockRejectedValueOnce(new Error("Initialization failed"));
+    jest.mocked(createAMSClient).mockResolvedValueOnce(shared).mockResolvedValueOnce(attachmentClient(uploads));
+    const sdk = await setupAttachmentRestore(false, async () => {
+        if (outcome === "failed join") throw new Error("Join failed");
+        if (outcome === "catch-up") {
+            await initialized.promise;
+            await refreshFirstCredential();
+        }
+    });
+    sdk["liveChatConfig"] = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: "true" } };
+    sdk.OCClient.renewChatToken = jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: renewed });
+    const restore = sdk.startChat({ liveChatContext: savedChat("A") });
+    if (outcome === "failed join") {
+        await expect(restore).rejects.toMatchObject({ message: "MessagingClientConversationJoinFailure" });
+        expect(sdk.AMSClient).toBe(shared);
+        expect(shared.dispose).not.toHaveBeenCalled();
+    } else {
+        await restore;
+        await sdk.uploadFileAttachment(new File(["data"], "retry.txt"));
+        expect(uploads).toEqual([["chat-A", outcome === "catch-up" ? renewed : "token-A"]]);
+        expect(shared.dispose).toHaveBeenCalledTimes(1);
+    }
+});
 
 it.each(["validation", "join", "success"])("keeps the V1 adapter token paired with the in-place IC3 client (%s)", async outcome => {
     const sdk = new OmnichannelChatSDK({ orgUrl: "https://org.test", orgId: "org", widgetId: "widget" }, { telemetry: { disable: true } });
