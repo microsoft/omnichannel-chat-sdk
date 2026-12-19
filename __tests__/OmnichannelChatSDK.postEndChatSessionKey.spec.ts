@@ -281,6 +281,23 @@ describe('Chat session key', () => {
         expect(lastRequestMatching('createemailrequest').headers['oc-sessionid']).toBeUndefined();
     });
 
+    it.each([false, true])('only supplies the ended key for its original request and token (reconnect: %s)', async reconnect => {
+        const chatSDK = await createStartedChatSDK({ chatReconnect: { disable: false } }, reconnect ? 'reconnect-A' : undefined);
+        const ended = contextWithoutSessionId(chatSDK);
+        await chatSDK.endChat();
+        for (const liveChatContext of [
+            { ...ended, requestId: 'request-other' },
+            { ...ended, chatToken: { ...ended.chatToken, token: 'token-other' } },
+            ended
+        ]) {
+            await chatSDK.getLiveChatTranscript({ liveChatContext });
+            await chatSDK.emailLiveChatTranscript({ emailAddress: 'a@b.test', attachmentMessage: 'msg' }, { liveChatContext });
+        }
+        for (const api of ['getchattranscripts', 'createemailrequest']) {
+            expect(requestsMatching(api).map(r => r.headers['oc-sessionid'])).toEqual([undefined, undefined, 'session-A']);
+        }
+    });
+
     it('clears the ended chat session key when the next chat starts', async () => {
         const chatSDK = await createStartedChatSDK();
         const chatAContext = contextWithoutSessionId(chatSDK);

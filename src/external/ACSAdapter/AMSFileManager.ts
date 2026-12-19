@@ -1,4 +1,5 @@
 import type { AmsClient } from "../../types/config";
+import AttachmentOperations from "../../utils/AttachmentOperations";
 import { ChatSDKError, ChatSDKErrorName } from "../../core/ChatSDKError";
 import { ACSAdapterLogger } from "../../utils/loggers";
 import AMSFileScanner from "./AMSFileScanner";
@@ -67,7 +68,7 @@ class AMSFileManager {
     private omnichannelChatToken: OmnichannelChatToken | null;
     public fileScanner: any; // eslint-disable-line @typescript-eslint/no-explicit-any
 
-    public constructor(amsClient: AmsClient, logger: ACSAdapterLogger | null = null, options: any = {}, private readonly loadClient?: () => Promise<AmsClient>) {  // eslint-disable-line @typescript-eslint/no-explicit-any
+    public constructor(amsClient: AmsClient, logger: ACSAdapterLogger | null = null, options: any = {}, private readonly loadClient?: () => Promise<AmsClient>, private readonly operations = new AttachmentOperations()) {  // eslint-disable-line @typescript-eslint/no-explicit-any
         this.logger = logger;
         this.amsClient = amsClient;
         this.options = options;
@@ -75,7 +76,7 @@ class AMSFileManager {
 
         if (this.options.fileScan?.disabled === false) {
             const options = {...this.options.fileScan};
-            this.fileScanner = new AMSFileScanner(this.amsClient, options);
+            this.fileScanner = new AMSFileScanner(this.amsClient, options, this.operations);
         }
     }
 
@@ -90,11 +91,11 @@ class AMSFileManager {
     }
 
     public async uploadFiles(files: IFileUploadRequest[]): Promise<IUploadedFile[]> {
-        return Promise.all(files.map(async (file: IFileUploadRequest) => this.uploadFileToAMS(file))) as Promise<IUploadedFile[]>;
+        return Promise.all(files.map(file => this.operations.run(() => this.uploadFileToAMS(file)))) as Promise<IUploadedFile[]>;
     }
 
     public async downloadFiles(files: IUploadedFile[]): Promise<File[]> {
-        return Promise.all(files.map(async (file: IUploadedFile) => this.downloadFileFromAMS(file))) as Promise<File[]>;
+        return Promise.all(files.map(file => this.operations.run(() => this.downloadFileFromAMS(file)))) as Promise<File[]>;
     }
 
     public async updatePermissions(): Promise<void> {

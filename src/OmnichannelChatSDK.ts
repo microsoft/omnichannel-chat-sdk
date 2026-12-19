@@ -23,6 +23,7 @@ import validateSDKConfig, { defaultChatSDKConfig } from "./validators/SDKConfigV
 import ACSParticipantDisplayName from "./core/messaging/ACSParticipantDisplayName";
 import ACSRegisterOnNewMessageOptionalParams from "./core/messaging/ACSRegisterOnNewMessageOptionalParams";
 import { AMSClientLoadStates } from "./utils/AMSClientLoadStates";
+import AttachmentOperations from "./utils/AttachmentOperations";
 import AMSFileManager, { AMSViewScanStatus } from "./external/ACSAdapter/AMSFileManager";
 import AriaTelemetry from "./telemetry/AriaTelemetry";
 import AuthSettings from "./core/AuthSettings";
@@ -194,7 +195,8 @@ class OmnichannelChatSDK {
     private isChatReconnect = false;
     private reconnectId: null | string = null;
     // Session key of the most recently ended chat. MRT validates it on transcript calls made after endChat.
-    private endedChatSessionKey: { chatId: string; sessionId: string } | null = null;
+    private endedChatSessionKey: { chatId: string; requestId: string; token: string; sessionId: string } | null = null;
+    private attachmentOperations = new AttachmentOperations();
     private refreshTokenTimer: NodeJS.Timeout | string | number | null = null;
     private AMSClientLoadCurrentState: AMSClientLoadStates = AMSClientLoadStates.NOT_LOADED;
     private amsClientLoadPromise: Promise<void> | null = null;
@@ -367,8 +369,10 @@ class OmnichannelChatSDK {
             return null;
         }
         if (this.AMSClientLoadCurrentState !== AMSClientLoadStates.LOADED) {
+            const generation = this.chatSessionGeneration;
             try {
                 await this.loadAmsClient();
+                if (generation !== this.chatSessionGeneration) return null;
             } catch (error) {
                 // The loader records the failure. Attachment callers report their own operation-specific errors.
                 if (error instanceof ChatSDKError && error.message === ChatSDKErrorName.MessagingClientCreationFailure) {
@@ -1003,6 +1007,19 @@ class OmnichannelChatSDK {
         return this.joinChat(optionalParams, restore);
     }
 
+    private commitRestoreIdentity(restore: ChatRestore): void {
+        this.chatSessionGeneration++;
+        this.pendingAgentEndCheck = null;
+        this.deferredAgentEndSession = null;
+        this.chatToken = restore.chatToken;
+        this.requestId = restore.requestId;
+        this.reconnectId = restore.reconnectId || null;
+        this.sessionId = restore.sessionId || null;
+        this.OCClient.sessionId = this.sessionId;
+        this.endedChatSessionKey = null;
+        restore.state = "committed";
+    }
+
     private async joinChat(optionalParams: StartChatOptionalParams, restore?: ChatRestore): Promise<void> {
         const chatToken = restore?.chatToken ?? this.chatToken;
         const requestId = restore?.requestId ?? this.requestId;
@@ -1044,6 +1061,8 @@ class OmnichannelChatSDK {
                     exceptionThrowers.throwMessagingClientConversationJoinFailure(error, this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
                 }
             } else {
+                // V1 changes the shared IC3 client in place. Its previous conversation survives a failed join.
+                if (restore) this.commitRestoreIdentity(restore);
                 try {
                     await this.IC3Client.initialize({
                         token: chatToken.token,
@@ -1100,7 +1119,7 @@ class OmnichannelChatSDK {
             }
         } catch (error) {
             if (restore) {
-                restore.state = "failed";
+                if (restore.state === "pending") restore.state = "failed";
                 const unused = await attachments;
                 if (switchingChat && unused && "dispose" in unused) unused.dispose();
             } else {
@@ -1112,18 +1131,11 @@ class OmnichannelChatSDK {
         // startChat and endChat share a lock. Publish the joined session without an intervening await.
         const previousConversation = this.conversation;
         const previousAttachment = this.AMSClient;
-        if (restore) {
-            this.chatSessionGeneration++;
-            this.pendingAgentEndCheck = null;
-            this.deferredAgentEndSession = null;
-            this.chatToken = restore.chatToken;
-            this.requestId = restore.requestId;
-            this.reconnectId = restore.reconnectId || null;
-            this.sessionId = restore.sessionId || null;
-            this.OCClient.sessionId = this.sessionId;
-            this.endedChatSessionKey = null;
-            restore.state = "committed";
-            if (this.liveChatVersion === LiveChatVersion.V2 && this.isAMSClientAllowed) {
+        const previousOperations = this.attachmentOperations;
+        if (restore && this.liveChatVersion === LiveChatVersion.V2) {
+            this.commitRestoreIdentity(restore);
+            if (this.isAMSClientAllowed) {
+                if (switchingChat) this.attachmentOperations = new AttachmentOperations();
                 this.amsClientLoadPromise = null;
                 this.AMSClient = attachmentClient;
                 this.AMSClientLoadCurrentState = attachmentClient ? AMSClientLoadStates.LOADED : AMSClientLoadStates.ERROR;
@@ -1141,7 +1153,7 @@ class OmnichannelChatSDK {
         this.scenarioMarker.completeScenario(TelemetryEvent.StartChat, telemetryData);
         if (switchingChat) {
             await previousConversation?.disconnect();
-            if (previousAttachment && previousAttachment !== this.AMSClient && "dispose" in previousAttachment) previousAttachment.dispose();
+            if (previousOperations !== this.attachmentOperations) previousOperations.retire(previousAttachment);
         }
         if (this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) {
             if (this.refreshTokenTimer !== null) clearInterval(this.refreshTokenTimer);
@@ -1317,7 +1329,7 @@ class OmnichannelChatSDK {
                 this.isEndingChat = false;
                 this.deliverDeferredAgentEndSession();
             } else {
-                this.releaseEndedChat();
+                this.releaseEndedChat(requestIdBeforeClose);
             }
         }
     }
@@ -1327,12 +1339,12 @@ class OmnichannelChatSDK {
      * kept for a retry (AuthenticationExpired or ConversationClosureRetryable), so resources are freed even if
      * closeChat or survey waiting throws.
      */
-    private releaseEndedChat(): void {
+    private releaseEndedChat(requestId = this.requestId): void {
         const endedChatId = this.chatToken.chatId as string | undefined;
         const endedSessionId = this.OCClient.sessionId || this.sessionId;
         // Keep the previous chat's key when this call had no chat to end (for example a second endChat).
-        if (endedChatId && endedSessionId) {
-            this.endedChatSessionKey = { chatId: endedChatId, sessionId: endedSessionId };
+        if (endedChatId && endedSessionId && this.chatToken.token) {
+            this.endedChatSessionKey = { chatId: endedChatId, requestId, token: this.chatToken.token, sessionId: endedSessionId };
         }
 
         this.chatSessionGeneration++;
@@ -2998,7 +3010,10 @@ class OmnichannelChatSDK {
     }
 
     public async uploadFileAttachment(fileInfo: IFileInfo | File): Promise<UploadFileAttachmentResponse> {
+        return this.attachmentOperations.run(() => this.uploadAttachment(fileInfo));
+    }
 
+    private async uploadAttachment(fileInfo: IFileInfo | File): Promise<UploadFileAttachmentResponse> {
         this.scenarioMarker.startScenario(TelemetryEvent.UploadFileAttachment, {
             RequestId: this.requestId,
             ChatId: this.chatToken.chatId as string
@@ -3129,7 +3144,10 @@ class OmnichannelChatSDK {
     }
 
     public async downloadFileAttachment(fileMetadata: FileMetadata | IFileMetadata, options: DownloadFileAttachmentOptions = {}): Promise<Blob> {
+        return this.attachmentOperations.run(() => this.downloadAttachment(fileMetadata, options));
+    }
 
+    private async downloadAttachment(fileMetadata: FileMetadata | IFileMetadata, options: DownloadFileAttachmentOptions): Promise<Blob> {
         const scenarioMarker = this.scenarioMarker.createScope();
         scenarioMarker.startScenario(TelemetryEvent.DownloadFileAttachment, {
             RequestId: this.requestId,
@@ -3333,8 +3351,9 @@ class OmnichannelChatSDK {
         const requestId = context ? context.requestId : this.requestId;
         const { chatId, token } = context ? context.chatToken : this.chatToken;
         let requestSessionKey = context?.sessionId || null;
-        if (!requestSessionKey && chatId && this.endedChatSessionKey?.chatId === chatId) {
-            requestSessionKey = this.endedChatSessionKey.sessionId;
+        const ended = this.endedChatSessionKey;
+        if (!requestSessionKey && chatId && ended?.chatId === chatId && ended.requestId === requestId && ended.token === token) {
+            requestSessionKey = ended.sessionId;
         } else if (!requestSessionKey && chatId && this.chatToken.chatId === chatId && requestId === this.requestId && token === this.chatToken.token) {
             requestSessionKey = this.OCClient?.sessionId || null;
         }
@@ -3382,7 +3401,7 @@ class OmnichannelChatSDK {
                 if (!this.isCurrentAttachmentSession(chatId, generation)) return null;
                 const client = await this.getAMSClient();
                 return this.isCurrentAttachmentSession(chatId, generation) ? client : null;
-            });
+            }, this.attachmentOperations);
             return createACSAdapter(optionalParams, this.chatSDKConfig, this.liveChatVersion, ChatAdapterProtocols.ACS, this.telemetry as typeof AriaTelemetry, this.scenarioMarker, this.omnichannelConfig, this.chatToken, fileManager, this.ACSClient?.getChatClient() as ChatClient, this.acsAdapterLogger as ACSAdapterLogger);
 
         } else if (protocol === ChatAdapterProtocols.IC3 || this.liveChatVersion === LiveChatVersion.V1) {
