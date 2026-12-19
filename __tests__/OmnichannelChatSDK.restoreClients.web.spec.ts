@@ -10,6 +10,7 @@ import PostMessageEventName from "@microsoft/omnichannel-amsclient/lib/PostMessa
 import PostMessageEventStatus from "@microsoft/omnichannel-amsclient/lib/PostMessageEventStatus";
 import PostMessageEventType from "@microsoft/omnichannel-amsclient/lib/PostMessageEventType";
 import OmnichannelChatSDK from "../src/OmnichannelChatSDK";
+import OCSDK from "@microsoft/ocsdk/lib/SDK";
 import LiveChatVersion from "../src/core/LiveChatVersion";
 import WebUtils from "../src/utils/WebUtils";
 import platform from "../src/utils/platform";
@@ -124,11 +125,11 @@ it.each([false, true])("uses the latest token when fresh chat awaits initial AMS
     });
     sdk["liveChatConfig"] = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: "true" } };
     sdk.OCClient.createConversation = jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: "token-A", ACSEndpoint: "https://a.test", RegionGtms: "{}" });
-    sdk.OCClient.renewChatToken = fail ? jest.fn().mockRejectedValue(new Error("Renewal failed"))
-        : jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: renewed });
+    const renew = jest.spyOn(OCSDK.prototype, "renewChatToken").mockImplementation(fail ? jest.fn().mockRejectedValue(new Error("Renewal failed"))
+        : jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: renewed }));
     await sdk.startChat();
     await sdk.uploadFileAttachment(new File(["data"], "fresh.txt"));
-    expect(sdk.OCClient.renewChatToken).toHaveBeenCalledTimes(1);
+    expect(renew).toHaveBeenCalledTimes(1);
     expect(await sdk.getChatToken()).toMatchObject({ token: fail ? "token-A" : renewed });
     expect(uploads).toEqual([["chat-A", fail ? "token-A" : renewed]]);
 });
@@ -151,7 +152,7 @@ it.each(["initial", "catch-up", "failed join"])("retires the failed shared AMS c
         }
     });
     sdk["liveChatConfig"] = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: "true" } };
-    sdk.OCClient.renewChatToken = jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: renewed });
+    jest.spyOn(OCSDK.prototype, "renewChatToken").mockImplementation(jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: renewed }));
     const restore = sdk.startChat({ liveChatContext: savedChat("A") });
     if (outcome === "failed join") {
         await expect(restore).rejects.toMatchObject({ message: "MessagingClientConversationJoinFailure" });

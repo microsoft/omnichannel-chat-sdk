@@ -63,6 +63,7 @@ describe('Chat session key', () => {
                 responseHeaders['oc-sessionid'] = `session-${suffix}`;
             } else if (config.url.includes('getliveworkitemdetails')) {
                 status = detailsStatus;
+                if (headers.authenticatedusertoken) responseHeaders.authcodenonce = `validated-${headers['oc-sessionid']}`;
                 data = { State: 'Active', ConversationId: 'conversation-id' };
             } else if (config.url.includes('/getchattoken/')) {
                 status = tokenStatus;
@@ -71,6 +72,7 @@ describe('Chat session key', () => {
                 data = tokenBodyless ? '' : { ChatId: 'chat-A', Token: 'token-refreshed', RegionGtms: '{}' };
             } else if (config.url.includes('renewchattoken')) {
                 status = renewalStatus;
+                if (headers.authenticatedusertoken) responseHeaders.authcodenonce = `renewed-${headers['oc-sessionid']}`;
                 data = { ChatId: 'chat-A', Token: headers['oc-sessionid'] === 'session-new' ? nextToken : renewedToken };
             } else if (config.url.includes('validateauthchatmaprecord')) {
                 status = 403;
@@ -631,6 +633,47 @@ describe('Chat session key', () => {
         const transcript = lastRequestMatching('getchattranscripts/chat-a/');
         expect(transcript.url).toContain(`/chat-A/${chatSDK.requestId}`);
         expect(transcript.headers).toMatchObject({ authorization: 'token-A', 'oc-sessionid': 'session-A' });
+    });
+
+    it.each([true, false])('keeps a validated nonce when the old renewal finishes (during join: %s)', async duringJoin => {
+        const sdk = await createStartedChatSDK({ getAuthToken: async () => 'auth' });
+        sdk.authenticatedUserToken = 'auth';
+        sdk.liveChatConfig = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: 'true' } };
+        const saved = await sdk.getCurrentLiveChatContext();
+        await sdk.startChat({ liveChatContext: saved });
+        heldValidation = 'renewchattoken';
+        const old = sdk.ACSClient.initialize.mock.calls[1][0].tokenRefresher();
+        await waitForRequests('renewchattoken', 1);
+        if (duringJoin) sdk.ACSClient.joinConversation.mockImplementationOnce(async () => {
+            releaseHeldResponses();
+            await old;
+        });
+        await sdk.startChat({ liveChatContext: { ...saved, sessionId: 'session-new' } });
+        heldValidation = '';
+        releaseHeldResponses();
+        await old;
+        await sdk.ACSClient.initialize.mock.calls[2][0].tokenRefresher();
+        expect(requestsMatching('renewchattoken').map(r => r.headers.authcodenonce)).toEqual(['validated-session-A', 'validated-session-new']);
+        await sdk.getConversationDetails();
+        expect(lastRequestMatching('getliveworkitemdetails').headers.authcodenonce).toBe('renewed-session-new');
+    });
+
+    it.each([true, false])('publishes a signaling nonce only on commit (failed join: %s)', async fail => {
+        const sdk = await createStartedChatSDK({ getAuthToken: async () => 'auth' });
+        sdk.authenticatedUserToken = 'auth';
+        sdk.liveChatConfig = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: 'true' } };
+        let duringJoin;
+        sdk.ACSClient.joinConversation.mockImplementationOnce(async () => {
+            await sdk.ACSClient.initialize.mock.calls[1][0].tokenRefresher();
+            duringJoin = sdk.OCClient.configuration.authCodeNonce;
+            if (fail) throw new Error('Join failed');
+        });
+        const restore = sdk.startChat({ liveChatContext: { ...contextWithoutSessionId(sdk), sessionId: 'session-new' } });
+        if (fail) await expect(restore).rejects.toMatchObject({ message: 'MessagingClientConversationJoinFailure' });
+        else await restore;
+        expect(duringJoin).toBe('validated-session-new');
+        await sdk.getConversationDetails();
+        expect(lastRequestMatching('getliveworkitemdetails').headers.authcodenonce).toBe(fail ? 'validated-session-new' : 'renewed-session-new');
     });
 
     it.each([true, false])('ignores a late renewal from the previous instance of the same saved chat (end first: %s)', async (endFirst) => {

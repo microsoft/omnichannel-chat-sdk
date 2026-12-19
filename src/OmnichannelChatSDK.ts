@@ -142,6 +142,7 @@ interface LiveWorkItemDetailsResponse {
 interface ChatRestore extends LiveChatContext {
     state: "pending" | "committed" | "failed";
     stoppedReason?: ChatTokenRenewalStopReason;
+    renewalNonce?: { previous: string; next: string };
 }
 
 class OmnichannelChatSDK {
@@ -1026,6 +1027,9 @@ class OmnichannelChatSDK {
         this.reconnectId = restore.reconnectId || null;
         this.sessionId = restore.sessionId || null;
         this.OCClient.sessionId = this.sessionId;
+        if (restore.renewalNonce && this.ocConfiguration.authCodeNonce === restore.renewalNonce.previous) {
+            this.ocConfiguration.authCodeNonce = restore.renewalNonce.next;
+        }
         this.endedChatSessionKey = null;
         restore.state = "committed";
     }
@@ -1180,6 +1184,30 @@ class OmnichannelChatSDK {
         }
     }
 
+    // OCSDK writes response headers before the caller can verify ownership, even on a bodyless response.
+    private createTokenClient(sessionId: string | undefined, restore?: ChatRestore) {
+        const shared: OCSDK = this.OCClient;
+        const pending = restore?.state === "pending" ? restore.renewalNonce : undefined;
+        const previous = pending?.previous ?? this.ocConfiguration.authCodeNonce;
+        const configuration = {
+            ...this.ocConfiguration,
+            ocUserAgent: shared.ocUserAgent,
+            authCodeNonce: pending?.next ?? previous
+        };
+        const client = OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, configuration, this.ocSdkLogger as OCSDKLogger) as OCSDK;
+        client.liveChatVersion = shared.liveChatVersion;
+        client.sessionId = sessionId;
+        const commitNonce = () => {
+            if (shared !== this.OCClient || this.ocConfiguration.authCodeNonce !== previous) return;
+            if (restore?.state === "pending") {
+                restore.renewalNonce = { previous, next: configuration.authCodeNonce };
+            } else {
+                this.ocConfiguration.authCodeNonce = configuration.authCodeNonce;
+            }
+        };
+        return { client, commitNonce };
+    }
+
     private startPersistentTokenRefresh(): void {
         if (this.refreshTokenTimer !== null) clearInterval(this.refreshTokenTimer);
         const generation = this.chatSessionGeneration;
@@ -1197,27 +1225,22 @@ class OmnichannelChatSDK {
             marker.startScenario(TelemetryEvent.GetChatToken, telemetry);
             try {
                 await this.ensureFreshAuthToken("GetChatToken");
-                // OCSDK writes response headers even when its promise never settles. Isolate those
-                // writes and serialize only dispatch and publication, never the network wait.
+                // Serialize only dispatch and publication, never the network wait.
                 const request = await this.executeWithLock(async () => {
                     if (!ownsRequest()) return;
-                    const configuration = { ...this.ocConfiguration, ocUserAgent: shared.ocUserAgent };
-                    const client = OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, configuration, this.ocSdkLogger as OCSDKLogger) as OCSDK;
-                    client.liveChatVersion = shared.liveChatVersion;
-                    client.sessionId = key;
-                    const nonce = configuration.authCodeNonce;
+                    const { client, commitNonce } = this.createTokenClient(key);
                     const response = client.getChatToken(this.requestId, this.getChatTokenParams());
-                    return { client, configuration, nonce, response };
+                    return { client, commitNonce, response };
                 });
                 if (request) {
                     const result = await request.response;
                     await this.executeWithLock(async () => {
                         if (!ownsRequest()) return;
-                        const { client, configuration, nonce } = request;
+                        const { client, commitNonce } = request;
                         this.setChatToken(result);
                         shared.sessionId = client.sessionId;
                         this.sessionId = client.sessionId || null;
-                        if (this.ocConfiguration.authCodeNonce === nonce) this.ocConfiguration.authCodeNonce = configuration.authCodeNonce;
+                        commitNonce();
                         void this.updateChatToken(this.chatToken.token as string, this.chatToken.regionGTMS);
                     });
                 }
@@ -1841,12 +1864,15 @@ class OmnichannelChatSDK {
                 ChatId: chatId
             };
 
+            // A timed-out attempt can still finish. Only the response accepted by the refresher owns its nonce.
+            const nonceUpdates = new WeakMap<RenewedChatToken, () => void>();
             return createChatTokenRefresher({
                 initialToken,
                 chatId,
                 isChatActive,
                 renewChatToken: async () => {
-                    const sessionKey = restore?.state === "pending" ? restore.sessionId || null : this.OCClient.sessionId;
+                    const sessionKey = restore?.state === "pending" ? restore.sessionId || undefined : this.OCClient.sessionId;
+                    const { client, commitNonce } = this.createTokenClient(sessionKey, restore);
                     const renewChatTokenOptionalParams: { authenticatedUserToken?: string } = {};
                     const authenticatedUserToken = await this.getAuthenticatedUserTokenForChatTokenRenewal();
                     if (authenticatedUserToken) {
@@ -1854,14 +1880,16 @@ class OmnichannelChatSDK {
                     }
 
                     if (!isChatActive()) throw new Error("ChatNotActive");
-                    return this.withRequestSessionKey<RenewedChatToken>(sessionKey, () =>
-                        this.OCClient.renewChatToken(renewalId, renewChatTokenOptionalParams));
+                    const renewed = await client.renewChatToken(renewalId, renewChatTokenOptionalParams);
+                    nonceUpdates.set(renewed, commitNonce);
+                    return renewed;
                 },
                 isNonRetriableStatus: (statusCode: number) => (this.authenticatedUserToken ? authenticatedNonRetriableStatusCodes : defaultNonRetriableStatusCodes).includes(statusCode),
                 maxConsecutiveFailures: this.chatSDKConfig?.chatTokenRenewal?.maxConsecutiveFailures,
                 maxRetryCooldownInMs: this.chatSDKConfig?.chatTokenRenewal?.maxRetryCooldownInMs,
                 maxConsecutiveAuthFailures: this.chatSDKConfig?.chatTokenRenewal?.maxConsecutiveAuthFailures,
                 onRenewed: (renewed: RenewedChatToken) => {
+                    nonceUpdates.get(renewed)?.();
                     const pending = restore?.state === "pending" ? restore : undefined;
                     const token = pending ? pending.chatToken : this.chatToken;
                     const updated = {

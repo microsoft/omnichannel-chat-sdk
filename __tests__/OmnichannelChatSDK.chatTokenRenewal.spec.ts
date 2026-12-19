@@ -9,6 +9,7 @@ import TelemetryEvent from "../src/telemetry/TelemetryEvent";
 import { AzureCommunicationTokenCredential } from "@azure/communication-common";
 import { ChatTokenUnauthorizedRecoveryCredential } from "../src/utils/chatTokenUnauthorizedRecovery";
 import FramedlessClient from "@microsoft/omnichannel-amsclient/lib/FramedlessClient";
+import OCSDK from "@microsoft/ocsdk/lib/SDK";
 
 describe('Omnichannel Chat SDK, chat token renewal', () => {
     AWTLogManager.initialize = jest.fn();
@@ -38,6 +39,8 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
         }
     });
 
+    afterEach(() => jest.restoreAllMocks());
+
     const startChat = async (options: { chatSDKConfig?: any, renewalEnabled?: any, renewChatToken?: any, authenticatedUserToken?: string, reconnectId?: string, initialToken?: string } = {}) => {
         const chatSDK = new OmnichannelChatSDK(omnichannelConfig, {
             useCreateConversation: {
@@ -56,8 +59,10 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
             }
         };
 
-        if ('renewChatToken' in options) {
-            chatSDK.OCClient.renewChatToken = options.renewChatToken;
+        if (options.renewChatToken) {
+            jest.spyOn(OCSDK.prototype, 'renewChatToken').mockImplementation(options.renewChatToken);
+        } else if ('renewChatToken' in options) {
+            chatSDK.OCClient.renewChatToken = undefined;
         }
 
         if (options.authenticatedUserToken) {
