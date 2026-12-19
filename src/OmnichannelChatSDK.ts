@@ -23,6 +23,7 @@ import validateSDKConfig, { defaultChatSDKConfig } from "./validators/SDKConfigV
 import ACSParticipantDisplayName from "./core/messaging/ACSParticipantDisplayName";
 import ACSRegisterOnNewMessageOptionalParams from "./core/messaging/ACSRegisterOnNewMessageOptionalParams";
 import { AMSClientLoadStates } from "./utils/AMSClientLoadStates";
+import AttachmentOperations from "./utils/AttachmentOperations";
 import AMSFileManager, { AMSViewScanStatus } from "./external/ACSAdapter/AMSFileManager";
 import AriaTelemetry from "./telemetry/AriaTelemetry";
 import AuthSettings from "./core/AuthSettings";
@@ -68,6 +69,7 @@ import IGetQueueAvailabilityOptionalParams from "@microsoft/ocsdk/lib/Interfaces
 import IInitializationInfo from "@microsoft/omnichannel-ic3core/lib/model/IInitializationInfo";
 import IMessage from "@microsoft/omnichannel-ic3core/lib/model/IMessage";
 import IOmnichannelConfiguration from "@microsoft/ocsdk/lib/Interfaces/IOmnichannelConfiguration";
+import type OCSDK from "@microsoft/ocsdk/lib/SDK";
 import IRawMessage from "@microsoft/omnichannel-ic3core/lib/model/IRawMessage";
 import IRawThread from "@microsoft/omnichannel-ic3core/lib/interfaces/IRawThread";
 import IReconnectableChatsParams from "@microsoft/ocsdk/lib/Interfaces/IReconnectableChatsParams";
@@ -129,6 +131,20 @@ const maxPendingAgentEndReconcileAttempts = 3;
 const dinersMaskingPattern = '(?<![Rr][Ee][Ff])(?<![Pp][Oo][Ll][Ii][Cc][Yy])(?<![Cc][Aa][Ss][Ee])(?<![Ii][Nn][Vv][Oo][Ii][Cc][Ee])(?<![Oo][Rr][Dd][Ee][Rr])(?<![Tt][Ii][Cc][Kk][Ee][Tt])\\d(?=\\d{0,9}(?<=\\b3(?:0[0-5]|6|8|9)\\d{0,9})\\d{4}\\b)';
 const phoneMaskingPattern = '\\b(?<!\\+)(?<!\\+\\d\\s)(?<!\\+\\d{2}\\s)(?<!\\+\\d{3}\\s)(?<!\\(0\\)\\s)[1-9]\\d{2}(?:[-\\s.]?\\d{3}){2}\\b';
 
+interface LiveWorkItemDetailsResponse {
+    State: LiveWorkItemState;
+    ConversationId: string;
+    AgentAcceptedOn?: string;
+    CanRenderPostChat?: string;
+    ParticipantType?: string;
+}
+
+interface ChatRestore extends LiveChatContext {
+    state: "pending" | "committed" | "failed";
+    stoppedReason?: ChatTokenRenewalStopReason;
+    renewalNonce?: { previous: string; next: string };
+}
+
 class OmnichannelChatSDK {
     private debug: boolean;
     public runtimeId: string;
@@ -182,8 +198,10 @@ class OmnichannelChatSDK {
     private isChatReconnect = false;
     private reconnectId: null | string = null;
     // Session key of the most recently ended chat. MRT validates it on transcript calls made after endChat.
-    private endedChatSessionKey: { chatId: string; sessionId: string } | null = null;
+    private endedChatSessionKey: { chatId: string; requestId: string; token: string; sessionId: string } | null = null;
+    private attachmentOperations = new AttachmentOperations();
     private refreshTokenTimer: NodeJS.Timeout | string | number | null = null;
+    private ocConfiguration!: ISDKConfiguration;
     private AMSClientLoadCurrentState: AMSClientLoadStates = AMSClientLoadStates.NOT_LOADED;
     private amsClientLoadPromise: Promise<void> | null = null;
     private isMaskingDisabled = false;
@@ -197,7 +215,7 @@ class OmnichannelChatSDK {
     private regexCompiledForDataMasking: RegExp[] = [];
     private maskingRegexFilters = new Map<RegExp, (content: string, match: RegExpExecArray) => boolean>();
     private isEndingChat = false;
-    // Incremented each time a chat session is released, so async work started for an earlier session can detect it.
+    // A release or successful restore invalidates work from the previous session, even when IDs match.
     private chatSessionGeneration = 0;
 
     constructor(omnichannelConfig: OmnichannelConfig, chatSDKConfig: ChatSDKConfig = defaultChatSDKConfig) {
@@ -355,8 +373,10 @@ class OmnichannelChatSDK {
             return null;
         }
         if (this.AMSClientLoadCurrentState !== AMSClientLoadStates.LOADED) {
+            const generation = this.chatSessionGeneration;
             try {
                 await this.loadAmsClient();
+                if (generation !== this.chatSessionGeneration) return null;
             } catch (error) {
                 // The loader records the failure. Attachment callers report their own operation-specific errors.
                 if (error instanceof ChatSDKError && error.message === ChatSDKErrorName.MessagingClientCreationFailure) {
@@ -428,10 +448,23 @@ class OmnichannelChatSDK {
         return !this.isEndingChat && generation === this.chatSessionGeneration && chatId === this.chatToken.chatId;
     }
 
+    private createConfiguredAMSClient() {
+        const framedMode = shouldUseFramedMode(this.chatSDKConfig?.internalConfig?.disableAMSWhitelistedUrls !== false);
+        const regional = this.chatSDKConfig?.internalConfig?.disableAMSRegionBasedUrl !== true;
+        return createAMSClient({
+            framedMode,
+            multiClient: true,
+            debug: this.detailedDebugEnabled ? this.debugAMS : this.debug,
+            logger: this.amsClientLogger as PluggableLogger,
+            baseUrl: framedMode && regional ? retrieveRegionBasedUrl(this.widgetSnippetBaseUrl) : ''
+        });
+    }
+
     private async createAttachmentClient(sequentialMarker?: ScenarioMarker): Promise<void> {
         // Sequential initialization already owns the InitializeChatSDK scenario.
         const scenario = sequentialMarker ? TelemetryEvent.InitializeChatSDK : TelemetryEvent.InitializeMessagingClient;
         const generation = this.chatSessionGeneration;
+        const owner = this.attachmentOperations;
         const { chatId } = this.chatToken;
         const retry = this.AMSClientLoadCurrentState === AMSClientLoadStates.ERROR;
         const recoveringForChat = retry && !!chatId;
@@ -445,23 +478,14 @@ class OmnichannelChatSDK {
                     const isCurrentChat = () => this.isCurrentAttachmentSession(chatId, generation);
                     this.AMSClientLoadCurrentState = recoveringForChat ? AMSClientLoadStates.RECOVERING : AMSClientLoadStates.LOADING;
                     this.debug && console.time("ams_creation");
-                    const disableAMSWhitelistedUrls = this.chatSDKConfig?.internalConfig?.disableAMSWhitelistedUrls !== false;
-                    const disableAMSRegionBasedUrl = this.chatSDKConfig?.internalConfig?.disableAMSRegionBasedUrl === true;
-                    const framedMode = shouldUseFramedMode(disableAMSWhitelistedUrls);
-                    client = await createAMSClient({
-                        framedMode,
-                        multiClient: true,
-                        debug: (this.detailedDebugEnabled ? this.debugAMS : this.debug),
-                        logger: this.amsClientLogger as PluggableLogger,
-                        baseUrl: framedMode && !disableAMSRegionBasedUrl ? retrieveRegionBasedUrl(this.widgetSnippetBaseUrl) : ''
-                    });
+                    client = await this.createConfiguredAMSClient();
                     // Renewal only updates LOADED clients. Catch up before publishing this one.
                     let initializedToken: string | undefined;
                     while (recoveringForChat && isCurrentChat() && this.chatToken.token && this.chatToken.token !== initializedToken) {
                         initializedToken = this.chatToken.token;
                         await client.initialize({ chatToken: this.chatToken as OmnichannelChatToken });
                     }
-                    if (recoveringForChat && !isCurrentChat()) {
+                    if (owner !== this.attachmentOperations || (recoveringForChat && !isCurrentChat())) {
                         throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
                     }
                     this.AMSClient = client;
@@ -473,11 +497,17 @@ class OmnichannelChatSDK {
             if (!sequentialMarker) marker.completeScenario(scenario);
         } catch (e) {
             if (client && "dispose" in client) client.dispose();
-            if (!recoveringForChat || generation === this.chatSessionGeneration) {
+            if (owner === this.attachmentOperations && (!recoveringForChat || generation === this.chatSessionGeneration)) {
                 this.AMSClientLoadCurrentState = AMSClientLoadStates.ERROR;
             }
             exceptionThrowers.throwMessagingClientCreationFailure(e, marker, scenario);
         }
+    }
+
+    private createOCClient(useCoreServices: boolean) {
+        // OCSDK updates the supplied configuration with defaults and the latest authentication nonce.
+        this.ocConfiguration = createOcSDKConfiguration(useCoreServices, this.chatSDKConfig?.ocUserAgent) as ISDKConfiguration;
+        return OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, this.ocConfiguration, this.ocSdkLogger as OCSDKLogger);
     }
 
     private async parallelInitialization(optionalParams: InitializeOptionalParams = {}) {
@@ -525,7 +555,7 @@ class OmnichannelChatSDK {
         const useCoreServices = isCoreServicesOrgUrl(this.omnichannelConfig.orgUrl);
         try {
             this.OCSDKProvider = OCSDKProvider;
-            this.OCClient = await OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, createOcSDKConfiguration(useCoreServices, this.chatSDKConfig?.ocUserAgent) as ISDKConfiguration, this.ocSdkLogger as OCSDKLogger);
+            this.OCClient = await this.createOCClient(useCoreServices);
         } catch (e) {
             exceptionThrowers.throwOmnichannelClientInitializationFailure(e, marker, TelemetryEvent.InitializeChatSDK);
         }
@@ -587,7 +617,7 @@ class OmnichannelChatSDK {
 
         try {
             this.OCSDKProvider = OCSDKProvider;
-            this.OCClient = OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, createOcSDKConfiguration(useCoreServices, this.chatSDKConfig?.ocUserAgent) as ISDKConfiguration, this.ocSdkLogger as OCSDKLogger);
+            this.OCClient = this.createOCClient(useCoreServices);
         } catch (e) {
             exceptionThrowers.throwOmnichannelClientInitializationFailure(e, this.scenarioMarker, TelemetryEvent.InitializeLoadChatConfig);
         }
@@ -748,7 +778,6 @@ class OmnichannelChatSDK {
 
     private async internalStartChat(optionalParams: StartChatOptionalParams = {}): Promise<void> {
         this.isEndingChat = false;
-        this.endedChatSessionKey = null;
 
         this.scenarioMarker.startScenario(TelemetryEvent.StartChat, {
             RequestId: this.requestId
@@ -767,8 +796,18 @@ class OmnichannelChatSDK {
             this.IC3Client = await this.getIC3Client();
         }
 
-        if (this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat && optionalParams.reconnectId) {
-            this.reconnectId = optionalParams.reconnectId as string;
+        const context = optionalParams.liveChatContext;
+        const chatReconnectEnabled = this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat;
+        const savedChat = context && Object.keys(context).length > 0 ? {
+            requestId: context.requestId || uuidv4(),
+            chatToken: { ...context.chatToken },
+            reconnectId: chatReconnectEnabled ? context.reconnectId || optionalParams.reconnectId : undefined,
+            sessionId: context.sessionId
+        } : undefined;
+        // A saved chat owns its lookup ID. Only a fresh persistent-chat result can replace it.
+        let reconnectId = savedChat ? null : this.reconnectId;
+        if (!savedChat && chatReconnectEnabled && optionalParams.reconnectId) {
+            reconnectId = optionalParams.reconnectId;
         }
 
         if (this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) {
@@ -781,7 +820,7 @@ class OmnichannelChatSDK {
                 const reconnectableChatsResponse = await this.withAuthTokenRetry("GetReconnectableChats", (authenticatedUserToken: string | null) => this.OCClient.getReconnectableChats({ ...reconnectableChatsParams, authenticatedUserToken: authenticatedUserToken as string }));
 
                 if (reconnectableChatsResponse && reconnectableChatsResponse.reconnectid) {
-                    this.reconnectId = reconnectableChatsResponse.reconnectid;
+                    reconnectId = reconnectableChatsResponse.reconnectid;
                 }
             } catch (e) {
                 const telemetryData = {
@@ -793,24 +832,22 @@ class OmnichannelChatSDK {
             }
         }
 
-        if (optionalParams.liveChatContext && Object.keys(optionalParams.liveChatContext).length > 0 && !this.reconnectId) {
-            this.chatToken = optionalParams.liveChatContext.chatToken || {};
-            this.requestId = optionalParams.liveChatContext.requestId || uuidv4();
-            this.sessionId = optionalParams.liveChatContext.sessionId || null;
+        let validated = false;
+        if (savedChat && !reconnectId) {
+            const telemetryData = {
+                RequestId: savedChat.requestId,
+                ChatId: savedChat.chatToken.chatId as string,
+            };
 
             // Validate conversation
             let conversationDetails: LiveWorkItemDetails;
             try {
-                conversationDetails = await this.fetchConversationDetails({}, true);
+                conversationDetails = await this.fetchConversationDetails({ liveChatContext: savedChat }, true);
             } catch (error) {
                 if (error instanceof ChatSDKError && error.message === ChatSDKErrorName.AuthContactIdNotFoundFailure) {
                     throw error;
                 }
 
-                const telemetryData = {
-                    RequestId: this.requestId,
-                    ChatId: this.chatToken.chatId as string,
-                };
                 const statusCode = (error as { response?: { status?: number } })?.response?.status;
                 exceptionThrowers.throwChatSDKError(
                     statusCode === 404 ? ChatSDKErrorName.InvalidConversation : ChatSDKErrorName.ConversationDetailsRetrievalFailure,
@@ -819,23 +856,14 @@ class OmnichannelChatSDK {
                 return;
             }
             if (Object.keys(conversationDetails).length === 0) {
-                const telemetryData = {
-                    RequestId: this.requestId,
-                    ChatId: this.chatToken.chatId as string,
-                };
-
                 exceptionThrowers.throwInvalidConversation(this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
             }
 
             if (conversationDetails.state === LiveWorkItemState.WrapUp || conversationDetails.state === LiveWorkItemState.Closed) {
                 console.error(`Unable to join conversation that's in '${conversationDetails.state}' state`);
-                const telemetryData = {
-                    RequestId: this.requestId,
-                    ChatId: this.chatToken.chatId as string,
-                };
-
                 exceptionThrowers.throwClosedConversation(this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
             }
+            validated = true;
         }
 
         // Mid-auth: capture and reset deferInitialAuth flag (set by FacadeChatSDK)
@@ -873,36 +901,35 @@ class OmnichannelChatSDK {
                     await this.setAuthTokenProvider(this.chatSDKConfig.getAuthToken, { throwError: true });
                 }
 
-                if (optionalParams.liveChatContext && Object.keys(optionalParams.liveChatContext).length > 0) {
-                    this.chatToken = optionalParams.liveChatContext.chatToken || {};
-                    this.requestId = optionalParams.liveChatContext.requestId || uuidv4();
-
+                if (savedChat) {
+                    // A reconnect skips the details lookup. Check ownership without a session key first.
+                    const validationKey = reconnectId ? null : savedChat.sessionId || null;
                     try {
-                        await this.withAuthTokenRetry("ValidateAuthChatRecord", (authenticatedUserToken: string | null) => this.OCClient.validateAuthChatRecord(this.requestId, {
-                            authenticatedUserToken,
-                            chatId: this.chatToken.chatId
-                        }));
+                        await this.withAuthTokenRetry("ValidateAuthChatRecord", (authenticatedUserToken: string | null) =>
+                            this.withRequestSessionKey<void>(validationKey, () => this.OCClient.validateAuthChatRecord(savedChat.requestId, {
+                                authenticatedUserToken,
+                                chatId: savedChat.chatToken.chatId
+                            })));
                     } catch (e) {
                         const telemetryData = {
-                            RequestId: this.requestId,
-                            ChatId: this.chatToken.chatId as string,
+                            RequestId: savedChat.requestId,
+                            ChatId: savedChat.chatToken.chatId as string,
                         };
 
                         exceptionThrowers.throwAuthenticatedChatConversationRetrievalFailure(e, this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
                     }
-
-                    // A persistent chat restore has a reconnectId, so the restore above skipped the key. Without it,
-                    // calls the service validates against the chat's session key (transcripts) return 401. Apply it
-                    // only after the chat is confirmed to belong to the signed-in user.
-                    this.sessionId = optionalParams.liveChatContext.sessionId || null;
-                    if (this.sessionId) {
-                        this.OCClient.sessionId = this.sessionId;
-                    }
+                    validated = true;
                 }
             }
         }
 
-        if (this.chatSDKConfig.useCreateConversation?.disable && this.chatToken && Object.keys(this.chatToken).length === 0) {
+        const restore: ChatRestore | undefined = savedChat && validated ? {
+            ...savedChat,
+            reconnectId: reconnectId || savedChat.reconnectId,
+            state: "pending"
+        } : undefined;
+        if (!restore) this.reconnectId = reconnectId;
+        if (!restore && this.chatSDKConfig.useCreateConversation?.disable && this.chatToken && Object.keys(this.chatToken).length === 0) {
             await this.getChatToken(false);
         }
         if (this.chatToken?.chatId) {
@@ -982,146 +1009,257 @@ class OmnichannelChatSDK {
             }
         };
 
+        if (!this.chatSDKConfig.useCreateConversation?.disable) {
+            await createConversationPromise();
+        } else {
+            await sessionInitPromise();
+        }
+        if (!restore) this.endedChatSessionKey = null;
+        return this.joinChat(optionalParams, restore);
+    }
+
+    private commitRestoreIdentity(restore: ChatRestore): void {
+        this.chatSessionGeneration++;
+        this.pendingAgentEndCheck = null;
+        this.deferredAgentEndSession = null;
+        this.chatToken = restore.chatToken;
+        this.requestId = restore.requestId;
+        this.reconnectId = restore.reconnectId || null;
+        this.sessionId = restore.sessionId || null;
+        this.OCClient.sessionId = this.sessionId;
+        if (restore.renewalNonce && this.ocConfiguration.authCodeNonce === restore.renewalNonce.previous) {
+            this.ocConfiguration.authCodeNonce = restore.renewalNonce.next;
+        }
+        this.endedChatSessionKey = null;
+        restore.state = "committed";
+    }
+
+    private async joinChat(optionalParams: StartChatOptionalParams, restore?: ChatRestore): Promise<void> {
+        const chatToken = restore?.chatToken ?? this.chatToken;
+        const requestId = restore?.requestId ?? this.requestId;
+        const telemetryData = { RequestId: requestId, ChatId: chatToken.chatId as string };
+        const switchingChat = !!restore && this.liveChatVersion === LiveChatVersion.V2 && !!(this.conversation || this.ACSClient?.getChatClient());
+        const acsClient = switchingChat ? new ACSClient(this.acsClientLogger) : this.ACSClient;
+        let conversation: IConversation | ACSConversation | null = null;
+        let recovery: ChatTokenUnauthorizedRecovery | null = null;
         const messagingClientPromise = async () => {
             if (this.liveChatVersion === LiveChatVersion.V2) {
                 const chatAdapterConfig = {
-                    token: this.chatToken.token,
-                    id: this.chatToken.visitorId || 'teamsvisitor',
-                    threadId: this.chatToken.chatId,
-                    environmentUrl: this.chatToken.acsEndpoint as string,
+                    token: chatToken.token,
+                    id: chatToken.visitorId || 'teamsvisitor',
+                    threadId: chatToken.chatId,
+                    environmentUrl: chatToken.acsEndpoint as string,
                     pollingInterval: 30000
                 };
 
-                // Temporarily disable token refresh mechanism
-                // const tokenRefresher = async (): Promise<string> => {
-                //     await this.getChatToken(false, { refreshToken: true });
-                //     await getAmsClient()?.initialize({ chatToken: this.chatToken as OmnichannelChatToken });
-                //     return this.chatToken.token as string;
-                // };
-
                 try {
-                    const tokenRefresher = this.createChatTokenRefresher(chatAdapterConfig.token as string);
-                    this.chatTokenUnauthorizedRecovery = this.createChatTokenUnauthorizedRecovery(chatAdapterConfig.token as string, tokenRefresher);
-                    await this.ACSClient?.initialize({
+                    const tokenRefresher = this.createChatTokenRefresher(chatAdapterConfig.token as string, restore);
+                    recovery = this.createChatTokenUnauthorizedRecovery(chatAdapterConfig.token as string, tokenRefresher, telemetryData);
+                    await acsClient?.initialize({
                         token: chatAdapterConfig.token as string,
                         environmentUrl: chatAdapterConfig.environmentUrl,
                         tokenRefresher,
-                        unauthorizedRecovery: this.chatTokenUnauthorizedRecovery ?? undefined
+                        unauthorizedRecovery: recovery ?? undefined
                     });
                 } catch (error) {
-                    const telemetryData = {
-                        RequestId: this.requestId,
-                        ChatId: this.chatToken.chatId as string,
-                    };
-
                     exceptionThrowers.throwMessagingClientInitializationFailure(error, this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
                 }
 
                 try {
-                    this.conversation = await this.ACSClient?.joinConversation({
+                    conversation = await acsClient?.joinConversation({
                         id: chatAdapterConfig.id,
                         threadId: chatAdapterConfig.threadId as string,
                         pollingInterval: chatAdapterConfig.pollingInterval
                     }) as ACSConversation;
-
-                    this.scenarioMarker.completeScenario(TelemetryEvent.StartChat, {
-                        RequestId: this.requestId,
-                        ChatId: this.chatToken.chatId as string
-                    });
                 } catch (error) {
-                    const telemetryData = {
-                        RequestId: this.requestId,
-                        ChatId: this.chatToken.chatId as string,
-                    };
-
                     exceptionThrowers.throwMessagingClientConversationJoinFailure(error, this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
                 }
             } else {
+                // V1 changes the shared IC3 client in place. Its previous conversation survives a failed join.
+                if (restore) this.commitRestoreIdentity(restore);
                 try {
                     await this.IC3Client.initialize({
-                        token: this.chatToken.token,
-                        regionGtms: this.chatToken.regionGTMS,
+                        token: chatToken.token,
+                        regionGtms: chatToken.regionGTMS,
                         visitor: true
                     });
                 } catch (error) {
-                    const telemetryData = {
-                        RequestId: this.requestId,
-                        ChatId: this.chatToken.chatId as string,
-                    };
-
                     exceptionThrowers.throwMessagingClientInitializationFailure(error, this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
                 }
 
                 try {
-                    this.conversation = await this.IC3Client.joinConversation(this.chatToken.chatId);
-                    this.scenarioMarker.completeScenario(TelemetryEvent.StartChat, {
-                        RequestId: this.requestId,
-                        ChatId: this.chatToken.chatId as string
-                    });
+                    conversation = await this.IC3Client.joinConversation(chatToken.chatId);
                 } catch (error) {
-                    const telemetryData = {
-                        RequestId: this.requestId,
-                        ChatId: this.chatToken.chatId as string,
-                    };
-
                     exceptionThrowers.throwMessagingClientConversationJoinFailure(error, this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
                 }
             }
         };
 
-        const attachmentClientPromise = async (): Promise<void> => {
+        let initializedToken = chatToken;
+        const attachmentClientPromise = async (): Promise<AmsClient> => {
+            let client: AmsClient = null;
             try {
-                if (this.liveChatVersion === LiveChatVersion.V2) {
-                    // Do not delay chat for another handshake. The next attachment operation can retry.
-                    if (!this.isAMSClientAllowed || this.AMSClientLoadCurrentState === AMSClientLoadStates.ERROR ||
-                        this.AMSClientLoadCurrentState === AMSClientLoadStates.RECOVERING) return;
-                    // will wait till the AMSClient is loaded, and then initialize it
-                    this.debug && console.time("ams_promise_initialization");
-                    const amsClient = await this.getAMSClient();
-                    await amsClient?.initialize({ chatToken: this.chatToken as OmnichannelChatToken });
-                    this.debug && console.timeEnd("ams_promise_initialization");
+                // An in-flight recovery belongs to the current session, not the candidate.
+                if (this.liveChatVersion !== LiveChatVersion.V2 || !this.isAMSClientAllowed ||
+                    this.AMSClientLoadCurrentState === AMSClientLoadStates.ERROR ||
+                    this.AMSClientLoadCurrentState === AMSClientLoadStates.RECOVERING) return null;
+                this.debug && console.time("ams_promise_initialization");
+                client = switchingChat ? await this.createConfiguredAMSClient() : await this.getAMSClient();
+                if (restore?.state !== "failed") {
+                    initializedToken = restore?.chatToken ?? this.chatToken;
+                    await client?.initialize({ chatToken: initializedToken as OmnichannelChatToken });
                 }
-            } catch (error) {
-                const telemetryData = {
-                    RequestId: this.requestId,
-                    ChatId: this.chatToken.chatId as string,
-                };
-
-                this.scenarioMarker.singleRecord("AMSLoadError", {
-                    ...telemetryData,
-                });
+                this.debug && console.timeEnd("ams_promise_initialization");
+                return client;
+            } catch {
+                if (switchingChat && client && "dispose" in client) client.dispose();
+                this.scenarioMarker.singleRecord("AMSLoadError", telemetryData);
+                return null;
             }
         };
 
-        if (!this.chatSDKConfig.useCreateConversation?.disable) {
-            await createConversationPromise();
-        } else {
-            await sessionInitPromise(); // Await the session initialization
-        }
-
+        const messaging = messagingClientPromise();
+        const attachments = attachmentClientPromise();
+        let attachmentClient: AmsClient;
         try {
-            await Promise.all([messagingClientPromise(), attachmentClientPromise()]);
-        } catch (error) {
-            // If conversation joining fails after conversation was created, clean up the conversation
-            // Only cleanup conversations that were freshly created (not existing ones being reconnected to)
-            await this.handleConversationJoinFailure(error as Error, optionalParams);
-
-            throw error; // Re-throw the original error
-        }
-
-        if (this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) {
-            this.refreshTokenTimer = setInterval(async () => {
+            [, attachmentClient] = await Promise.all([messaging, attachments]);
+            // Signaling can renew the token while the attachment client initializes.
+            while (attachmentClient && initializedToken !== (restore?.chatToken ?? this.chatToken)) {
+                initializedToken = restore?.chatToken ?? this.chatToken;
                 try {
-                    await this.getChatToken(false);
-                    this.updateChatToken(this.chatToken.token as string, this.chatToken.regionGTMS);
-                } catch (error) {
-                    if (this.refreshTokenTimer !== null) {
-                        clearInterval(this.refreshTokenTimer);
-                        this.refreshTokenTimer = null;
-                    }
+                    await attachmentClient.initialize({ chatToken: initializedToken as OmnichannelChatToken });
+                } catch {
+                    if (switchingChat && "dispose" in attachmentClient) attachmentClient.dispose();
+                    attachmentClient = null;
+                    this.scenarioMarker.singleRecord("AMSLoadError", telemetryData);
                 }
-            }, this.chatSDKConfig.persistentChat?.tokenUpdateTime);
+            }
+        } catch (error) {
+            if (restore) {
+                if (restore.state === "pending") restore.state = "failed";
+                // A failed join must release the start/end lock even if AMS is still waiting for auth.
+                if (switchingChat) {
+                    void attachments.then(unused => {
+                        if (unused && "dispose" in unused) unused.dispose();
+                    }).catch(() => this.scenarioMarker.singleRecord("AMSLoadError", telemetryData));
+                }
+            } else {
+                await this.handleConversationJoinFailure(error as Error, optionalParams);
+            }
+            throw error;
         }
+
+        // startChat and endChat share a lock. Publish the joined session without an intervening await.
+        const previousConversation = this.conversation;
+        const previousAttachment = this.AMSClient;
+        const previousOperations = this.attachmentOperations;
+        if (restore && this.liveChatVersion === LiveChatVersion.V2) {
+            this.commitRestoreIdentity(restore);
+            if (this.isAMSClientAllowed) {
+                if (switchingChat || previousAttachment !== attachmentClient) this.attachmentOperations = new AttachmentOperations();
+                this.amsClientLoadPromise = null;
+                this.AMSClient = attachmentClient;
+                this.AMSClientLoadCurrentState = attachmentClient ? AMSClientLoadStates.LOADED : AMSClientLoadStates.ERROR;
+            }
+        }
+        this.ACSClient = acsClient;
+        this.conversation = conversation;
+        this.chatTokenUnauthorizedRecovery = recovery;
+        if (previousOperations !== this.attachmentOperations) previousOperations.retire(previousAttachment);
+        if (restore) {
+            loggerUtils.setChatId(chatToken.chatId || '', this.ocSdkLogger, this.acsClientLogger, this.acsAdapterLogger, this.callingSdkLogger, this.amsClientLogger, this.ic3ClientLogger);
+            if (restore.chatToken !== chatToken && chatToken.chatId) {
+                this.notifyChatTokenRenewed(requestId, chatToken.chatId);
+            }
+            if (restore.stoppedReason && chatToken.chatId) {
+                this.notifyChatTokenRenewalStopped(requestId, chatToken.chatId, restore.stoppedReason);
+            }
+        }
+        this.scenarioMarker.completeScenario(TelemetryEvent.StartChat, telemetryData);
+        if (switchingChat) {
+            await previousConversation?.disconnect();
+        }
+        if (this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) {
+            this.startPersistentTokenRefresh();
+        }
+    }
+
+    // OCSDK writes response headers before the caller can verify ownership, even on a bodyless response.
+    private createTokenClient(sessionId: string | undefined, restore?: ChatRestore) {
+        const shared: OCSDK = this.OCClient;
+        const pending = restore?.state === "pending" ? restore.renewalNonce : undefined;
+        const previous = pending?.previous ?? this.ocConfiguration.authCodeNonce;
+        const configuration = {
+            ...this.ocConfiguration,
+            ocUserAgent: shared.ocUserAgent,
+            authCodeNonce: pending?.next ?? previous
+        };
+        const client = OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, configuration, this.ocSdkLogger as OCSDKLogger) as OCSDK;
+        client.liveChatVersion = shared.liveChatVersion;
+        client.sessionId = sessionId;
+        const commitNonce = () => {
+            if (shared !== this.OCClient || this.ocConfiguration.authCodeNonce !== previous) return;
+            if (restore?.state === "pending") {
+                restore.renewalNonce = { previous, next: configuration.authCodeNonce };
+            } else {
+                this.ocConfiguration.authCodeNonce = configuration.authCodeNonce;
+            }
+        };
+        return { client, commitNonce };
+    }
+
+    private startPersistentTokenRefresh(): void {
+        if (this.refreshTokenTimer !== null) clearInterval(this.refreshTokenTimer);
+        const generation = this.chatSessionGeneration;
+        let refreshing = false;
+        const isCurrent = () => generation === this.chatSessionGeneration && this.refreshTokenTimer === timer;
+        const timer = setInterval(async () => {
+            if (refreshing || !isCurrent()) return;
+            refreshing = true;
+            const shared: OCSDK = this.OCClient;
+            const key = shared.sessionId;
+            const token = this.chatToken;
+            const ownsRequest = () => isCurrent() && shared === this.OCClient && token === this.chatToken && key === shared.sessionId;
+            const marker = this.createScenarioMarker();
+            const telemetry = { RequestId: this.requestId, ChatId: this.chatToken.chatId as string };
+            marker.startScenario(TelemetryEvent.GetChatToken, telemetry);
+            try {
+                await this.ensureFreshAuthToken("GetChatToken");
+                // Serialize only dispatch and publication, never the network wait.
+                const request = await this.executeWithLock(async () => {
+                    if (!ownsRequest()) return;
+                    const { client, commitNonce } = this.createTokenClient(key);
+                    const response = client.getChatToken(this.requestId, this.getChatTokenParams());
+                    return { client, commitNonce, response };
+                });
+                if (request) {
+                    const result = await request.response;
+                    await this.executeWithLock(async () => {
+                        if (!ownsRequest()) return;
+                        const { client, commitNonce } = request;
+                        this.setChatToken(result);
+                        shared.sessionId = client.sessionId;
+                        this.sessionId = client.sessionId || null;
+                        commitNonce();
+                        void this.updateChatToken(this.chatToken.token as string, this.chatToken.regionGTMS);
+                    });
+                }
+                marker.completeScenario(TelemetryEvent.GetChatToken, telemetry);
+            } catch (error) {
+                // OCSDK 1.0 rejects an empty success with an Error, but a reconnect 204 with the response itself.
+                const status = (error as { response?: { status?: number } })?.response?.status;
+                const emptyResponse = error instanceof Error && error.message === "Empty data received from getChatToken"
+                    && typeof status === "number" && status >= 200 && status < 300;
+                if (ownsRequest() && !emptyResponse) {
+                    clearInterval(timer);
+                    this.refreshTokenTimer = null;
+                }
+                marker.failScenario(TelemetryEvent.GetChatToken, { ...telemetry, ExceptionDetails: ChatSDKErrorName.ChatTokenRetrievalFailure });
+            } finally {
+                refreshing = false;
+            }
+        }, this.chatSDKConfig.persistentChat?.tokenUpdateTime);
+        this.refreshTokenTimer = timer;
     }
 
     private async closeChat(endChatOptionalParams: EndChatOptionalParams): Promise<void> {
@@ -1279,7 +1417,7 @@ class OmnichannelChatSDK {
                 this.isEndingChat = false;
                 this.deliverDeferredAgentEndSession();
             } else {
-                this.releaseEndedChat();
+                this.releaseEndedChat(requestIdBeforeClose);
             }
         }
     }
@@ -1289,12 +1427,12 @@ class OmnichannelChatSDK {
      * kept for a retry (AuthenticationExpired or ConversationClosureRetryable), so resources are freed even if
      * closeChat or survey waiting throws.
      */
-    private releaseEndedChat(): void {
+    private releaseEndedChat(requestId = this.requestId): void {
         const endedChatId = this.chatToken.chatId as string | undefined;
         const endedSessionId = this.OCClient.sessionId || this.sessionId;
         // Keep the previous chat's key when this call had no chat to end (for example a second endChat).
-        if (endedChatId && endedSessionId) {
-            this.endedChatSessionKey = { chatId: endedChatId, sessionId: endedSessionId };
+        if (endedChatId && endedSessionId && this.chatToken.token) {
+            this.endedChatSessionKey = { chatId: endedChatId, requestId, token: this.chatToken.token, sessionId: endedSessionId };
         }
 
         this.chatSessionGeneration++;
@@ -1451,8 +1589,8 @@ class OmnichannelChatSDK {
     }
 
     public async getCurrentLiveChatContext(): Promise<GetCurrentLiveChatContextResponse> {
+        const { requestId, reconnectId, sessionId } = this;
         const chatToken = await this.getChatToken();
-        const { requestId } = this;
 
         this.scenarioMarker.startScenario(TelemetryEvent.GetCurrentLiveChatContext, {
             RequestId: requestId,
@@ -1472,12 +1610,12 @@ class OmnichannelChatSDK {
             return {};
         }
 
-        if (this.reconnectId) {
-            chatSession.reconnectId = this.reconnectId;
+        if (reconnectId) {
+            chatSession.reconnectId = reconnectId;
         }
 
-        if (this.sessionId) {
-            chatSession.sessionId = this.sessionId;
+        if (sessionId) {
+            chatSession.sessionId = sessionId;
         }
 
         this.scenarioMarker.completeScenario(TelemetryEvent.GetCurrentLiveChatContext, {
@@ -1498,11 +1636,16 @@ class OmnichannelChatSDK {
      */
     private async fetchConversationDetails(optionalParams: GetConversationDetailsOptionalParams, throwOnLookupFailure: boolean): Promise<LiveWorkItemDetails> {
         const pendingAgentEndCheckAtStart = this.pendingAgentEndCheck;
+        const generation = this.chatSessionGeneration;
         let requestId = this.requestId;
         let chatToken = this.chatToken;
         let chatId = chatToken.chatId as string;
-        let reconnectId = this.reconnectId;
-        let sessionId = this.sessionId;
+        const reconnectId = optionalParams.liveChatContext
+            ? optionalParams.liveChatContext.reconnectId
+            : this.reconnectId;
+        const requestSessionKey: string | null = (optionalParams.liveChatContext
+            ? optionalParams.liveChatContext.sessionId
+            : this.OCClient?.sessionId) || null;
 
         if (!this.requestId) {
             this.requestId = uuidv4();
@@ -1513,15 +1656,6 @@ class OmnichannelChatSDK {
             requestId = optionalParams.liveChatContext.requestId;
             chatToken = optionalParams.liveChatContext.chatToken;
             chatId = chatToken.chatId as string;
-        }
-
-        if (optionalParams.liveChatContext?.reconnectId) {
-            reconnectId = optionalParams.liveChatContext.reconnectId;
-        }
-
-        if (optionalParams.liveChatContext?.sessionId) {
-            sessionId = optionalParams.liveChatContext.sessionId;
-            this.OCClient.sessionId = sessionId;
         }
 
         this.scenarioMarker.startScenario(TelemetryEvent.GetConversationDetails, {
@@ -1549,7 +1683,8 @@ class OmnichannelChatSDK {
                     getLWIDetailsOptionalParams.authenticatedUserToken = authenticatedUserToken;
                 }
 
-                return this.OCClient.getLWIDetails(requestId, getLWIDetailsOptionalParams);
+                return this.withRequestSessionKey<LiveWorkItemDetailsResponse>(requestSessionKey, () =>
+                    this.OCClient.getLWIDetails(requestId, getLWIDetailsOptionalParams));
             });
             const { State: state, ConversationId: conversationId, AgentAcceptedOn: agentAcceptedOn, CanRenderPostChat: canRenderPostChat, ParticipantType: participantType } = lwiDetails;
 
@@ -1570,10 +1705,6 @@ class OmnichannelChatSDK {
                 liveWorkItemDetails.participantType = participantType;
             }
 
-            if (this.sessionId) {
-                this.OCClient.sessionId = this.sessionId;
-            }
-
             this.scenarioMarker.completeScenario(TelemetryEvent.GetConversationDetails, {
                 RequestId: requestId,
                 ChatId: chatId || '',
@@ -1581,7 +1712,7 @@ class OmnichannelChatSDK {
 
             // A read that started before the check was added may be stale, so it can only confirm a closed chat.
             const isClosedState = state === LiveWorkItemState.WrapUp || state === LiveWorkItemState.Closed;
-            if (this.pendingAgentEndCheck && this.isPendingAgentEndCheckFor(requestId, chatId) && (isClosedState || this.pendingAgentEndCheck === pendingAgentEndCheckAtStart)) {
+            if (generation === this.chatSessionGeneration && this.pendingAgentEndCheck && this.isPendingAgentEndCheckFor(requestId, chatId) && (isClosedState || this.pendingAgentEndCheck === pendingAgentEndCheckAtStart)) {
                 this.pendingAgentEndCheck.settle(state);
             }
 
@@ -1629,6 +1760,18 @@ class OmnichannelChatSDK {
         return this.getChatConfig({ sendCacheHeaders: optionalParams?.sendCacheHeaders || false });
     }
 
+    private getChatTokenParams(optionalParams?: GetChatTokenOptionalParams): IGetChatTokenOptionalParams {
+        const params: IGetChatTokenOptionalParams = {};
+        if (this.authenticatedUserToken) params.authenticatedUserToken = this.authenticatedUserToken;
+        if ((this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) ||
+            (this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat)) {
+            params.reconnectId = this.reconnectId as string;
+        }
+        if (optionalParams?.refreshToken === true) params.refreshToken = true;
+        if (this.botCSPId) params.MsOcBotApplicationId = this.botCSPId;
+        return params;
+    }
+
     public async getChatToken(cached = true, optionalParams?: GetChatTokenOptionalParams): Promise<IChatToken> {
         this.scenarioMarker.startScenario(TelemetryEvent.GetChatToken, {
             RequestId: this.requestId
@@ -1641,28 +1784,7 @@ class OmnichannelChatSDK {
         if (!cached) {
             try {
                 await this.ensureFreshAuthToken("GetChatToken");
-                const getChatTokenOptionalParams: IGetChatTokenOptionalParams = {};
-                if (this.authenticatedUserToken) {
-                    getChatTokenOptionalParams.authenticatedUserToken = this.authenticatedUserToken;
-                }
-
-                if (this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) {
-                    getChatTokenOptionalParams.reconnectId = this.reconnectId as string;
-                }
-
-                if (this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat) {
-                    getChatTokenOptionalParams.reconnectId = this.reconnectId as string;
-                }
-
-                if (optionalParams?.refreshToken === true) {
-                    getChatTokenOptionalParams.refreshToken = optionalParams?.refreshToken;
-                }
-
-                if (this.botCSPId) {
-                    getChatTokenOptionalParams.MsOcBotApplicationId = this.botCSPId;
-                }
-
-                const chatToken = await this.OCClient.getChatToken(this.requestId, getChatTokenOptionalParams);
+                const chatToken = await this.OCClient.getChatToken(this.requestId, this.getChatTokenParams(optionalParams));
                 this.setChatToken(chatToken)
                 this.scenarioMarker.completeScenario(TelemetryEvent.GetChatToken, {
                     RequestId: this.requestId,
@@ -1717,51 +1839,74 @@ class OmnichannelChatSDK {
      * the existing behavior, unless renewal is enabled in the chat config, not disabled in the SDK config and
      * supported by the installed OCSDK. The refresher never throws and falls back to the current token on failure.
      */
-    private createChatTokenRefresher(initialToken: string): ChatTokenRefresher | undefined {
+    private createChatTokenRefresher(initialToken: string, restore?: ChatRestore): ChatTokenRefresher | undefined {
         try {
+            const requestId = restore ? restore.requestId : this.requestId;
+            const reconnectId = restore ? restore.reconnectId : this.reconnectId;
+            const chatId = restore ? restore.chatToken.chatId : this.chatToken?.chatId;
             if (this.liveChatVersion !== LiveChatVersion.V2
                 || this.chatSDKConfig?.chatTokenRenewal?.disable === true
                 || parseLowerCaseString(this.liveChatConfig?.LcwFcbConfiguration?.lcwChatTokenRenewalEnabled) !== "true"
                 || typeof this.OCClient?.renewChatToken !== "function"
                 || !initialToken
-                || !this.chatToken?.chatId
-                || !this.requestId) {
+                || !chatId
+                || !requestId) {
                 return undefined;
             }
 
-            const chatId = this.chatToken.chatId;
-            const requestId = this.requestId;
+            const generation = this.chatSessionGeneration;
+            const isChatActive = () => {
+                if (this.isEndingChat || restore?.state === "failed") return false;
+                if (restore?.state === "pending") return this.chatSessionGeneration === generation;
+                return this.chatSessionGeneration === generation + (restore ? 1 : 0)
+                    && this.requestId === requestId && this.chatToken?.chatId === chatId;
+            };
             // A reconnected chat is found by its reconnect id, not by the new request id
-            const renewalId = this.reconnectId || requestId;
+            const renewalId = reconnectId || requestId;
             const telemetryData = {
                 RequestId: requestId,
                 ChatId: chatId
             };
 
+            // A timed-out attempt can still finish. Only the response accepted by the refresher owns its nonce.
+            const nonceUpdates = new WeakMap<RenewedChatToken, () => void>();
             return createChatTokenRefresher({
                 initialToken,
                 chatId,
-                isChatActive: () => !this.isEndingChat && this.requestId === requestId && this.chatToken?.chatId === chatId,
+                isChatActive,
                 renewChatToken: async () => {
+                    const sessionKey = restore?.state === "pending" ? restore.sessionId || undefined : this.OCClient.sessionId;
+                    const { client, commitNonce } = this.createTokenClient(sessionKey, restore);
                     const renewChatTokenOptionalParams: { authenticatedUserToken?: string } = {};
                     const authenticatedUserToken = await this.getAuthenticatedUserTokenForChatTokenRenewal();
                     if (authenticatedUserToken) {
                         renewChatTokenOptionalParams.authenticatedUserToken = authenticatedUserToken;
                     }
 
-                    return this.OCClient.renewChatToken(renewalId, renewChatTokenOptionalParams);
+                    if (!isChatActive()) throw new Error("ChatNotActive");
+                    const renewed = await client.renewChatToken(renewalId, renewChatTokenOptionalParams);
+                    nonceUpdates.set(renewed, commitNonce);
+                    return renewed;
                 },
                 isNonRetriableStatus: (statusCode: number) => (this.authenticatedUserToken ? authenticatedNonRetriableStatusCodes : defaultNonRetriableStatusCodes).includes(statusCode),
                 maxConsecutiveFailures: this.chatSDKConfig?.chatTokenRenewal?.maxConsecutiveFailures,
                 maxRetryCooldownInMs: this.chatSDKConfig?.chatTokenRenewal?.maxRetryCooldownInMs,
                 maxConsecutiveAuthFailures: this.chatSDKConfig?.chatTokenRenewal?.maxConsecutiveAuthFailures,
                 onRenewed: (renewed: RenewedChatToken) => {
-                    this.chatToken = {
-                        ...this.chatToken,
+                    nonceUpdates.get(renewed)?.();
+                    const pending = restore?.state === "pending" ? restore : undefined;
+                    const token = pending ? pending.chatToken : this.chatToken;
+                    const updated = {
+                        ...token,
                         token: renewed.Token,
-                        expiresIn: renewed.ExpiresIn !== undefined && renewed.ExpiresIn !== null ? String(renewed.ExpiresIn) : this.chatToken.expiresIn,
-                        voiceVideoCallToken: renewed.VoiceVideoCallToken ?? this.chatToken.voiceVideoCallToken
+                        expiresIn: renewed.ExpiresIn !== undefined && renewed.ExpiresIn !== null ? String(renewed.ExpiresIn) : token.expiresIn,
+                        voiceVideoCallToken: renewed.VoiceVideoCallToken ?? token.voiceVideoCallToken
                     };
+                    if (pending) {
+                        pending.chatToken = updated;
+                        return;
+                    }
+                    this.chatToken = updated;
                     this.refreshAttachmentClientToken(chatId);
                     this.notifyChatTokenRenewed(requestId, chatId);
                 },
@@ -1796,7 +1941,11 @@ class OmnichannelChatSDK {
                         // Telemetry failures must not stop the notification
                     }
 
-                    this.notifyChatTokenRenewalStopped(requestId, chatId, details.reason);
+                    if (restore?.state === "pending") {
+                        restore.stoppedReason = details.reason;
+                    } else if (isChatActive()) {
+                        this.notifyChatTokenRenewalStopped(requestId, chatId, details.reason);
+                    }
                 }
             });
         } catch {
@@ -1905,18 +2054,13 @@ class OmnichannelChatSDK {
      * existing behavior, unless chat token renewal is enabled and recovery is
      * not disabled in the SDK config.
      */
-    private createChatTokenUnauthorizedRecovery(initialToken: string, tokenRefresher: ChatTokenRefresher | undefined): ChatTokenUnauthorizedRecovery | null {
+    private createChatTokenUnauthorizedRecovery(initialToken: string, tokenRefresher: ChatTokenRefresher | undefined, telemetryData: { RequestId: string; ChatId: string }): ChatTokenUnauthorizedRecovery | null {
         try {
             if (!tokenRefresher
                 || this.chatSDKConfig?.chatTokenRenewal?.disableUnauthorizedRecovery === true
                 || !initialToken) {
                 return null;
             }
-
-            const telemetryData = {
-                RequestId: this.requestId,
-                ChatId: this.chatToken?.chatId as string
-            };
 
             return createChatTokenUnauthorizedRecovery({
                 initialToken,
@@ -2952,7 +3096,10 @@ class OmnichannelChatSDK {
     }
 
     public async uploadFileAttachment(fileInfo: IFileInfo | File): Promise<UploadFileAttachmentResponse> {
+        return this.attachmentOperations.run(() => this.uploadAttachment(fileInfo));
+    }
 
+    private async uploadAttachment(fileInfo: IFileInfo | File): Promise<UploadFileAttachmentResponse> {
         this.scenarioMarker.startScenario(TelemetryEvent.UploadFileAttachment, {
             RequestId: this.requestId,
             ChatId: this.chatToken.chatId as string
@@ -2967,13 +3114,15 @@ class OmnichannelChatSDK {
             if (this.isAMSClientAllowed === false) {
                 exceptionThrowers.throwFeatureDisabled(this.scenarioMarker, TelemetryEvent.UploadFileAttachment, "Enable support for attachment upload and receive in the widget configuration.");
             }
+            const { conversation, requestId } = this;
+            const chatId = this.chatToken.chatId as string;
             const amsClient = await this.getAMSClient();
 
             if (amsClient === null || amsClient === undefined) {
                 throwAMSLoadFailure(this.scenarioMarker, TelemetryEvent.UploadFileAttachment, "Attachment handler client is null, no action can be performed");
             }
 
-            const createObjectResponse: any = await amsClient?.createObject(this.chatToken?.chatId as string, fileInfo as any);  // eslint-disable-line @typescript-eslint/no-explicit-any
+            const createObjectResponse: any = await amsClient?.createObject(chatId, fileInfo as any);  // eslint-disable-line @typescript-eslint/no-explicit-any
             const documentId = createObjectResponse.id;
             const uploadDocumentResponse: any = await amsClient?.uploadDocument(documentId, fileInfo as any);  // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -3015,11 +3164,11 @@ class OmnichannelChatSDK {
             };
 
             try {
-                await (this.conversation as ACSConversation)?.sendMessage(sendMessageRequest);
+                await (conversation as ACSConversation)?.sendMessage(sendMessageRequest);
 
                 this.scenarioMarker.completeScenario(TelemetryEvent.UploadFileAttachment, {
-                    RequestId: this.requestId,
-                    ChatId: this.chatToken.chatId as string
+                    RequestId: requestId,
+                    ChatId: chatId
 
                 });
 
@@ -3027,8 +3176,8 @@ class OmnichannelChatSDK {
             } catch (error) {
                 console.error("OmnichannelChatSDK/uploadFileAttachment/sendMessage/error");
                 this.scenarioMarker.failScenario(TelemetryEvent.UploadFileAttachment, {
-                    RequestId: this.requestId,
-                    ChatId: this.chatToken.chatId as string
+                    RequestId: requestId,
+                    ChatId: chatId
 
                 });
             }
@@ -3081,7 +3230,10 @@ class OmnichannelChatSDK {
     }
 
     public async downloadFileAttachment(fileMetadata: FileMetadata | IFileMetadata, options: DownloadFileAttachmentOptions = {}): Promise<Blob> {
+        return this.attachmentOperations.run(() => this.downloadAttachment(fileMetadata, options));
+    }
 
+    private async downloadAttachment(fileMetadata: FileMetadata | IFileMetadata, options: DownloadFileAttachmentOptions): Promise<Blob> {
         const scenarioMarker = this.scenarioMarker.createScope();
         scenarioMarker.startScenario(TelemetryEvent.DownloadFileAttachment, {
             RequestId: this.requestId,
@@ -3183,21 +3335,11 @@ class OmnichannelChatSDK {
     public async emailLiveChatTranscript(body: ChatTranscriptBody, optionalParams: EmailLiveChatTranscriptOptionaParams = {}): Promise<void> {
         const emailTranscriptOptionalParams: IEmailTranscriptOptionalParams = {};
 
-        let requestId = this.requestId;
-        let chatToken = this.chatToken;
-        let chatId = chatToken.chatId as string;
-
-        if (optionalParams.liveChatContext) {
-            requestId = optionalParams.liveChatContext.requestId;
-            chatToken = optionalParams.liveChatContext.chatToken;
-            chatId = chatToken.chatId as string;
-        }
-
-        const requestSessionKey = optionalParams.liveChatContext?.sessionId || this.getEndedChatSessionKey(chatId);
+        const { requestId, chatId, token, requestSessionKey } = this.getTranscriptRequest(optionalParams.liveChatContext);
 
         this.scenarioMarker.startScenario(TelemetryEvent.EmailLiveChatTranscript, {
             RequestId: requestId,
-            ChatId: chatId
+            ChatId: chatId || ''
         });
 
         if (!this.isInitialized) {
@@ -3220,20 +3362,20 @@ class OmnichannelChatSDK {
 
             await this.withRequestSessionKey<void>(requestSessionKey, () => this.OCClient.emailTranscript(
                 requestId,
-                chatToken.token,
+                token,
                 emailRequestBody,
                 emailTranscriptOptionalParams));
 
             this.scenarioMarker.completeScenario(TelemetryEvent.EmailLiveChatTranscript, {
                 RequestId: requestId,
-                ChatId: chatId
+                ChatId: chatId || ''
             });
 
         } catch (error) {
             console.error(`OmnichannelChatSDK/emailLiveChatTranscript/error: ${error}`);
             this.scenarioMarker.failScenario(TelemetryEvent.EmailLiveChatTranscript, {
                 RequestId: requestId,
-                ChatId: chatId
+                ChatId: chatId || ''
             });
         }
     }
@@ -3241,20 +3383,8 @@ class OmnichannelChatSDK {
     public async getLiveChatTranscript(optionalParams: GetLiveChatTranscriptOptionalParams = {}): Promise<GetLiveChatTranscriptResponse> {
         const getChatTranscriptOptionalParams: IGetChatTranscriptsOptionalParams = {};
 
-        let requestId = this.requestId;
-        let chatToken = this.chatToken;
-        let chatId = chatToken.chatId as string;
-
-        if (optionalParams.liveChatContext) {
-            if (this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) {
-                requestId = this.requestId || optionalParams.liveChatContext.requestId;
-                chatToken = this.chatToken && Object.keys(this.chatToken).length > 0 ? this.chatToken : optionalParams.liveChatContext.chatToken;
-            } else {
-                requestId = optionalParams.liveChatContext.requestId;
-                chatToken = optionalParams.liveChatContext.chatToken;
-            }
-            chatId = chatToken.chatId as string;
-        }
+        const useActiveChat = this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable && this.chatToken?.chatId;
+        const { requestId, chatId, token, requestSessionKey } = this.getTranscriptRequest(useActiveChat ? undefined : optionalParams.liveChatContext);
 
         if (!chatId) {
             throw new ChatSDKError(ChatSDKErrorName.LiveChatTranscriptRetrievalFailure, undefined, {
@@ -3272,8 +3402,6 @@ class OmnichannelChatSDK {
             exceptionThrowers.throwUninitializedChatSDK(this.scenarioMarker, TelemetryEvent.GetLiveChatTranscript);
         }
 
-        const requestSessionKey = optionalParams.liveChatContext?.sessionId || this.getEndedChatSessionKey(chatId);
-
         try {
             // by definition, OCSDK returns a string (JSON)
             const transcriptResponse = await this.withAuthTokenRetry<GetLiveChatTranscriptResponse>("GetLiveChatTranscript", (authenticatedUserToken: string | null) => {
@@ -3283,8 +3411,8 @@ class OmnichannelChatSDK {
 
                 return this.withRequestSessionKey<GetLiveChatTranscriptResponse>(requestSessionKey, () => this.OCClient.getChatTranscripts(
                     requestId,
-                    chatToken.chatId,
-                    chatToken.token,
+                    chatId,
+                    token,
                     getChatTranscriptOptionalParams));
             });
 
@@ -3305,22 +3433,25 @@ class OmnichannelChatSDK {
         }
     }
 
-    /**
-     * Returns the ended chat's session key when the call targets that chat, or null.
-     */
-    private getEndedChatSessionKey(chatId: string | undefined): string | null {
-        return chatId && this.endedChatSessionKey?.chatId === chatId ? this.endedChatSessionKey.sessionId : null;
+    private getTranscriptRequest(context?: LiveChatContext) {
+        const requestId = context ? context.requestId : this.requestId;
+        const { chatId, token } = context ? context.chatToken : this.chatToken;
+        let requestSessionKey = context?.sessionId || null;
+        const ended = this.endedChatSessionKey;
+        if (!requestSessionKey && chatId && ended?.chatId === chatId && ended.requestId === requestId && ended.token === token) {
+            requestSessionKey = ended.sessionId;
+        } else if (!requestSessionKey && chatId && this.chatToken.chatId === chatId && requestId === this.requestId && token === this.chatToken.token) {
+            requestSessionKey = this.OCClient?.sessionId || null;
+        }
+        return { requestId, chatId, token, requestSessionKey };
     }
 
     /**
      * Sends the session key on one OCSDK request without leaving it on the shared client. OCSDK copies the
      * key into the request headers before its first await, so the previous key is restored before the HTTP wait.
+     * Null omits the header for a context without its own key.
      */
-    private withRequestSessionKey<T>(sessionKey: string | null | undefined, request: () => Promise<T>): Promise<T> {
-        if (!sessionKey) {
-            return request();
-        }
-
+    private withRequestSessionKey<T>(sessionKey: string | null, request: () => Promise<T>): Promise<T> {
         const previousSessionKey = this.OCClient.sessionId;
         this.OCClient.sessionId = sessionKey;
         try {
@@ -3356,7 +3487,7 @@ class OmnichannelChatSDK {
                 if (!this.isCurrentAttachmentSession(chatId, generation)) return null;
                 const client = await this.getAMSClient();
                 return this.isCurrentAttachmentSession(chatId, generation) ? client : null;
-            });
+            }, this.attachmentOperations);
             return createACSAdapter(optionalParams, this.chatSDKConfig, this.liveChatVersion, ChatAdapterProtocols.ACS, this.telemetry as typeof AriaTelemetry, this.scenarioMarker, this.omnichannelConfig, this.chatToken, fileManager, this.ACSClient?.getChatClient() as ChatClient, this.acsAdapterLogger as ACSAdapterLogger);
 
         } else if (protocol === ChatAdapterProtocols.IC3 || this.liveChatVersion === LiveChatVersion.V1) {
@@ -4117,7 +4248,7 @@ class OmnichannelChatSDK {
             // Fallback on orgUrl which got converted to Core Services orgUrl
             if (isCoreServicesOrgUrlDNSError(error, this.coreServicesOrgUrl, this.dynamicsLocationCode)) {
                 this.omnichannelConfig.orgUrl = this.unqServicesOrgUrl as string;
-                this.OCClient = await OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, createOcSDKConfiguration(false, this.chatSDKConfig?.ocUserAgent) as ISDKConfiguration, this.ocSdkLogger as OCSDKLogger);
+                this.OCClient = await this.createOCClient(false);
                 liveChatConfig = await this.OCClient.getChatConfig(this.requestId, bypassCache); // Bubble up error by default to throw ChatConfigRetrievalFailure
             } else {
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any

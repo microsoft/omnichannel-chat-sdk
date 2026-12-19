@@ -221,6 +221,35 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
         expect(chatSDK.scenarioMarker.singleRecord).toHaveBeenCalledWith(TelemetryEvent.AuthTokenRejected, expect.objectContaining({ Operation: "GetUnreadMessageCount" }));
     });
 
+    it('getConversationDetails scopes the context key to each dispatch, not token refresh or the response wait', async () => {
+        const getAuthToken = jest.fn();
+        const chatSDK = await createChatSDK({ getAuthToken });
+        chatSDK.OCClient.sessionId = 'active-key';
+        const observed: string[] = [];
+        getAuthToken.mockImplementation(async () => {
+            observed.push(`refresh:${chatSDK.OCClient.sessionId}`);
+            return createJwt(3600 * getAuthToken.mock.calls.length);
+        });
+        const getDetails = jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockImplementation(async () => {
+            observed.push(`dispatch:${chatSDK.OCClient.sessionId}`);
+            await Promise.resolve();
+            observed.push(`wait:${chatSDK.OCClient.sessionId}`);
+            if (getDetails.mock.calls.length === 1) {
+                throw unauthorizedError();
+            }
+            return { State: 'Active', ConversationId: 'conversation-id' };
+        });
+        const liveChatContext = { requestId: 'request-id', chatToken: { chatId: 'chat-id' }, sessionId: 'context-key' };
+
+        await expect(chatSDK.getConversationDetails({ liveChatContext })).resolves.toMatchObject({ state: 'Active' });
+
+        expect(observed).toEqual([
+            'refresh:active-key', 'dispatch:context-key', 'wait:active-key',
+            'refresh:active-key', 'dispatch:context-key', 'wait:active-key'
+        ]);
+        expect(chatSDK.OCClient.sessionId).toBe('active-key');
+    });
+
     it('should not retry after HTTP 401 when the token cannot be refreshed', async () => {
         const token = createJwt(3600);
         const getAuthToken = jest.fn().mockResolvedValue(token);
