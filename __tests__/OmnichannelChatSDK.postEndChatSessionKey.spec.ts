@@ -3,6 +3,7 @@
 const OmnichannelChatSDK = require('../src/OmnichannelChatSDK').default;
 
 import { AWTLogManager } from "../src/external/aria/webjs/AriaSDK";
+import OCSDK from "@microsoft/ocsdk/lib/SDK";
 import axios from "axios";
 
 // MRT validates Oc-Sessionid on v2 transcript calls and returns 401 when it is missing, including after
@@ -82,7 +83,7 @@ describe('Chat session key', () => {
             }
 
             const response = { data, status, statusText: status === 200 ? 'OK' : 'Error', headers: responseHeaders, config, request: {} };
-            if (status !== 200) {
+            if (status < 200 || status >= 300) {
                 const error: any = new Error(`Request failed with status code ${status}`);
                 error.isAxiosError = true;
                 error.config = config;
@@ -882,7 +883,7 @@ describe('Chat session key', () => {
             const timers = jest.mocked(setInterval).mock.calls;
             const refresh = timers[timers.length - 1][0];
             tokenBodyless = outcome === 'empty 200';
-            if (!tokenBodyless) heldValidation = '/getchattoken/';
+            heldValidation = '/getchattoken/';
             let finished = false;
             const tick = Promise.resolve(refresh()).then(() => { finished = true; });
             await waitForRequests('/getchattoken/', 1);
@@ -904,6 +905,10 @@ describe('Chat session key', () => {
             expect(originalKey).toBe('session-A');
             expect(originalNonce).not.toBe('nonce-new');
             sdk.OCClient.configuration.authCodeNonce = 'nonce-replacement';
+            if (tokenBodyless) {
+                releaseHeldResponses();
+                await new Promise(resolve => setTimeout(resolve, 0));
+            }
             if (outcome.startsWith('late')) {
                 if (outcome === 'late failure') tokenStatus = 403;
                 releaseHeldResponses();
@@ -919,7 +924,39 @@ describe('Chat session key', () => {
             await timers[timers.length - 1][0]();
             expect(lastRequestMatching('/getchattoken/').headers['oc-sessionid']).toBe('replacement');
             expect(await sdk.getCurrentLiveChatContext()).toMatchObject({ sessionId: 'session-new', chatToken: { token: 'token-refreshed' } });
-            if (!outcome.startsWith('late')) expect(finished).toBe(false);
+            if (outcome === 'never') expect(finished).toBe(false);
+        });
+
+        it.each([200, 202, 204])('keeps the same timer after OCSDK rejects an empty %i response', async status => {
+            const sdk = await createRestoredPersistentChatSDK(storedContext);
+            if (status === 204) sdk.reconnectId = null;
+            const timers = jest.mocked(setInterval).mock.calls;
+            const refresh = timers[timers.length - 1][0];
+            const empty = Object.assign(new Error('Empty data received from getChatToken'), { response: { status } });
+            const getToken = jest.spyOn(OCSDK.prototype, 'getChatToken').mockRejectedValueOnce(empty).mockRejectedValueOnce(empty);
+            await refresh();
+            expect(getToken).toHaveBeenCalledTimes(1);
+            await refresh();
+            expect(getToken).toHaveBeenCalledTimes(2);
+            expect(await sdk.getCurrentLiveChatContext()).toMatchObject(storedContext);
+            await refresh();
+            expect(lastRequestMatching('/getchattoken/').headers).toMatchObject({
+                'oc-sessionid': 'session-A', authenticatedusertoken: 'authenticatedUserToken'
+            });
+            await sdk.getLiveChatTranscript();
+            expect(lastRequestMatching('getchattranscripts').headers).toMatchObject({
+                authorization: 'token-refreshed', 'oc-sessionid': 'session-new'
+            });
+        });
+
+        it('stops the timer on unrelated errors even with a 200 status', async () => {
+            const sdk = await createRestoredPersistentChatSDK(storedContext);
+            const timers = jest.mocked(setInterval).mock.calls;
+            jest.spyOn(OCSDK.prototype, 'getChatToken').mockRejectedValueOnce(
+                Object.assign(new Error('Unexpected error'), { response: { status: 200 } })
+            );
+            await timers[timers.length - 1][0]();
+            expect(sdk.refreshTokenTimer).toBeNull();
         });
 
         it.each(['authenticated', 'signature', 'legacy'])('matches direct token dispatch and rotates only the owning client (%s)', async route => {
@@ -962,11 +999,16 @@ describe('Chat session key', () => {
             expect(lastRequestMatching('getchattranscripts').headers).toMatchObject({ authorization: 'token-refreshed', 'oc-sessionid': 'session-new' });
         });
 
-        it('stops the owning timer on failure without publishing a token or key', async () => {
+        it.each([204, 401, 403, 404])('stops the owning timer after reconnect HTTP %i without publishing a token or key', async status => {
             const sdk = await createRestoredPersistentChatSDK(storedContext);
             const timers = jest.mocked(setInterval).mock.calls;
-            tokenStatus = 403;
-            await timers[timers.length - 1][0]();
+            const refresh = timers[timers.length - 1][0];
+            tokenStatus = status;
+            tokenBodyless = status === 204;
+            await refresh();
+            await refresh();
+            expect(requestsMatching('/getchattoken/')).toHaveLength(1);
+            expect(lastRequestMatching('/getchattoken/').url).toContain('/request-A/reconnect-1');
             expect(sdk.refreshTokenTimer).toBeNull();
             expect(await sdk.getCurrentLiveChatContext()).toMatchObject(storedContext);
             expect(sdk.OCClient.sessionId).toBe('session-A');

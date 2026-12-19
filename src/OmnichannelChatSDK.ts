@@ -1245,8 +1245,12 @@ class OmnichannelChatSDK {
                     });
                 }
                 marker.completeScenario(TelemetryEvent.GetChatToken, telemetry);
-            } catch {
-                if (ownsRequest()) {
+            } catch (error) {
+                // OCSDK 1.0 rejects an empty success with an Error, but a reconnect 204 with the response itself.
+                const status = (error as { response?: { status?: number } })?.response?.status;
+                const emptyResponse = error instanceof Error && error.message === "Empty data received from getChatToken"
+                    && typeof status === "number" && status >= 200 && status < 300;
+                if (ownsRequest() && !emptyResponse) {
                     clearInterval(timer);
                     this.refreshTokenTimer = null;
                 }
