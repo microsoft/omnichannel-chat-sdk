@@ -1038,7 +1038,16 @@ class OmnichannelChatSDK {
         const chatToken = restore?.chatToken ?? this.chatToken;
         const requestId = restore?.requestId ?? this.requestId;
         const telemetryData = { RequestId: requestId, ChatId: chatToken.chatId as string };
-        const switchingChat = !!restore && this.liveChatVersion === LiveChatVersion.V2 && !!(this.conversation || this.ACSClient?.getChatClient());
+        const hasPreviousChat = this.liveChatVersion === LiveChatVersion.V2 && !!(this.conversation || this.ACSClient?.getChatClient());
+        const switchingChat = !!restore && hasPreviousChat;
+        if (!restore && hasPreviousChat && this.AMSClient) {
+            // A fresh start must not reinitialize the client between two steps of an old transfer.
+            this.attachmentOperations.retire(this.AMSClient);
+            this.attachmentOperations = new AttachmentOperations();
+            this.AMSClient = null;
+            this.AMSClientLoadCurrentState = AMSClientLoadStates.NOT_LOADED;
+            this.amsClientLoadPromise = null;
+        }
         const acsClient = switchingChat ? new ACSClient(this.acsClientLogger) : this.ACSClient;
         let conversation: IConversation | ACSConversation | null = null;
         let recovery: ChatTokenUnauthorizedRecovery | null = null;

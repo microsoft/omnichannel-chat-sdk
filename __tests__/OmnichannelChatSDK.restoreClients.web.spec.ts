@@ -298,9 +298,15 @@ it("discards the old recovery when a new session reuses the chat ID", async () =
     expect(createAMSClient).toHaveBeenCalledTimes(3);
 });
 
-it.each([true, false])("settles framed transfers once on the original chat (failed join: %s)", async failJoin => {
+it.each(["failed restore", "restore", "end then start", "fresh start"])("settles framed transfers once on the original chat (%s)", async transition => {
+    const failJoin = transition === "failed restore";
+    const fresh = transition === "end then start" || transition === "fresh start";
     const uploadStarted = gate();
     const downloadStarted = gate();
+    const created = gate();
+    const checked = gate();
+    const resume = gate();
+    const transfers: string[][] = [];
     const uploads: string[][] = [];
     const sent: string[] = [];
     jest.mocked(ChatClient).mockImplementation(function (this: ChatClient, endpoint) {
@@ -317,7 +323,7 @@ it.each([true, false])("settles framed transfers once on the original chat (fail
     const replies = new Map<PostMessageEventName, () => Promise<void>>();
     const blob = new Blob(["download"]);
     const frame = {
-        postMessage(data: { eventName: PostMessageEventName; id: string; chatToken: { token: string } }) {
+        async postMessage(data: { eventName: PostMessageEventName; id: string; documentId: string; fileMetadata: { id: string }; chatToken: { chatId: string; token: string } }) {
             const reply = async (response: unknown) => {
                 const message = new MessageEvent("message", { origin, data: {
                     ...data, response, eventType: PostMessageEventType.Response, eventStatus: PostMessageEventStatus.Success
@@ -326,14 +332,20 @@ it.each([true, false])("settles framed transfers once on the original chat (fail
             };
             if (data.eventName === PostMessageEventName.CreateObject) {
                 uploads.push([data.id, data.chatToken.token]);
+                created.release();
+                await resume.promise;
                 void reply({ id: "file" });
             } else if (data.eventName === PostMessageEventName.GetViewStatus) {
+                checked.release();
+                await resume.promise;
                 void reply({ view_location: "view" });
             } else if (data.eventName === PostMessageEventName.UploadDocument) {
+                transfers.push([data.documentId, data.chatToken.chatId, data.chatToken.token]);
                 if (replies.has(data.eventName)) return void reply({ id: "file" });
                 replies.set(data.eventName, () => reply({ id: "file" }));
                 uploadStarted.release();
             } else if (data.eventName === PostMessageEventName.GetView) {
+                transfers.push([data.fileMetadata.id, data.chatToken.chatId, data.chatToken.token]);
                 replies.set(data.eventName, () => reply(blob));
                 downloadStarted.release();
             }
@@ -344,13 +356,27 @@ it.each([true, false])("settles framed transfers once on the original chat (fail
     const sdk = await startChatA();
     const upload = sdk.uploadFileAttachment(new File(["data"], "original.txt"));
     const download = sdk.downloadFileAttachment({ id: "file", name: "original.txt", type: "text/plain" });
-    await Promise.all([uploadStarted.promise, downloadStarted.promise]);
-    const restore = sdk.startChat({ liveChatContext: {
-        requestId: "request-B", sessionId: "session-B",
-        chatToken: { chatId: "chat-B", token: "token-B", acsEndpoint: "https://b.test" }
-    } });
-    if (failJoin) await expect(restore).rejects.toMatchObject({ message: "MessagingClientConversationJoinFailure" });
-    else await restore;
+    await Promise.all([created.promise, checked.promise]);
+    if (fresh) {
+        if (transition === "end then start") await sdk.endChat({ isSessionEnded: true });
+        sdk.OCClient.createConversation = jest.fn().mockResolvedValue({
+            ChatId: "chat-B", Token: "token-B", ACSEndpoint: "https://b.test", RegionGtms: "{}"
+        });
+        await sdk.startChat();
+        expect(dispose).not.toHaveBeenCalled();
+        resume.release();
+        await Promise.all([uploadStarted.promise, downloadStarted.promise]);
+    } else {
+        resume.release();
+        await Promise.all([uploadStarted.promise, downloadStarted.promise]);
+        const restore = sdk.startChat({ liveChatContext: {
+            requestId: "request-B", sessionId: "session-B",
+            chatToken: { chatId: "chat-B", token: "token-B", acsEndpoint: "https://b.test" }
+        } });
+        if (failJoin) await expect(restore).rejects.toMatchObject({ message: "MessagingClientConversationJoinFailure" });
+        else await restore;
+    }
+    expect(transfers).toEqual([["file", "chat-A", "token-A"], ["file", "chat-A", "token-A"]]);
     expect(dispose).not.toHaveBeenCalled();
     const finishUpload = replies.get(PostMessageEventName.UploadDocument)!;
     await finishUpload();
