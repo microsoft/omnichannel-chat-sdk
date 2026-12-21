@@ -927,19 +927,23 @@ describe('Chat session key', () => {
             if (outcome === 'never') expect(finished).toBe(false);
         });
 
-        it.each([200, 202, 204])('keeps the same timer after OCSDK rejects an empty %i response', async status => {
+        it.each([200, 202, 204])('renews the same chat after repeated bodyless HTTP %i responses', async status => {
             const sdk = await createRestoredPersistentChatSDK(storedContext);
             if (status === 204) sdk.reconnectId = null;
             const timers = jest.mocked(setInterval).mock.calls;
             const refresh = timers[timers.length - 1][0];
-            const empty = Object.assign(new Error('Empty data received from getChatToken'), { response: { status } });
-            const getToken = jest.spyOn(OCSDK.prototype, 'getChatToken').mockRejectedValueOnce(empty).mockRejectedValueOnce(empty);
+            tokenStatus = status;
+            tokenBodyless = true;
+            // Let the adapter finish without waiting on an OCSDK promise that can stay pending.
+            void refresh();
+            await new Promise<void>(resolve => setImmediate(resolve));
             await refresh();
-            expect(getToken).toHaveBeenCalledTimes(1);
-            await refresh();
-            expect(getToken).toHaveBeenCalledTimes(2);
+            expect(requestsMatching('/getchattoken/')).toHaveLength(2);
             expect(await sdk.getCurrentLiveChatContext()).toMatchObject(storedContext);
+            tokenStatus = 200;
+            tokenBodyless = false;
             await refresh();
+            expect(requestsMatching('/getchattoken/')).toHaveLength(3);
             expect(lastRequestMatching('/getchattoken/').headers).toMatchObject({
                 'oc-sessionid': 'session-A', authenticatedusertoken: 'authenticatedUserToken'
             });
