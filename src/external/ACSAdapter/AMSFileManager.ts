@@ -95,6 +95,10 @@ class AMSFileManager {
     }
 
     public async downloadFiles(files: IUploadedFile[]): Promise<File[]> {
+        if (this.operations.isRetired) {
+            this.logger?.failScenario(AMSFileManagerEvent.AMSDownload, { ExceptionDetails: ChatSDKErrorName.AttachmentClientNotLoaded });
+            return [];
+        }
         return Promise.all(files.map(file => this.operations.run(() => this.downloadFileFromAMS(file)))) as Promise<File[]>;
     }
 

@@ -1572,7 +1572,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             jest.spyOn(chatSDK.OCClient, 'sessionClose').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.ACSClient, 'initialize').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.ACSClient, 'joinConversation').mockRejectedValue(new ChatSDKError(ChatSDKErrorName.MessagingClientConversationJoinFailure));
-            jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
+            const initializeAMS = jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
 
             try {
                 await chatSDK.startChat();
@@ -1584,7 +1584,8 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(chatSDK.OCClient.createConversation).toHaveBeenCalledTimes(1);
             expect(chatSDK.ACSClient.initialize).toHaveBeenCalledTimes(1);
             expect(chatSDK.ACSClient.joinConversation).toHaveBeenCalledTimes(1);
-            expect(chatSDK.AMSClient.initialize).toHaveBeenCalledTimes(1);
+            expect(initializeAMS).toHaveBeenCalledTimes(1);
+            expect(chatSDK.AMSClient).toBeNull();
             expect(chatSDK.OCClient.sessionClose).toHaveBeenCalledTimes(1);
         });
 
@@ -1609,7 +1610,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             jest.spyOn(chatSDK.OCClient, 'sessionClose').mockRejectedValue(new Error('Cleanup failed'));
             jest.spyOn(chatSDK.ACSClient, 'initialize').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.ACSClient, 'joinConversation').mockRejectedValue(new Error('Async error message'));
-            jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
+            const initializeAMS = jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
             jest.spyOn(console, 'error').mockImplementation(); // Suppress console.error
 
             try {
@@ -1622,7 +1623,8 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(chatSDK.OCClient.createConversation).toHaveBeenCalledTimes(1);
             expect(chatSDK.ACSClient.initialize).toHaveBeenCalledTimes(1);
             expect(chatSDK.ACSClient.joinConversation).toHaveBeenCalledTimes(1);
-            expect(chatSDK.AMSClient.initialize).toHaveBeenCalledTimes(1);
+            expect(initializeAMS).toHaveBeenCalledTimes(1);
+            expect(chatSDK.AMSClient).toBeNull();
             expect(chatSDK.OCClient.sessionClose).toHaveBeenCalledTimes(1);
         });
 
@@ -1651,7 +1653,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             jest.spyOn(chatSDK.OCClient, 'sessionClose').mockRejectedValue(new Error('Cleanup failed'));
             jest.spyOn(chatSDK.ACSClient, 'initialize').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.ACSClient, 'joinConversation').mockRejectedValue(new Error('Async error message'));
-            jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
+            const initializeAMS = jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
 
             // Spy on telemetry error logging
             const telemetryErrorSpy = jest.spyOn(AriaTelemetry, 'error');
@@ -1667,7 +1669,8 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(chatSDK.OCClient.createConversation).toHaveBeenCalledTimes(1);
             expect(chatSDK.ACSClient.initialize).toHaveBeenCalledTimes(1);
             expect(chatSDK.ACSClient.joinConversation).toHaveBeenCalledTimes(1);
-            expect(chatSDK.AMSClient.initialize).toHaveBeenCalledTimes(1);
+            expect(initializeAMS).toHaveBeenCalledTimes(1);
+            expect(chatSDK.AMSClient).toBeNull();
             expect(chatSDK.OCClient.sessionClose).toHaveBeenCalledTimes(1);
 
             // Verify telemetry error logging was called for cleanup failure

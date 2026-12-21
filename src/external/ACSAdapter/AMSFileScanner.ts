@@ -42,6 +42,7 @@ class AMSFileScanner {
     }
 
     public async queueScan(): Promise<void> {
+        if (this.operations.isRetired) return;
         this.shouldQueueScan = true;
         try {
             await this.scanFiles();
@@ -49,7 +50,7 @@ class AMSFileScanner {
             console.error(e);
         } finally {
             await WebUtils.sleep(this.options?.pollingInterval || defaultScanPollingInterval);
-            this.shouldQueueScan && !this.test && await this.queueScan();
+            this.shouldQueueScan && !this.test && !this.operations.isRetired && await this.queueScan();
         }
     }
 

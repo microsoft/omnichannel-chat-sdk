@@ -14,6 +14,9 @@ import OCSDK from "@microsoft/ocsdk/lib/SDK";
 import LiveChatVersion from "../src/core/LiveChatVersion";
 import WebUtils from "../src/utils/WebUtils";
 import platform from "../src/utils/platform";
+import AMSFileScanner from "../src/external/ACSAdapter/AMSFileScanner";
+import AttachmentOperations from "../src/utils/AttachmentOperations";
+import { ACSConversation } from "../src/core/messaging/ACSClient";
 
 jest.mock("@azure/communication-chat", () => ({ ChatClient: jest.fn() }));
 jest.mock("@azure/communication-common", () => ({ AzureCommunicationTokenCredential: jest.fn() }));
@@ -27,6 +30,7 @@ function gate() {
 }
 
 afterEach(() => {
+    jest.useRealTimers();
     jest.restoreAllMocks();
     jest.resetAllMocks();
 });
@@ -298,6 +302,133 @@ it("discards the old recovery when a new session reuses the chat ID", async () =
     expect(createAMSClient).toHaveBeenCalledTimes(3);
 });
 
+it.each([false, true])("stops the retired scanner even with no files (removed last file: %s)", async remove => {
+    jest.useFakeTimers();
+    const operations = new AttachmentOperations();
+    const scanner = new AMSFileScanner(null, { pollingInterval: 100 }, operations);
+    const poll = jest.spyOn(scanner, "scanFiles");
+    if (remove) scanner.addOrUpdateFile("file", { id: "file", type: "text/plain" }, { status: "passed" });
+    await jest.advanceTimersByTimeAsync(101);
+    expect(poll).toHaveBeenCalledTimes(1);
+    if (remove) scanner.scanResults?.delete("file");
+    operations.retire(null);
+    await jest.advanceTimersByTimeAsync(500);
+    expect(poll).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+});
+
+it("discards a pending agent-end check after a direct start with the same IDs", async () => {
+    jest.mocked(createAMSClient).mockImplementation(async () => attachmentClient([]));
+    const sdk = await setupAttachmentRestore(false, async () => {});
+    const response = { ChatId: "chat-A", ACSEndpoint: "https://a.test", RegionGtms: "{}" };
+    jest.spyOn(OCSDK.prototype, "createConversation").mockImplementation(jest.fn()
+        .mockResolvedValueOnce({ ...response, Token: "token-A" }).mockResolvedValueOnce({ ...response, Token: "token-B" }));
+    await sdk.startChat();
+    const token = `test.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }))}.signature`;
+    sdk["authenticatedUserToken"] = token;
+    sdk.chatSDKConfig.getAuthToken = async () => token;
+    const update = jest.spyOn(ACSConversation.prototype, "registerOnThreadUpdate").mockResolvedValue(undefined);
+    const end = jest.fn();
+    await sdk.onAgentEndSession(end);
+    const listener = update.mock.calls[0][0];
+    if (typeof listener !== "function") throw new Error("Missing agent-end listener");
+    jest.useFakeTimers();
+    sdk.OCClient.getLWIDetails = jest.fn().mockRejectedValue({ response: { status: 401 } });
+    const agent = listener({});
+    await jest.advanceTimersByTimeAsync(5000);
+    await agent;
+    expect(sdk["pendingAgentEndCheck"]).not.toBeNull();
+    await sdk.startChat();
+    sdk.OCClient.getLWIDetails.mockResolvedValue({ State: "Closed" });
+    await expect(sdk.getConversationDetails()).resolves.toMatchObject({ state: "Closed" });
+    expect(end).not.toHaveBeenCalled();
+});
+
+it.each(["during success", "during error", "after success", "after error", "failed join", "failed reconnect"])(
+    "isolates direct starts with the same IDs (%s)", async outcome => {
+        const uploads: string[][] = [];
+        const first = attachmentClient(uploads);
+        const second = attachmentClient(uploads);
+        jest.mocked(createAMSClient).mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+        const join = gate();
+        const joining = gate();
+        const failed = outcome.startsWith("failed");
+        const reconnect = outcome === "failed reconnect";
+        let joins = 0;
+        const sdk = await setupAttachmentRestore(false, async () => {
+            if (++joins === 1) return;
+            joining.release();
+            await join.promise;
+            if (failed) throw new Error("Join failed");
+        });
+        sdk["liveChatConfig"] = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: "true" } };
+        sdk["isChatReconnect"] = reconnect;
+        sdk.chatSDKConfig.chatReconnect = { disable: false };
+        const response = { ChatId: "chat-A", ACSEndpoint: "https://a.test", RegionGtms: "{}" };
+        jest.spyOn(OCSDK.prototype, "createConversation").mockImplementation(jest.fn()
+            .mockResolvedValueOnce({ ...response, Token: "token-A" }).mockResolvedValueOnce({ ...response, Token: "token-B" }));
+        sdk.OCClient.sessionClose = jest.fn();
+        await sdk.startChat();
+        const active = await sdk.getCurrentLiveChatContext();
+        const called = gate();
+        const finish = gate();
+        const notify = jest.fn();
+        sdk.onChatTokenRenewed(notify);
+        sdk.onChatTokenRenewalStopped(notify);
+        const renewed = `test.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }))}.signature`;
+        const result = outcome.endsWith("error") ? jest.fn().mockRejectedValue({ response: { status: 403 } })
+            : jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: renewed });
+        jest.spyOn(OCSDK.prototype, "renewChatToken").mockImplementation(async () => {
+            called.release();
+            await finish.promise;
+            return result();
+        });
+        const renewal = refreshFirstCredential();
+        await called.promise;
+        const lookup = gate();
+        const started = gate();
+        sdk.OCClient.getLWIDetails = jest.fn(async () => {
+            started.release();
+            await lookup.promise;
+            return { State: "Closed" };
+        });
+        const end = jest.fn();
+        const update = jest.spyOn(ACSConversation.prototype, "registerOnThreadUpdate").mockResolvedValue(undefined);
+        await sdk.onAgentEndSession(end);
+        const listener = update.mock.calls[0][0];
+        if (typeof listener !== "function") throw new Error("Missing agent-end listener");
+        const agent = listener({});
+        await started.promise;
+        const replacement = sdk.startChat(reconnect ? { reconnectId: "reconnect" } : {});
+        await joining.promise;
+        const complete = async () => {
+            lookup.release();
+            finish.release();
+            await Promise.all([renewal, agent]);
+        };
+        if (outcome.startsWith("during")) await complete();
+        const during = await sdk.getCurrentLiveChatContext();
+        const disposed = jest.mocked(first.dispose).mock.calls.length;
+        join.release();
+        if (failed) await expect(replacement).rejects.toMatchObject({ message: "MessagingClientConversationJoinFailure" });
+        else await replacement;
+        if (!outcome.startsWith("during")) await complete();
+        expect(disposed).toBe(0);
+        expect(during).toEqual(active);
+        expect(end).toHaveBeenCalledTimes(reconnect ? 1 : 0);
+        expect(notify).toHaveBeenCalledTimes(reconnect ? 1 : 0);
+        expect(sdk.OCClient.sessionClose).toHaveBeenCalledTimes(outcome === "failed join" ? 1 : 0);
+        if (outcome === "failed join") {
+            expect(await sdk.getCurrentLiveChatContext()).toEqual({});
+            return;
+        }
+        const expected = reconnect ? renewed : "token-B";
+        expect(await sdk.getChatToken()).toMatchObject({ chatId: "chat-A", token: expected });
+        await sdk.uploadFileAttachment(new File(["data"], "new.txt"));
+        expect(uploads).toEqual([["chat-A", expected]]);
+        expect(first.dispose).toHaveBeenCalledTimes(reconnect ? 0 : 1);
+    });
+
 it.each(["failed restore", "restore", "end then start", "fresh start"])("settles framed transfers once on the original chat (%s)", async transition => {
     const failJoin = transition === "failed restore";
     const fresh = transition === "end then start" || transition === "fresh start";
@@ -359,9 +490,10 @@ it.each(["failed restore", "restore", "end then start", "fresh start"])("settles
     await Promise.all([created.promise, checked.promise]);
     if (fresh) {
         if (transition === "end then start") await sdk.endChat({ isSessionEnded: true });
-        sdk.OCClient.createConversation = jest.fn().mockResolvedValue({
+        jest.spyOn(OCSDK.prototype, "createConversation").mockImplementation(jest.fn().mockResolvedValue({
             ChatId: "chat-B", Token: "token-B", ACSEndpoint: "https://b.test", RegionGtms: "{}"
-        });
+        }));
+        sdk.OCClient.createConversation = OCSDK.prototype.createConversation;
         await sdk.startChat();
         expect(dispose).not.toHaveBeenCalled();
         resume.release();
