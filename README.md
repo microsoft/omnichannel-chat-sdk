@@ -632,6 +632,10 @@ await chatSDK.uploadFileAttachment(fileInfo);
 
 It downloads the file attachment of the incoming message as a Blob response.
 
+In V2, you can download attachments from the last joined chat after `endChat()` only if the SDK knows the token's absolute expiry. The SDK uses the numeric JWT `exp` and the renewal response's `ExpiresOn`, whichever comes first. It does not restart `ExpiresIn`. If the expiry is unknown, the SDK now discards the download credential at chat end. Download these files before you end the chat.
+
+Access ends at expiry or at the next `startChat()` attempt, even if that attempt fails. AMS enforces access for each request. The SDK does not renew the ended token or use it for uploads.
+
 ```ts
 const blobResponse = await chatsdk.downloadFileAttachment(message.fileMetadata);
 
@@ -645,6 +649,22 @@ fileReaderInstance.onload = () => {
     return <Image source={{uri: base64data}}/>
 }
 ```
+
+For Live Chat V2, require a scan verdict before the SDK downloads file bytes:
+
+```ts
+const blobResponse = await chatsdk.downloadFileAttachment(message.fileMetadata, { requireScanVerdict: true });
+```
+
+The SDK uses the scan verdict and view URL from the same status response. Only `scan.status === 'passed'` permits the download. Malware, in-progress, absent, and unknown verdicts reject without a file request. The status read and file request are not atomic.
+
+A passed scan permits the file request but does not guarantee a successful download. In both frameless and framed modes, AMS 1.0.0 rejects non-success HTTP responses before it reads the file bytes. The SDK reports `DownloadFileAttachmentFailed` without a scan failure reason.
+
+Live Chat V1 cannot provide this verdict. With `requireScanVerdict: true`, V1 rejects with message `DownloadFileAttachmentFailed` and reason `FileScanVerdictMissing` before downloading bytes.
+
+Failures keep the message `DownloadFileAttachmentFailed`. Scan failures also expose `reason`: `FileScanMalwareDetected`, `FileScanInProgress`, or `FileScanVerdictMissing`. The exported `FileScanFailureReason` const and `FileScanFailureReasonValue` type define these values.
+
+The exported `FileAttachmentDownloadError` interface describes the error. Its optional `cause` has type `unknown`, as in native `Error`. Scan failures contain a named Error cause. Other failures have no scan reason. Without `requireScanVerdict`, live download behavior does not change.
 
 ### Create Chat Adapter
 

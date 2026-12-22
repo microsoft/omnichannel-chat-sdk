@@ -8,6 +8,7 @@
 export interface RenewedChatToken {
     ChatId?: string;
     Token?: string;
+    ExpiresOn?: string;
     ExpiresIn?: string | number;
     VoiceVideoCallToken?: unknown;
 }
