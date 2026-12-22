@@ -3866,14 +3866,16 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 const token = `test.${btoa(JSON.stringify({ exp: expiry / 1000 }))}.signature`;
                 const file = { ...metadata, id: 'file-A' };
                 const requests: string[] = [];
+                let credential: string;
 
                 beforeEach(() => {
-                    jest.spyOn(Date, 'now').mockReturnValue(expiry - 1);
+                    jest.useFakeTimers({ now: expiry - 1, doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] });
+                    credential = token;
                     requests.length = 0;
                     jest.spyOn(global, 'fetch').mockImplementation(async (input, init) => {
                         const url = String(input);
                         const auth = new Headers(init?.headers).get('authorization');
-                        const owner = auth === `skype_token ${token}` ? 'A' : auth === 'skype_token token-B' ? 'B' : 'unknown';
+                        const owner = auth === `skype_token ${credential}` ? 'A' : auth === 'skype_token token-B' ? 'B' : 'unknown';
                         if (url.endsWith('/skypetokenauth')) return new Response();
                         const status = url.endsWith('/status');
                         requests.push(`${owner}:${status ? 'status' : 'bytes'}`);
@@ -3885,10 +3887,11 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
                 afterEach(() => {
                     global.window = originalWindow;
+                    jest.useRealTimers();
                     jest.restoreAllMocks();
                 });
 
-                async function endedChat(isSessionEnded = false) {
+                async function joinedChat() {
                     const sdk = new OmnichannelChatSDK(omnichannelConfig, { telemetry: { disable: true } });
                     sdk.getChatConfig = jest.fn();
                     sdk.isAMSClientAllowed = true;
@@ -3902,11 +3905,78 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                         ChatId: 'chat-B', Token: 'token-B', RegionGtms: JSON.stringify({ ams })
                     });
                     await sdk.startChat({ liveChatContext: {
-                        requestId: 'request-A', chatToken: { chatId: 'chat-A', token, expiresIn: '86400', regionGTMS: { ams } }
+                        requestId: 'request-A', sessionId: 'session-A',
+                        chatToken: { chatId: 'chat-A', token: credential, expiresIn: '86400', regionGTMS: { ams } }
                     } });
+                    return sdk;
+                }
+
+                async function endedChat(isSessionEnded = false) {
+                    const sdk = await joinedChat();
                     await sdk.endChat({ isSessionEnded });
                     return sdk;
                 }
+
+                it.each([
+                    ['opaque', 'opaque-A'],
+                    ['encrypted', 'header.encrypted.iv.cipher.tag'],
+                    ['missing exp', `test.${btoa('{}')}.signature`],
+                    ['string exp', `test.${btoa('{"exp":"1800000000"}')}.signature`],
+                    ['non-finite exp', `test.${btoa('{"exp":1e999}')}.signature`],
+                    ['out-of-range exp', `test.${btoa('{"exp":1e30}')}.signature`],
+                    ['expired', `test.${btoa(JSON.stringify({ exp: expiry / 1000 - 1 }))}.signature`]
+                ])('discards a token with %s at end without affecting active downloads or transcript routing', async (_, value) => {
+                    credential = value;
+                    const sdk = await joinedChat();
+                    expect(await (await sdk.downloadFileAttachment(file)).text()).toBe('file-A');
+                    await sdk.endChat();
+                    expect(sdk.joinedDownloadToken).toBeUndefined();
+                    sdk.OCClient.renewChatToken = jest.fn();
+                    sdk.OCClient.getChatToken = jest.fn();
+                    await expect(sdk.downloadFileAttachment(file)).rejects.toThrow('DownloadFileAttachmentFailed');
+                    expect(requests).toEqual(['A:status', 'A:bytes']);
+                    expect(sdk.createConfiguredAMSClient).toHaveBeenCalledTimes(1);
+                    expect(sdk.OCClient.renewChatToken).not.toHaveBeenCalled();
+                    expect(sdk.OCClient.getChatToken).not.toHaveBeenCalled();
+                    sdk.OCClient.getChatTranscripts = jest.fn(async () => sdk.OCClient.sessionId);
+                    await expect(sdk.getLiveChatTranscript({ liveChatContext: {
+                        requestId: 'request-A', chatToken: { chatId: 'chat-A', token: credential }
+                    } })).resolves.toBe('session-A');
+                    expect(sdk.OCClient.sessionId).toBeNull();
+                });
+
+                it('clears the credential at expiry without a download or a second end', async () => {
+                    const sdk = await endedChat();
+                    expect(sdk.joinedDownloadToken).toBeDefined();
+                    jest.advanceTimersByTime(1);
+                    expect(sdk.joinedDownloadToken).toBeUndefined();
+                    expect(requests).toEqual([]);
+                    await expect(sdk.downloadFileAttachment(file)).rejects.toThrow('DownloadFileAttachmentFailed');
+                    expect(sdk.createConfiguredAMSClient).toHaveBeenCalledTimes(1);
+                });
+
+                it('keeps a long expiry across the maximum timer delay', async () => {
+                    const lifetime = 30 * 86400000;
+                    jest.setSystemTime(expiry - lifetime);
+                    const sdk = await endedChat();
+                    jest.advanceTimersByTime(lifetime - 1);
+                    expect(await (await sdk.downloadFileAttachment(file)).text()).toBe('file-A');
+                    jest.advanceTimersByTime(1);
+                    expect(sdk.joinedDownloadToken).toBeUndefined();
+                });
+
+                it('does not let an old timer clear the next ended chat', async () => {
+                    const sdk = await endedChat();
+                    credential = `test.${btoa(JSON.stringify({ exp: expiry / 1000 + 60 }))}.signature`;
+                    await sdk.startChat({ liveChatContext: {
+                        requestId: 'request-A', chatToken: { chatId: 'chat-A', token: credential, regionGTMS: { ams } }
+                    } });
+                    await sdk.endChat({ isSessionEnded: true });
+                    jest.advanceTimersByTime(1);
+                    expect(await (await sdk.downloadFileAttachment(file)).text()).toBe('file-A');
+                    jest.advanceTimersByTime(60000);
+                    expect(sdk.joinedDownloadToken).toBeUndefined();
+                });
 
                 it.each([false, true])('allows only downloads until the next start (already ended: %p)', async alreadyEnded => {
                     const sdk = await endedChat(alreadyEnded);
@@ -3929,7 +3999,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                     const sdk = await endedChat();
                     sdk.OCClient.renewChatToken = jest.fn();
                     sdk.OCClient.getChatToken = jest.fn();
-                    jest.mocked(Date.now).mockReturnValue(expiry);
+                    jest.setSystemTime(expiry);
                     await expect(sdk.downloadFileAttachment(file)).rejects.toThrow('DownloadFileAttachmentFailed');
                     expect(requests).toEqual([]);
                     expect(sdk.createConfiguredAMSClient).toHaveBeenCalledTimes(1);
@@ -3950,7 +4020,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                     });
                     const transfer = sdk.downloadFileAttachment(file, { requireScanVerdict: true });
                     await started;
-                    if (transition === 'expiry') jest.mocked(Date.now).mockReturnValue(expiry);
+                    if (transition === 'expiry') jest.advanceTimersByTime(1);
                     else await sdk.startChat();
                     finishStatus(Response.json({ view_location: `${ams}/v1/objects/file-A/bytes`, scan: { status: 'passed' } }));
                     if (transition === 'expiry') {
@@ -3979,6 +4049,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                     const lookup = new Promise((_, reject) => { rejectLookup = reject; });
                     sdk.OCClient.getLWIDetails.mockReturnValue(lookup);
                     const start = sdk.startChat({ liveChatContext: { requestId: 'request-B', chatToken: { chatId: 'chat-B', token: 'token-B' } } });
+                    expect(sdk.joinedDownloadToken).toBeUndefined();
                     await expect(sdk.downloadFileAttachment(file)).rejects.toThrow('DownloadFileAttachmentFailed');
                     rejectLookup(new Error('lookup failed'));
                     await expect(start).rejects.toMatchObject({ message: ChatSDKErrorName.ConversationDetailsRetrievalFailure });

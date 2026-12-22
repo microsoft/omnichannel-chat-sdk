@@ -30,7 +30,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- V2 hosts can download attachments after `endChat()` until the existing token expires or the next `startChat()` attempt begins. This access does not permit uploads or token renewal.
+- V2 downloads after `endChat()` stop at token expiry or the next `startChat()` attempt. If the absolute expiry is unknown, download files before `endChat()`. The SDK now discards that download credential at chat end. Post-chat access does not permit uploads or token renewal.
 - When `useCreateConversation.disable` is true, a direct V2 replacement now requests its own token before `sessionInit` and joins with that token.
 - Preserve success and scan-failure telemetry for overlapping attachment downloads.
 - Overlapping AMS recovery attempts across chat sessions now report separate `InitializeMessagingClient` results and elapsed times. Each sequential `initialize()` call reports its own result even when it shares a handshake.

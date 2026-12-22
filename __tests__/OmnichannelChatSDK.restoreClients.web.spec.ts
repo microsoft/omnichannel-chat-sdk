@@ -496,27 +496,46 @@ it.each(["during success", "during error", "after success", "after error", "fail
         expect(first.dispose).toHaveBeenCalledTimes(reconnect ? 0 : 1);
     });
 
-it("keeps the renewed AMS credential, not a later prefetch, for downloads after end", async () => {
+it.each([
+    { duringJoin: true, issuerLifetime: 120000 },
+    { duringJoin: false, issuerLifetime: 120000 },
+    { duringJoin: false, issuerLifetime: 7200000 },
+    { duringJoin: false, issuerLifetime: 0 }
+])("keeps the renewed AMS credential until the earlier cutoff (during join: $duringJoin, issuer lifetime: $issuerLifetime)", async ({ duringJoin, issuerLifetime }) => {
+    jest.useFakeTimers({ now: 1700000000000 });
     const download = attachmentClient([]);
     const blob = new Blob(["file"]);
     download.getViewStatus = jest.fn().mockResolvedValue({ view_location: "view" });
     download.getView = jest.fn().mockResolvedValue(blob);
     jest.mocked(createAMSClient).mockResolvedValueOnce(attachmentClient([])).mockResolvedValueOnce(download);
-    const sdk = await setupAttachmentRestore(false, jest.fn());
+    const sdk = await setupAttachmentRestore(false, async () => {
+        if (duringJoin) await refreshFirstCredential();
+    });
     sdk["liveChatConfig"] = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: "true" } };
     const renewed = `test.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }))}.signature`;
-    jest.spyOn(OCSDK.prototype, "renewChatToken").mockImplementation(jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: renewed }));
+    const expiresOn = new Date(Date.now() + issuerLifetime).toISOString();
+    jest.spyOn(OCSDK.prototype, "renewChatToken").mockImplementation(jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: renewed, ExpiresOn: expiresOn }));
     await sdk.startChat({ liveChatContext: savedChat("A") });
-    await refreshFirstCredential();
+    if (!duringJoin) await refreshFirstCredential();
     sdk.OCClient.getChatToken = jest.fn().mockResolvedValue({ ChatId: "chat-B", Token: "token-B", RegionGtms: "{}" });
     await sdk.getChatToken(false);
     await sdk.endChat({ isSessionEnded: true });
     const file = { id: "file", type: "text/plain" };
+    if (!issuerLifetime) {
+        expect(sdk["joinedDownloadToken"]).toBeUndefined();
+        await expect(sdk.downloadFileAttachment(file)).rejects.toThrow("DownloadFileAttachmentFailed");
+        expect(createAMSClient).toHaveBeenCalledTimes(1);
+        return;
+    }
     await expect(sdk.downloadFileAttachment(file)).resolves.toBe(blob);
     const expected = expect.objectContaining({ chatId: "chat-A", token: renewed });
     expect(download.getViewStatus).toHaveBeenCalledWith(file, expected);
     expect(download.getView).toHaveBeenCalledWith(file, "view", expected);
     expect(download.dispose).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(Math.min(issuerLifetime, 3600000));
+    expect(sdk["joinedDownloadToken"]).toBeUndefined();
+    await expect(sdk.downloadFileAttachment(file)).rejects.toThrow("DownloadFileAttachmentFailed");
+    expect(createAMSClient).toHaveBeenCalledTimes(2);
     expect(OCSDK.prototype.renewChatToken).toHaveBeenCalledTimes(1);
 });
 

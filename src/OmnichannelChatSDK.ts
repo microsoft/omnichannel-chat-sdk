@@ -199,7 +199,9 @@ class OmnichannelChatSDK {
     private reconnectId: null | string = null;
     // Session key of the most recently ended chat. MRT validates it on transcript calls made after endChat.
     private endedChatSessionKey: { chatId: string; requestId: string; token: string; sessionId: string } | null = null;
-    private joinedDownloadToken?: OmnichannelChatToken;
+    private joinedDownloadToken?: { credential: OmnichannelChatToken; expiresOn?: number };
+    private downloadExpiryTimer?: ReturnType<typeof setTimeout>;
+    private readonly renewalExpiries = new WeakMap<IChatToken, number>();
     private attachmentOperations = new AttachmentOperations();
     private refreshTokenTimer: NodeJS.Timeout | string | number | null = null;
     private ocConfiguration!: ISDKConfiguration;
@@ -451,8 +453,40 @@ class OmnichannelChatSDK {
     }
 
     // A prefetched token or a failed join must not change the last joined chat's AMS credential.
-    private rememberDownloadToken({ chatId, token, amsEndpoint, regionGTMS }: IChatToken): void {
-        this.joinedDownloadToken = chatId && token ? { chatId, token, amsEndpoint: amsEndpoint || regionGTMS?.ams } : undefined;
+    private rememberDownloadToken(chatToken: IChatToken): void {
+        const { chatId, token, amsEndpoint, regionGTMS } = chatToken;
+        // ExpiresIn is the original lifetime, not the time remaining at restore or end.
+        const issuerExpiry = this.renewalExpiries.get(chatToken);
+        const exp = getChatTokenExpiresOnInMs(token);
+        const jwtExpiry = exp !== undefined && Number.isFinite(new Date(exp).getTime()) ? exp : undefined;
+        const expiresOn = issuerExpiry === undefined ? jwtExpiry : Math.min(issuerExpiry, jwtExpiry ?? issuerExpiry);
+        this.joinedDownloadToken = chatId && token ? {
+            credential: { chatId, token, amsEndpoint: amsEndpoint || regionGTMS?.ams },
+            expiresOn
+        } : undefined;
+    }
+
+    private clearDownloadToken(): void {
+        if (this.downloadExpiryTimer !== undefined) clearTimeout(this.downloadExpiryTimer);
+        this.downloadExpiryTimer = undefined;
+        this.joinedDownloadToken = undefined;
+    }
+
+    private scheduleDownloadExpiry(): void {
+        const download = this.joinedDownloadToken;
+        if (!download || this.downloadExpiryTimer !== undefined) return;
+        const remaining = (download.expiresOn ?? 0) - Date.now();
+        if (!Number.isFinite(remaining) || remaining <= 0) {
+            this.clearDownloadToken();
+            return;
+        }
+        // Timer delays have a signed 32-bit limit. Recheck absolute time after each wake.
+        this.downloadExpiryTimer = setTimeout(() => {
+            if (this.joinedDownloadToken !== download) return;
+            this.downloadExpiryTimer = undefined;
+            this.scheduleDownloadExpiry();
+        }, Math.min(Math.ceil(remaining), 2147483647));
+        this.downloadExpiryTimer.unref?.();
     }
 
     private createConfiguredAMSClient() {
@@ -496,7 +530,7 @@ class OmnichannelChatSDK {
                         throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
                     }
                     this.AMSClient = client;
-                    if (recoveringForChat && this.conversation && this.joinedDownloadToken?.chatId === chatId) {
+                    if (recoveringForChat && this.conversation && this.joinedDownloadToken?.credential.chatId === chatId) {
                         this.rememberDownloadToken(this.chatToken);
                     }
                     this.debug && console.timeEnd("ams_creation");
@@ -787,7 +821,7 @@ class OmnichannelChatSDK {
     }
 
     private async internalStartChat(optionalParams: StartChatOptionalParams = {}): Promise<void> {
-        if (!this.conversation) this.joinedDownloadToken = undefined;
+        if (!this.conversation) this.clearDownloadToken();
         this.isEndingChat = false;
 
         this.scenarioMarker.startScenario(TelemetryEvent.StartChat, {
@@ -1200,7 +1234,7 @@ class OmnichannelChatSDK {
         this.ACSClient = acsClient;
         this.conversation = conversation;
         if (this.liveChatVersion === LiveChatVersion.V2 && this.isAMSClientAllowed) {
-            this.rememberDownloadToken(initializedToken);
+            this.rememberDownloadToken(restore?.chatToken ?? initializedToken);
         }
         this.chatTokenUnauthorizedRecovery = recovery;
         if (previousOperations !== this.attachmentOperations) previousOperations.retire(previousAttachment);
@@ -1455,7 +1489,8 @@ class OmnichannelChatSDK {
                 this.isEndingChat = false;
                 this.deliverDeferredAgentEndSession();
             } else {
-                if (alwaysRelease) this.joinedDownloadToken = undefined;
+                if (alwaysRelease) this.clearDownloadToken();
+                else this.scheduleDownloadExpiry();
                 this.releaseEndedChat(requestIdBeforeClose);
             }
         }
@@ -1955,11 +1990,17 @@ class OmnichannelChatSDK {
                         expiresIn: renewed.ExpiresIn !== undefined && renewed.ExpiresIn !== null ? String(renewed.ExpiresIn) : token.expiresIn,
                         voiceVideoCallToken: renewed.VoiceVideoCallToken ?? token.voiceVideoCallToken
                     };
+                    // Keep issuer metadata with this exact renewal, including while a join is pending.
+                    if (typeof renewed.ExpiresOn === "string") {
+                        const expiresOn = Date.parse(renewed.ExpiresOn);
+                        if (Number.isFinite(expiresOn)) this.renewalExpiries.set(updated, expiresOn);
+                    }
                     if (pending) {
                         pending.chatToken = updated;
                         return;
                     }
                     this.chatToken = updated;
+                    if (this.conversation && this.joinedDownloadToken?.credential.chatId === chatId) this.rememberDownloadToken(updated);
                     this.refreshAttachmentClientToken(chatId);
                     this.notifyChatTokenRenewed(requestId, chatId);
                 },
@@ -2084,7 +2125,6 @@ class OmnichannelChatSDK {
             };
 
             this.scenarioMarker.startScenario(TelemetryEvent.RefreshAttachmentClientToken, telemetryData);
-            if (this.conversation && this.joinedDownloadToken?.chatId === chatId) this.rememberDownloadToken(chatToken);
             Promise.resolve()
                 .then(() => amsClient.initialize({ chatToken: chatToken as OmnichannelChatToken }))
                 .then(() => {
@@ -3319,13 +3359,12 @@ class OmnichannelChatSDK {
                     exceptionThrowers.throwFeatureDisabled(scenarioMarker, TelemetryEvent.DownloadFileAttachment, "Enable support for attachment upload and receive in the widget configuration.");
                 }
                 // Keep the ended token off the shared client, even if a new chat joins between requests.
-                const endedToken = this.conversation ? undefined : this.joinedDownloadToken;
+                const download = this.conversation ? undefined : this.joinedDownloadToken;
+                const endedToken = download?.credential;
                 if (!this.conversation && !endedToken) throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
-                // ExpiresIn is the original lifetime, not the time remaining at restore or end.
-                const expiresOn = endedToken && getChatTokenExpiresOnInMs(endedToken.token);
                 const rejectExpiredDownload = (): void => {
-                    if (expiresOn !== undefined && Date.now() >= expiresOn) {
-                        if (this.joinedDownloadToken === endedToken) this.joinedDownloadToken = undefined;
+                    if (download && (download.expiresOn === undefined || Date.now() >= download.expiresOn)) {
+                        if (this.joinedDownloadToken === download) this.clearDownloadToken();
                         throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
                     }
                 };
