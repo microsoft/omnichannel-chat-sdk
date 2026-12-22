@@ -348,6 +348,13 @@ export class ACSAdapterLogger {
         this.scenarioMarker?.useTelemetry(this.telemetry);
     }
 
+    public recordRejectedOperation(event: string, reason: string): void {
+        const scope = this.scenarioMarker?.createScope();
+        const properties = { RequestId: this.requestId, ChatId: this.chatId };
+        scope?.startScenario(event, properties);
+        scope?.failScenario(event, { ...properties, ExceptionDetails: reason });
+    }
+
     public logEvent(logLevel: LogLevel, event: any): void {  // eslint-disable-line @typescript-eslint/no-explicit-any
         /* istanbul ignore next */
         this.debug && console.log(`[ACSAdapterLogger][logClientSdkTelemetryEvent][${logLevel}]`);
