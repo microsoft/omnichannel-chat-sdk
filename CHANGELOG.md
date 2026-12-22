@@ -42,6 +42,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 - A same-chat token refresh keeps a newer authentication nonce from a receipt or details response. Conversation details use the nonce at dispatch, including after an authentication retry. A saved-context lookup can finish after the active chat ends without changing its credentials.
 - Late token, conversation details and read receipt responses no longer change the next chat's credentials. Read receipts cannot retry against a replacement chat.
 - Retired ACS conversations stop notifications and release their credentials. Rejected AMS downloads record a separate failure without interrupting an active download's telemetry.
+- An accepted V2 attachment upload keeps its original chat credential through the final message send. Chat replacement and chat end do not wait for the upload.
 - Include the configuration and response declarations in the npm package so TypeScript can resolve the public types, including `GetUnreadMessageCountResponse`.
 - Authenticated restores keep the candidate chat's nonce separate until the SDK switches sessions. Failed ownership checks and failed V2 joins leave the active chat's nonce intact.
 - V2 downloads after `endChat()` stop at token expiry or the next `startChat()` attempt. If the absolute expiry is unknown, download files before `endChat()`. The SDK now discards that download credential at chat end. Post-chat access does not permit uploads or token renewal.

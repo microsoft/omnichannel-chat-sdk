@@ -80,6 +80,7 @@ export class ACSConversation {
     private eventListeners: EventListenersMapping;
     private keepPolling = false;
     private disconnected = false;
+    private pendingUploads = 0;
     private pollingTimer: NodeJS.Timeout | number | null = null;
     private streamSequenceCounters: Map<string, number> = new Map();
     private finalizedMessageIds: Set<string> = new Set();
@@ -759,12 +760,25 @@ export class ACSConversation {
         return undefined;
     }
 
+    public async withUploadCredential<T>(upload: () => Promise<T>): Promise<T> {
+        this.pendingUploads++;
+        try {
+            return await upload();
+        } finally {
+            this.pendingUploads--;
+            if (this.disconnected && !this.pendingUploads) {
+                void releaseResources(this.tokenCredential, null, this.logger);
+            }
+        }
+    }
+
     public async disconnect(): Promise<void> {
         if (this.disconnected) return;
         this.logger?.startScenario(ACSClientEvent.Disconnect);
         this.disconnected = true;
-        // Retire recovery before the first await. Signaling teardown must not hold the start/end lock.
-        void releaseResources(this.tokenCredential, this.chatClient, this.logger);
+        // Stop signaling now. An accepted upload still needs its original credential for the final ACS message.
+        if (this.tokenCredential instanceof ChatTokenUnauthorizedRecoveryCredential) this.tokenCredential.stopRecovery();
+        void releaseResources(this.pendingUploads ? null : this.tokenCredential, this.chatClient, this.logger);
 
         try {
             for (const [event, listeners] of Object.entries(this.eventListeners)) {

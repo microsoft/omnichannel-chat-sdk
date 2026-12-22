@@ -3251,7 +3251,10 @@ class OmnichannelChatSDK {
     }
 
     public async uploadFileAttachment(fileInfo: IFileInfo | File): Promise<UploadFileAttachmentResponse> {
-        return this.attachmentOperations.run(() => this.uploadAttachment(fileInfo));
+        const conversation = this.conversation;
+        const upload = () => this.uploadAttachment(fileInfo);
+        return this.attachmentOperations.run(() => conversation && "withUploadCredential" in conversation
+            ? conversation.withUploadCredential(upload) : upload());
     }
 
     private async uploadAttachment(fileInfo: IFileInfo | File): Promise<UploadFileAttachmentResponse> {

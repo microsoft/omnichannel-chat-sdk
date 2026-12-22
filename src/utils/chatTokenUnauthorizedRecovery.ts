@@ -205,7 +205,7 @@ export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUna
             }
 
             const response = await next(request);
-            if (credential?.isDisposed) return response;
+            if (credential?.isRecoveryStopped) return response;
             if (sentToken) {
                 recovery.reportTokenResult(sentToken, response.status !== 401);
             }
@@ -215,7 +215,7 @@ export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUna
             }
 
             const token = await recovery.recover(sentToken, UnauthorizedRecoverySource.ChatRequest);
-            if (credential?.isDisposed || !token || token === sentToken) {
+            if (credential?.isRecoveryStopped || !token || token === sentToken) {
                 return response;
             }
 
@@ -238,6 +238,7 @@ export class ChatTokenUnauthorizedRecoveryCredential implements CommunicationTok
     private credential: CommunicationTokenCredential;
     private recovery: ChatTokenUnauthorizedRecovery;
     private disposed = false;
+    private recoveryStopped = false;
 
     public constructor(credential: CommunicationTokenCredential, recovery: ChatTokenUnauthorizedRecovery) {
         this.credential = credential;
@@ -252,14 +253,14 @@ export class ChatTokenUnauthorizedRecoveryCredential implements CommunicationTok
             // The Azure credential rejects an expired fallback before an HTTP request can return 401.
             if (!(error instanceof Error)
                 || error.message !== "The token returned from the tokenRefresher is expired."
-                || this.disposed
+                || this.isRecoveryStopped
                 || options?.abortSignal?.aborted) {
                 throw error;
             }
             const token = await this.recovery.recover(undefined, UnauthorizedRecoverySource.TokenExpired);
             const expiresOnTimestamp = token ? getChatTokenExpiresOnInMs(token) : undefined;
             if (!token || expiresOnTimestamp === undefined || !isChatTokenUsable(token)
-                || this.disposed || options?.abortSignal?.aborted) {
+                || this.isRecoveryStopped || options?.abortSignal?.aborted) {
                 throw error;
             }
             return { token, expiresOnTimestamp };
@@ -272,6 +273,14 @@ export class ChatTokenUnauthorizedRecoveryCredential implements CommunicationTok
 
     public get isDisposed(): boolean {
         return this.disposed;
+    }
+
+    public stopRecovery(): void {
+        this.recoveryStopped = true;
+    }
+
+    public get isRecoveryStopped(): boolean {
+        return this.recoveryStopped || this.disposed;
     }
 
     public dispose(): void {

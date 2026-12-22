@@ -98,7 +98,7 @@ describe('ACSClient', () => {
 
         const createJwt = (seconds: number) => `header.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + seconds })).toString('base64')}.signature`;
 
-        it('does not replay a late ACS 401 or return a pending credential after disconnect', async () => {
+        const joinWithRecovery = async () => {
             const initialToken = createJwt(3600);
             const refreshToken = jest.fn().mockResolvedValue(createJwt(7200));
             const unauthorizedRecovery = createChatTokenUnauthorizedRecovery({ initialToken, refreshToken });
@@ -113,20 +113,44 @@ describe('ACSClient', () => {
             const conversation = await client.joinConversation({ id: 'id', threadId: 'thread', pollingInterval: 1000 });
             const policy = args[2].additionalPolicies[0].policy;
             const request = { headers: new Map([['Authorization', `Bearer ${initialToken}`]]) };
+            return { initialToken, refreshToken, unauthorizedRecovery, credential: args[1], raw, chat, conversation, policy, request };
+        };
+
+        it('does not replay a late ACS 401 or return a pending credential after disconnect', async () => {
+            const { refreshToken, unauthorizedRecovery, credential, raw, conversation, policy, request } = await joinWithRecovery();
             let finish!: () => void;
             const next = jest.fn().mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ status: 401 }); }))
                 .mockResolvedValue({ status: 200 });
             const response = policy.sendRequest(request, next);
             unauthorizedRecovery.observeToken(createJwt(7200));
-            const pending = args[1].getToken();
+            const pending = credential.getToken();
             const disconnect = conversation.disconnect();
-            const credential = expect(pending).rejects.toThrow();
+            const rejected = expect(pending).rejects.toThrow();
             await disconnect;
             finish();
-            await Promise.all([credential, expect(response).resolves.toMatchObject({ status: 401 })]);
+            await Promise.all([rejected, expect(response).resolves.toMatchObject({ status: 401 })]);
             expect(next).toHaveBeenCalledTimes(1);
             expect(refreshToken).not.toHaveBeenCalled();
             expect(raw.dispose).toHaveBeenCalledTimes(1);
+        });
+
+        it('stops recovery at disconnect and disposes the credential after the last accepted upload fails', async () => {
+            const { initialToken, refreshToken, credential, raw, chat, conversation, policy, request } = await joinWithRecovery();
+            const next = jest.fn().mockResolvedValue({ status: 401 });
+            let fail!: (error: Error) => void;
+            const lastUpload = conversation.withUploadCredential(() => new Promise((_, reject) => { fail = reject; }));
+            const firstUpload = conversation.withUploadCredential(() => credential.getToken());
+            await conversation.disconnect();
+            await expect(firstUpload).resolves.toMatchObject({ token: initialToken });
+            expect(raw.dispose).not.toHaveBeenCalled();
+            expect(chat.stopRealtimeNotifications).toHaveBeenCalledTimes(1);
+            await expect(policy.sendRequest(request, next)).resolves.toMatchObject({ status: 401 });
+            expect(next).toHaveBeenCalledTimes(1);
+            expect(refreshToken).not.toHaveBeenCalled();
+            fail(new Error('Upload failed'));
+            await expect(lastUpload).rejects.toThrow('Upload failed');
+            expect(raw.dispose).toHaveBeenCalledTimes(1);
+            await expect(credential.getToken()).rejects.toThrow('Chat credential disposed');
         });
 
         it('recovers simultaneous signaling and REST 401s with one shared renewal', async () => {
