@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ## [2.2.0] - 2026-12-23
 
+This release uses 2.2.0 because it retains existing entry points and error names and corrects how the SDK classifies saved-chat lookup failures. A transient failure does not invalidate a saved chat. Review the error mappings and the download limits after `endChat()` before upgrading.
+
 Error-name summary for hosts that match `ChatSDKError` names. No error name is renamed or removed since 2.1.0. Three names are new: `AuthenticationExpired`, `AuthenticationFailure` and `ConversationClosureRetryable`. Three call paths change the name they throw: `getUnreadMessageCount()` (before initialization: `UninitializedChatSDK`, was `UndefinedAuthToken`; HTTP 401/403: `AuthenticationFailure`; HTTP 404 with `Unsupported`: `FeatureDisabled`), `startChat({ liveChatContext })` (conversation-details lookup failures other than HTTP 404: `ConversationDetailsRetrievalFailure`, was `InvalidConversation`), and `endChat()` (an HTTP 401 with session retention: `AuthenticationExpired`; a retryable closure failure: `ConversationClosureRetryable`; both were `ConversationClosureFailure`). The two `endChat()` names apply only when `authTokenPreflight.retainSessionOnAuthExpired` / `retainSessionOnRetryableCloseFailure` is set (both default to `false`); default behavior is unchanged.
 
 ### Added
@@ -17,7 +19,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 
 ### Changed
 
-- **Breaking change for hosts with a restrictive Content Security Policy (CSP):** AMS Client 1.0.0 loads `livechatwidget/amsclient/1.0.0/iframe.html` from the supported regional widget snippet origin. Before upgrading, allow that origin in `frame-src`. For missing or unsupported snippets or `disableAMSRegionBasedUrl: true`, allow `https://oc-cdn-ocprod.azureedge.net` instead. The old `comms.omnichannelengagementhub.com` origin alone no longer works. A blocked iframe can cause sequential SDK initialization to fail. Parallel initialization continues and records the attachment client failure.
+- **Breaking change for hosts with a restrictive Content Security Policy (CSP):** AMS Client 1.0.0 loads `livechatwidget/amsclient/1.0.0/iframe.html` from the supported regional widget snippet origin. Standard Live Chat Widget hosts that already allow that origin in `frame-src` need no change for this iframe. Permission in `script-src` alone does not permit the iframe. Before upgrading, allow that origin in `frame-src`. For missing or unsupported snippets or `disableAMSRegionBasedUrl: true`, allow `https://oc-cdn-ocprod.azureedge.net` instead. The old `comms.omnichannelengagementhub.com` origin alone no longer works. A blocked iframe can cause sequential SDK initialization to fail. Parallel initialization continues and records the attachment client failure.
 - **Saved chat recovery:** If `startChat({ liveChatContext })` reports `ConversationDetailsRetrievalFailure` after a transient non-404 lookup failure, keep the nonempty saved context. On reload, retry the same chat with that context. Clear it only for a confirmed invalid chat (including HTTP 404) or a closed chat.
 - Updated the SDK development tools, the local `axios` and `js-yaml` overrides, and the Playwright harness Babel and YAML dependencies.
 - Main prereleases now publish with the npm `next` dist-tag and create a GitHub prerelease. Stable release tags use `latest`. Existing versions are not retagged.
@@ -37,6 +39,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 ### Fixed
 
 - Concurrent `getChatToken(false)` calls in the same chat return the first successful refresh without overwriting its session key or nonce. Overlapping authentication refreshes across sessions report separate telemetry results.
+- A same-chat token refresh keeps a newer authentication nonce from a receipt or details response. Conversation details use the nonce at dispatch, including after an authentication retry. A saved-context lookup can finish after the active chat ends without changing its credentials.
 - Late token, conversation details and read receipt responses no longer change the next chat's credentials. Read receipts cannot retry against a replacement chat.
 - Retired ACS conversations stop notifications and release their credentials. Rejected AMS downloads record a separate failure without interrupting an active download's telemetry.
 - Include the configuration and response declarations in the npm package so TypeScript can resolve the public types, including `GetUnreadMessageCountResponse`.
