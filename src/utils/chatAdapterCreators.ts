@@ -65,6 +65,51 @@ interface UploadState {
     setState(key: "acs.chatThreadClient", thread: ChatThreadClient): void;
 }
 
+function withAdapterMethod<T extends object, K extends keyof T>(client: T, name: K, method: T[K]): T {
+    return new Proxy(client, {
+        get(target, key) {
+            if (key === name) return method;
+            const value = Reflect.get(target, key);
+            return typeof value === "function" ? value.bind(target) : value;
+        }
+    });
+}
+
+// ACS next() can fetch another page before it returns, even for an empty page.
+// Stop at each page boundary before beta.8 can report a retired poll to its global subscriber.
+async function* pollMessages(messages: ReturnType<ChatThreadClient["listMessages"]>, retired: () => boolean) {
+    const pages = messages.byPage();
+    while (!retired()) {
+        let page;
+        try {
+            page = await pages.next();
+        } catch (error) {
+            if (retired()) return;
+            throw error;
+        }
+        if (page.done) return;
+        for (const message of page.value) {
+            if (retired()) return;
+            yield message;
+        }
+    }
+}
+
+function adapterPollingClient(client: ChatClient, retired: () => boolean): ChatClient {
+    return withAdapterMethod(client, "getChatThreadClient", id => {
+        const thread = client.getChatThreadClient(id);
+        return withAdapterMethod(thread, "listMessages", options => {
+            const messages = thread.listMessages(options);
+            const poll = pollMessages(messages, retired);
+            return {
+                next: () => poll.next(),
+                [Symbol.asyncIterator]() { return this; },
+                byPage: settings => messages.byPage(settings)
+            };
+        });
+    });
+}
+
 const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatSDKConfig: ChatSDKConfig, liveChatVersion: LiveChatVersion, protocol: string, telemetry: typeof AriaTelemetry, scenarioMarker: ScenarioMarker, omnichannelConfig: OmnichannelConfig, chatToken: IChatToken, fileManager: AMSFileManager, chatClient: ChatClient, logger: ACSAdapterLogger, conversation?: ACSConversation, isConversationRetired?: () => boolean): Promise<unknown> => {
     const adapterParams = optionalParams.ACSAdapter;
     const options = adapterParams ? adapterParams.options : {};
@@ -162,7 +207,7 @@ const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatS
 
             errorEventSubscriber,
             ACSParticipantDisplayName.Customer,
-            chatClient,
+            chatClient && adapterPollingClient(chatClient, retired),
             logger,
             featuresOption,
         );
