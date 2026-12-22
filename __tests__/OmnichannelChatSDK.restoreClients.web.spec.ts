@@ -69,6 +69,7 @@ async function setupAttachmentRestore(parallel: boolean, onJoin: () => Promise<v
     jest.mocked(ChatClient).mockImplementation(function (this: ChatClient) {
         this.getChatThreadClient = jest.fn().mockReturnValue({ sendMessage: jest.fn() });
         this.startRealtimeNotifications = onJoin;
+        this.stopRealtimeNotifications = jest.fn();
         return this;
     });
     const sdk = new OmnichannelChatSDK({ orgUrl: "https://org.test", orgId: "org", widgetId: "widget" }, { telemetry: { disable: true } });
@@ -82,6 +83,34 @@ async function setupAttachmentRestore(parallel: boolean, onJoin: () => Promise<v
 const savedChat = (id: string) => ({
     requestId: `request-${id}`, sessionId: `session-${id}`,
     chatToken: { chatId: `chat-${id}`, token: `token-${id}`, acsEndpoint: "https://a.test" }
+});
+
+it.each(["joined", "stop fails", "join fails"])("releases only retired ACS resources on replacement: %s", async outcome => {
+    jest.mocked(AzureCommunicationTokenCredential).mockImplementation(function (this: AzureCommunicationTokenCredential) {
+        this.dispose = jest.fn();
+        return this;
+    });
+    const join = jest.fn().mockResolvedValue(undefined);
+    const sdk = await setupAttachmentRestore(false, join);
+    await sdk.startChat({ liveChatContext: savedChat("A") });
+    const clients = jest.mocked(ChatClient).mock.instances;
+    const credentials = jest.mocked(AzureCommunicationTokenCredential).mock.instances;
+    if (outcome === "stop fails") jest.mocked(clients[0].stopRealtimeNotifications).mockRejectedValueOnce(new Error("stop failed"));
+    if (outcome === "join fails") {
+        join.mockRejectedValueOnce(new Error("join failed"));
+        await expect(sdk.startChat({ liveChatContext: savedChat("B") })).rejects.toMatchObject({ message: "MessagingClientConversationJoinFailure" });
+    } else {
+        await sdk.startChat({ liveChatContext: savedChat("B") });
+    }
+    const active = outcome === "join fails" ? 0 : 1;
+    expect(clients[1 - active].stopRealtimeNotifications).toHaveBeenCalledTimes(1);
+    expect(credentials[1 - active].dispose).toHaveBeenCalledTimes(1);
+    expect(credentials[active].dispose).not.toHaveBeenCalled();
+    expect(clients[active].stopRealtimeNotifications).not.toHaveBeenCalled();
+    expect(sdk.ACSClient?.getChatClient()).toBe(clients[active]);
+    await sdk.endChat({ isSessionEnded: true });
+    expect(credentials[active].dispose).toHaveBeenCalledTimes(1);
+    expect(clients[active].stopRealtimeNotifications).toHaveBeenCalledTimes(1);
 });
 
 async function refreshFirstCredential() {

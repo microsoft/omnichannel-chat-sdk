@@ -231,8 +231,9 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             observed.push(`refresh:${chatSDK.OCClient.sessionId}`);
             return createJwt(3600 * getAuthToken.mock.calls.length);
         });
-        const getDetails = jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockImplementation(async () => {
-            observed.push(`dispatch:${chatSDK.OCClient.sessionId}`);
+        const getDetails = jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockImplementation(async function (this: OCSDK) {
+            observed.push(`dispatch:${this.sessionId}`);
+            expect(chatSDK.OCClient.sessionId).toBe('active-key');
             await Promise.resolve();
             observed.push(`wait:${chatSDK.OCClient.sessionId}`);
             if (getDetails.mock.calls.length === 1) {

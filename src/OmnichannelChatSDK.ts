@@ -1094,6 +1094,7 @@ class OmnichannelChatSDK {
 
     private commitRestoreIdentity(restore: ChatRestore): void {
         this.chatSessionGeneration++;
+        this.authTokenRefreshPromise = null;
         this.pendingAgentEndCheck = null;
         this.deferredAgentEndSession = null;
         this.chatToken = restore.chatToken;
@@ -1144,6 +1145,7 @@ class OmnichannelChatSDK {
                         pollingInterval: chatAdapterConfig.pollingInterval
                     }) as ACSConversation;
                 } catch (error) {
+                    acsClient?.discardFailedJoin();
                     exceptionThrowers.throwMessagingClientConversationJoinFailure(error, this.scenarioMarker, TelemetryEvent.StartChat, telemetryData);
                 }
             } else {
@@ -1513,6 +1515,7 @@ class OmnichannelChatSDK {
         }
 
         this.chatSessionGeneration++;
+        this.authTokenRefreshPromise = null;
         if (this.liveChatVersion === LiveChatVersion.V2) {
             this.attachmentOperations.retire(this.AMSClient);
             this.attachmentOperations = new AttachmentOperations();
@@ -1758,17 +1761,20 @@ class OmnichannelChatSDK {
         }
 
         try {
+            const shared: OCSDK = this.OCClient;
+            const lookup = validationClient ? { client: validationClient, commitNonce: undefined } : this.createTokenClient(requestSessionKey || undefined);
             const lwiDetails = await this.withAuthTokenRetry("GetConversationDetails", (authenticatedUserToken: string | null) => {
                 if (authenticatedUserToken) {
                     getLWIDetailsOptionalParams.authenticatedUserToken = authenticatedUserToken;
                 }
 
-                if (validationClient) {
-                    return validationClient.getLWIDetails(requestId, getLWIDetailsOptionalParams) as Promise<LiveWorkItemDetailsResponse>;
-                }
-                return this.withRequestSessionKey<LiveWorkItemDetailsResponse>(requestSessionKey, () =>
-                    this.OCClient.getLWIDetails(requestId, getLWIDetailsOptionalParams));
-            });
+                // Keep the configured transport, but bind OCSDK's response writes to this lookup.
+                return (validationClient ?? shared).getLWIDetails.call(lookup.client, requestId, getLWIDetailsOptionalParams) as Promise<LiveWorkItemDetailsResponse>;
+            }, () => generation === this.chatSessionGeneration);
+            if (generation === this.chatSessionGeneration && requestId === this.requestId && chatId === this.chatToken.chatId
+                && requestSessionKey === (shared.sessionId || null)) {
+                lookup.commitNonce?.();
+            }
             const { State: state, ConversationId: conversationId, AgentAcceptedOn: agentAcceptedOn, CanRenderPostChat: canRenderPostChat, ParticipantType: participantType } = lwiDetails;
 
             const liveWorkItemDetails: LiveWorkItemDetails = {
@@ -1870,14 +1876,31 @@ class OmnichannelChatSDK {
 
         if (!cached) {
             try {
+                const generation = this.chatSessionGeneration;
+                const requestId = this.requestId;
+                const token = this.chatToken;
+                const shared: OCSDK = this.OCClient;
+                const key = shared.sessionId;
+                const assertOwner = () => {
+                    if (generation !== this.chatSessionGeneration || requestId !== this.requestId || shared !== this.OCClient
+                        || (!staged && (token !== this.chatToken || key !== shared.sessionId))) {
+                        throw new Error("Chat token request no longer belongs to the current session");
+                    }
+                };
                 await this.ensureFreshAuthToken("GetChatToken");
-                const client = staged?.client ?? this.OCClient;
+                assertOwner();
                 const reconnectId = staged ? staged.replacement.reconnectId || null : this.reconnectId;
-                const chatToken = await client.getChatToken(this.requestId, this.getChatTokenParams(optionalParams, reconnectId));
+                const params = this.getChatTokenParams(optionalParams, reconnectId);
                 if (staged) {
-                    staged.replacement.chatToken = this.toChatToken(chatToken);
+                    staged.replacement.chatToken = this.toChatToken(await staged.client.getChatToken(requestId, params));
                 } else {
+                    const { client, commitNonce } = this.createTokenClient(key);
+                    const chatToken = await shared.getChatToken.call(client, requestId, params);
+                    assertOwner();
                     this.setChatToken(chatToken);
+                    shared.sessionId = client.sessionId;
+                    this.sessionId = client.sessionId || null;
+                    commitNonce();
                 }
             } catch (error) {
                 const telemetryData = {
@@ -2234,10 +2257,11 @@ class OmnichannelChatSDK {
         }
 
         if (!this.authTokenRefreshPromise) {
-            this.authTokenRefreshPromise = this.refreshAuthenticatedUserToken(operation, force ? "forced" : "nearExpiry")
+            const refresh = this.refreshAuthenticatedUserToken(operation, force ? "forced" : "nearExpiry")
                 .finally(() => {
-                    this.authTokenRefreshPromise = null;
+                    if (this.authTokenRefreshPromise === refresh) this.authTokenRefreshPromise = null;
                 });
+            this.authTokenRefreshPromise = refresh;
         }
 
         await this.authTokenRefreshPromise;
@@ -2245,6 +2269,7 @@ class OmnichannelChatSDK {
 
     private async refreshAuthenticatedUserToken(operation: string, reason: string): Promise<void> {
         const startTime = Date.now();
+        const generation = this.chatSessionGeneration;
         const previousToken = this.authenticatedUserToken;
         const telemetryData = {
             RequestId: this.requestId || "",
@@ -2272,7 +2297,7 @@ class OmnichannelChatSDK {
             }
 
             // The provider may resolve after the chat has ended or the token was replaced, e.g. by mid-conversation authentication
-            if (this.authenticatedUserToken === previousToken) {
+            if (generation === this.chatSessionGeneration && this.authenticatedUserToken === previousToken) {
                 this.authenticatedUserToken = token;
                 if (token !== previousToken) {
                     this.reconcilePendingAgentEndCheck();
@@ -2300,14 +2325,15 @@ class OmnichannelChatSDK {
      * is rejected with HTTP 401, the token is refreshed and the request is retried once with the new token.
      * Must not be used for requests that are not safe to replay, like sending a message.
      */
-    private async withAuthTokenRetry<T>(operation: string, request: (authenticatedUserToken: string | null) => Promise<T> | T): Promise<T> {
+    private async withAuthTokenRetry<T>(operation: string, request: (authenticatedUserToken: string | null) => Promise<T> | T, isCurrent?: () => boolean): Promise<T> {
         await this.ensureFreshAuthToken(operation);
+        if (isCurrent && !isCurrent()) throw new Error("Chat session changed before dispatch");
         const usedToken = this.authenticatedUserToken;
 
         try {
             return await request(usedToken);
         } catch (error) {
-            if (!isUnauthorizedError(error) || !this.isAuthTokenPreflightEnabled()) {
+            if ((isCurrent && !isCurrent()) || !isUnauthorizedError(error) || !this.isAuthTokenPreflightEnabled()) {
                 throw error;
             }
 
@@ -2322,7 +2348,7 @@ class OmnichannelChatSDK {
                 await this.ensureFreshAuthToken(operation, true);
             }
 
-            if (this.authenticatedUserToken === usedToken) {
+            if ((isCurrent && !isCurrent()) || this.authenticatedUserToken === usedToken) {
                 throw error;
             }
 
@@ -2825,7 +2851,17 @@ class OmnichannelChatSDK {
         try {
             if (this.authenticatedUserToken) {
                 // Authenticated: call MRT which updates NRD and forwards to ACS
-                await this.withAuthTokenRetry("SendReadReceipt", (authenticatedUserToken: string | null) => this.OCClient.sendReadReceipt(this.requestId, messageId, authenticatedUserToken as string));
+                const generation = this.chatSessionGeneration;
+                const requestId = this.requestId;
+                const chatId = this.chatToken?.chatId;
+                const shared: OCSDK = this.OCClient;
+                const isCurrent = () => !this.isEndingChat && generation === this.chatSessionGeneration && requestId === this.requestId
+                    && chatId === this.chatToken?.chatId && shared === this.OCClient;
+                await this.withAuthTokenRetry("SendReadReceipt", async authenticatedUserToken => {
+                    const { client, commitNonce } = this.createTokenClient(shared.sessionId);
+                    await shared.sendReadReceipt.call(client, requestId, messageId, authenticatedUserToken as string);
+                    if (isCurrent()) commitNonce();
+                }, isCurrent);
             } else {
                 // Unauthenticated: call ACS directly (no MRT, no NRD)
                 if (!this.conversation) {

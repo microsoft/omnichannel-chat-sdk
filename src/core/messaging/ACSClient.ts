@@ -14,6 +14,7 @@ import ACSSessionInfo from "./ACSSessionInfo";
 import ChatSDKMessage from "./ChatSDKMessage";
 import DeliveryMode from "@microsoft/omnichannel-ic3core/lib/model/DeliveryMode";
 import LiveChatVersion from "../LiveChatVersion";
+import LogLevel from "../../telemetry/LogLevel";
 import { MessageSource } from "../../telemetry/MessageSource";
 import OmnichannelMessage from "./OmnichannelMessage";
 import OmnichannelStreamingMessage from "./OmnichannelStreamingMessage";
@@ -54,6 +55,20 @@ export interface ParticipantMapping {
 function* nextDelay() {
     yield* [1000, 1000, 2000, 3000, 5000, 8000, 10000];
 }
+
+async function releaseResources(credential: AzureCommunicationTokenCredential | null, client: ChatClient | null, logger: ACSClientLogger | null): Promise<void> {
+    try {
+        credential?.dispose();
+    } catch {
+        logger?.logClientSdkTelemetryEvent(LogLevel.ERROR, { Event: "DisposeTokenCredentialFailed" });
+    }
+    try {
+        await client?.stopRealtimeNotifications();
+    } catch {
+        logger?.logClientSdkTelemetryEvent(LogLevel.ERROR, { Event: "StopRealtimeNotificationsFailed" });
+    }
+}
+
 export class ACSConversation {
     private logger: ACSClientLogger | null = null;
     private tokenCredential: AzureCommunicationTokenCredential;
@@ -744,6 +759,7 @@ export class ACSConversation {
     }
 
     public async disconnect(): Promise<void> {
+        if (this.disconnected) return;
         this.logger?.startScenario(ACSClientEvent.Disconnect);
         this.disconnected = true;
 
@@ -768,6 +784,9 @@ export class ACSConversation {
             this.logger?.completeScenario(ACSClientEvent.Disconnect);
         } catch {
             this.logger?.failScenario(ACSClientEvent.Disconnect);
+        } finally {
+            // Do not hold the next chat's start/end lock on a retired signaling connection.
+            void releaseResources(this.tokenCredential, this.chatClient, this.logger);
         }
     }
 
@@ -881,6 +900,7 @@ class ACSClient {
                 ? new ChatClient(acsClientConfig.environmentUrl, new ChatTokenUnauthorizedRecoveryCredential(this.tokenCredential, recovery), recoveryOptions)
                 : new ChatClient(acsClientConfig.environmentUrl, this.tokenCredential);
         } catch (error) {
+            void releaseResources(this.tokenCredential, null, this.logger);
             const exceptionDetails = {
                 response: 'CreateChatClientFailure',
                 errorObject: `${error}`
@@ -904,6 +924,11 @@ class ACSClient {
 
     public getChatClient(): ChatClient | null {
         return this.chatClient;
+    }
+
+    public discardFailedJoin(): void {
+        // Recovery already stops notifications when signaling fails to start.
+        void releaseResources(this.tokenCredential, this.resetFailedRealtimeStart ? null : this.chatClient, this.logger);
     }
 }
 
