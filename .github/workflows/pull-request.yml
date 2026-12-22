@@ -59,8 +59,8 @@ jobs:
         with:
           node-version-file: .nvmrc
 
-      - name: Install packages
-        run: npm ci --ignore-scripts
+      - name: Install locked packages from public npm with an empty cache
+        run: npm ci --ignore-scripts --registry=https://registry.npmjs.org --cache "$(mktemp -d)"
 
       - name: Build
         run: npm run build:tsc
@@ -71,6 +71,34 @@ jobs:
           if [ -n "$changed" ]; then
             node .github/scripts/check-ams-cdn.cjs
           fi
+
+      - name: Install and check the original package before the prerelease rewrite
+        run: |
+          set -eo pipefail
+          if git diff --quiet HEAD^1 HEAD -- src scripts package.json package-lock.json tsconfig.json .nvmrc .github; then
+            exit 0
+          fi
+          unset NODE_PATH
+          version=$(node -p 'require("./package.json").version')
+          consumer=$(mktemp -d)
+          tarball=$(npm pack --ignore-scripts --json --pack-destination "$consumer" | jq -er '.[0].filename')
+          cp .github/scripts/packed-types.ts "$consumer/"
+          tsc="$PWD/node_modules/typescript/bin/tsc"
+          cd "$consumer"
+          sha256sum "$tarball"
+          echo '{"private":true}' > package.json
+          npm install --ignore-scripts --registry=https://registry.npmjs.org --cache "$(mktemp -d)" "./$tarball"
+          node --no-global-search-paths - "$version" <<'NODE'
+          const assert = require("node:assert/strict");
+          const name = "@microsoft/omnichannel-chat-sdk";
+          assert.equal(require(`./node_modules/${name}/package.json`).version, process.argv[2]);
+          globalThis.self = globalThis; // Web Chat adapter expects the browser global.
+          const sdk = require(name);
+          assert.equal(typeof sdk.OmnichannelChatSDK, "function");
+          assert.equal(typeof sdk.ChatSDKError, "function");
+          NODE
+          node --no-global-search-paths "$tsc" --strict --noEmit --skipLibCheck false --target es2020 \
+            --module commonjs --esModuleInterop --types node --typeRoots "$PWD/node_modules/@types" packed-types.ts
 
       - name: Prepare main release metadata
         id: release
@@ -89,10 +117,3 @@ jobs:
           packed_version=$(tar -xOzf "$tarball" package/package.json | jq -r '.version')
           test "$packed_version" = "$PACKAGE_VERSION"
           tar -tzf "$tarball" | grep -qx 'package/lib/index.js'
-          consumer=$(mktemp -d ./consumer.XXXXXX)
-          sdk="$consumer/node_modules/@microsoft/omnichannel-chat-sdk"
-          mkdir -p "$sdk"
-          tar -xzf "$tarball" -C "$sdk" --strip-components=1
-          cp .github/scripts/packed-types.ts "$consumer/"
-          node_modules/.bin/tsc --strict --noEmit --skipLibCheck false --target es2020 \
-            --module commonjs --esModuleInterop --types node "$consumer/packed-types.ts"
