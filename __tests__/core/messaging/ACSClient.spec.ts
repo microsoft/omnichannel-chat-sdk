@@ -98,6 +98,37 @@ describe('ACSClient', () => {
 
         const createJwt = (seconds: number) => `header.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + seconds })).toString('base64')}.signature`;
 
+        it('does not replay a late ACS 401 or return a pending credential after disconnect', async () => {
+            const initialToken = createJwt(3600);
+            const refreshToken = jest.fn().mockResolvedValue(createJwt(7200));
+            const unauthorizedRecovery = createChatTokenUnauthorizedRecovery({ initialToken, refreshToken });
+            const { client, args } = await createChatClient({ token: initialToken, environmentUrl: 'https://example.invalid', unauthorizedRecovery });
+            const raw = jest.requireMock('@azure/communication-common').AzureCommunicationTokenCredential.mock.instances.at(-1);
+            raw.getToken = jest.fn().mockResolvedValue({ token: initialToken, expiresOnTimestamp: Date.now() + 3600000 });
+            raw.dispose = jest.fn();
+            const chat = client.getChatClient();
+            chat.getChatThreadClient = jest.fn().mockReturnValue({});
+            chat.startRealtimeNotifications = jest.fn();
+            chat.stopRealtimeNotifications = jest.fn();
+            const conversation = await client.joinConversation({ id: 'id', threadId: 'thread', pollingInterval: 1000 });
+            const policy = args[2].additionalPolicies[0].policy;
+            const request = { headers: new Map([['Authorization', `Bearer ${initialToken}`]]) };
+            let finish!: () => void;
+            const next = jest.fn().mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ status: 401 }); }))
+                .mockResolvedValue({ status: 200 });
+            const response = policy.sendRequest(request, next);
+            unauthorizedRecovery.observeToken(createJwt(7200));
+            const pending = args[1].getToken();
+            const disconnect = conversation.disconnect();
+            const credential = expect(pending).rejects.toThrow();
+            await disconnect;
+            finish();
+            await Promise.all([credential, expect(response).resolves.toMatchObject({ status: 401 })]);
+            expect(next).toHaveBeenCalledTimes(1);
+            expect(refreshToken).not.toHaveBeenCalled();
+            expect(raw.dispose).toHaveBeenCalledTimes(1);
+        });
+
         it('recovers simultaneous signaling and REST 401s with one shared renewal', async () => {
             const initialToken = createJwt(3600);
             const renewedToken = createJwt(86400);

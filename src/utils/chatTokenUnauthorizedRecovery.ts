@@ -190,10 +190,11 @@ const isReplayableBody = (request: ChatPipelineRequest): boolean => {
  * Pipeline policy for ACS chat requests. Runs after the authentication policy on every attempt, sends the latest
  * usable backend-issued token, and resends a request that failed with 401 once with a different usable token.
  */
-export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUnauthorizedRecovery): ChatAdditionalPolicy => {
+export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUnauthorizedRecovery, credential?: ChatTokenUnauthorizedRecoveryCredential): ChatAdditionalPolicy => {
     const policy: ChatPipelinePolicy = {
         name: chatTokenUnauthorizedRecoveryPolicyName,
         sendRequest: async (request, next) => {
+            if (credential?.isDisposed) throw new Error("Chat credential disposed");
             let sentToken = getBearerToken(request);
             if (sentToken) {
                 const selectedToken = recovery.selectToken(sentToken);
@@ -204,6 +205,7 @@ export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUna
             }
 
             const response = await next(request);
+            if (credential?.isDisposed) return response;
             if (sentToken) {
                 recovery.reportTokenResult(sentToken, response.status !== 401);
             }
@@ -213,7 +215,7 @@ export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUna
             }
 
             const token = await recovery.recover(sentToken, UnauthorizedRecoverySource.ChatRequest);
-            if (!token || token === sentToken) {
+            if (credential?.isDisposed || !token || token === sentToken) {
                 return response;
             }
 
@@ -262,12 +264,18 @@ export class ChatTokenUnauthorizedRecoveryCredential implements CommunicationTok
             }
             return { token, expiresOnTimestamp };
         }
+        if (this.disposed) throw new Error("Chat credential disposed");
         const token = this.recovery.selectToken(accessToken.token);
         const expiresOnTimestamp = token !== accessToken.token ? getChatTokenExpiresOnInMs(token) : undefined;
         return expiresOnTimestamp !== undefined ? { token, expiresOnTimestamp } : accessToken;
     }
 
+    public get isDisposed(): boolean {
+        return this.disposed;
+    }
+
     public dispose(): void {
+        if (this.disposed) return;
         this.disposed = true;
         this.credential.dispose();
     }
