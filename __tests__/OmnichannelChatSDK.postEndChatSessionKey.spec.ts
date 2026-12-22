@@ -552,6 +552,68 @@ describe('Chat session key', () => {
         expect(lastRequestMatching('getliveworkitemdetails').headers.authenticatedusertoken).toBe(switchUser ? 'auth-B' : renewedToken);
     });
 
+    it.each([true, false])('isolates persistent start discovery across a sign-in change: %s', async switchUser => {
+        const sdk = await createStartedChatSDK({}, undefined, true);
+        await sdk.authenticateChat('auth-A');
+        sdk.isPersistentChat = true;
+        sdk.chatSDKConfig.persistentChat = { disable: false };
+        heldValidation = 'reconnectablechats';
+        const start = sdk.startChat();
+        await waitForRequests(heldValidation, 1);
+        expect(lastRequestMatching(heldValidation).headers.authenticatedusertoken).toBe('auth-A');
+        if (switchUser) await sdk.authenticateChat('late-auth');
+        releaseHeldResponses();
+        if (switchUser) {
+            await expect(start).rejects.toBeDefined();
+            expect(requestsMatching('/conversation')).toHaveLength(1);
+            await sdk.getConversationDetails();
+            expect(lastRequestMatching('getliveworkitemdetails').headers).toMatchObject({
+                authenticatedusertoken: 'late-auth', authcodenonce: 'late-nonce', 'oc-sessionid': 'late-key'
+            });
+        } else {
+            await start;
+            expect(lastRequestMatching('/conversation').headers).toMatchObject({
+                authenticatedusertoken: 'auth-A', authcodenonce: 'reconnect-nonce'
+            });
+        }
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it.each(['readreceipt', 'getliveworkitemdetails'])('publishes the new sign-in nonce after an intervening %s', async operation => {
+        const sdk = await createStartedChatSDK({}, undefined, true);
+        await sdk.authenticateChat('auth-A');
+        heldValidation = 'authenticateChat';
+        const pending = sdk.authenticateChat('late-auth');
+        await waitForRequests('authenticatechat', 2);
+        if (operation === 'readreceipt') await sdk.sendReadReceipt('message-A');
+        else await sdk.getConversationDetails();
+        expect(sdk.OCClient.configuration.authCodeNonce).toBe(operation === 'readreceipt' ? 'receipt-session-A' : 'validated-session-A');
+        releaseHeldResponses();
+        await pending;
+        await sdk.getConversationDetails();
+        expect(lastRequestMatching('getliveworkitemdetails').headers).toMatchObject({
+            authenticatedusertoken: 'late-auth', authcodenonce: 'late-nonce', 'oc-sessionid': 'late-key'
+        });
+    });
+
+    it.each(['same identity', 'repeated nonce', 'missing nonce'])('handles a pending sign-in with a %s', async scenario => {
+        const sdk = await createStartedChatSDK({}, undefined, true);
+        await sdk.authenticateChat('late-auth');
+        if (scenario === 'repeated nonce') await sdk.authenticateChat('auth-A');
+        else await sdk.getConversationDetails();
+        const token = scenario === 'missing nonce' ? 'auth-B' : 'late-auth';
+        heldValidation = 'authenticateChat';
+        const pending = sdk.authenticateChat(token);
+        await waitForRequests('authenticatechat', scenario === 'repeated nonce' ? 3 : 2);
+        await sdk.sendReadReceipt('message-A');
+        releaseHeldResponses();
+        await pending;
+        await sdk.getConversationDetails();
+        expect(lastRequestMatching('getliveworkitemdetails').headers).toMatchObject({
+            authenticatedusertoken: token, authcodenonce: scenario === 'repeated nonce' ? 'late-nonce' : 'receipt-late-key'
+        });
+    });
+
     it.each(['provider', 'response', 'same IDs', 'overlap'])('does not authenticate a replacement after a late %s', async phase => {
         const sdk = await createStartedChatSDK({}, undefined, true);
         const saved = await sdk.getCurrentLiveChatContext();

@@ -888,12 +888,20 @@ class ACSClient {
         this.config = acsClientConfig;
         this.logger?.startScenario(ACSClientEvent.InitializeACSClient);
 
+        const recovery = acsClientConfig.unauthorizedRecovery;
+        let credential: ChatTokenUnauthorizedRecoveryCredential | undefined;
         const tokenRefresher = async () => {
             if (acsClientConfig.tokenRefresher) {
+                const signIn = recovery?.signIn;
                 try {
                     const token = await acsClientConfig.tokenRefresher();
+                    // A retired conversation can still have accepted uploads. Never republish a prior sign-in's fallback.
+                    if (recovery?.getCurrentToken && (credential?.isRecoveryStopped || signIn !== recovery.signIn)) {
+                        const current = recovery.getCurrentToken();
+                        if (credential?.isRecoveryStopped || token !== current) return current;
+                    }
                     if (token) {
-                        acsClientConfig.unauthorizedRecovery?.observeToken(token);
+                        recovery?.observeToken(token);
                         return token;
                     }
                 } catch {
@@ -925,9 +933,8 @@ class ACSClient {
         }
 
         try {
-            const recovery = acsClientConfig.unauthorizedRecovery;
             this.resetFailedRealtimeStart = !!recovery;
-            const credential = recovery ? new ChatTokenUnauthorizedRecoveryCredential(this.tokenCredential, recovery) : undefined;
+            credential = recovery ? new ChatTokenUnauthorizedRecoveryCredential(this.tokenCredential, recovery) : undefined;
             if (credential) this.tokenCredential = credential;
             const additionalPolicies = recovery ? [createChatTokenUnauthorizedRecoveryPolicy(recovery, credential)] : undefined;
             const recoveryOptions = recovery ? {

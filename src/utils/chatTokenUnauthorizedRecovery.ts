@@ -38,6 +38,8 @@ export interface ChatTokenUnauthorizedRecoveryParams {
 
 export interface ChatTokenUnauthorizedRecovery {
     readonly signIn?: number;
+    /** Last token for this conversation, even after recovery stops. */
+    getCurrentToken?: () => string;
     /** An explicit sign-in starts a new recovery lifetime on the same ACS client. */
     resetForSignIn?: (token: string) => void;
     /** Returns the latest usable backend-issued token, falling back to the given token when none is usable. */
@@ -188,7 +190,7 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
         }
     };
 
-    return { get signIn() { return signIn; }, selectToken, observeToken, recover, reportTokenResult, resetForSignIn };
+    return { get signIn() { return signIn; }, getCurrentToken: () => latestToken, selectToken, observeToken, recover, reportTokenResult, resetForSignIn };
 };
 
 type ChatAdditionalPolicy = NonNullable<ChatClientOptions["additionalPolicies"]>[number];

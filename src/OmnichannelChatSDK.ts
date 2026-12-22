@@ -875,13 +875,12 @@ class OmnichannelChatSDK {
 
         if (this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) {
             try {
-                const reconnectableChatsParams: IReconnectableChatsParams = {
-                    authenticatedUserToken: this.authenticatedUserToken as string,
-                    requestId: this.requestId as string
-                }
-
-                const client = validation?.client ?? this.OCClient;
-                const reconnectableChatsResponse = await this.withAuthTokenRetry("GetReconnectableChats", (authenticatedUserToken: string | null) => client.getReconnectableChats({ ...reconnectableChatsParams, authenticatedUserToken: authenticatedUserToken as string }), sameSignIn);
+                const owner = this.captureRequestOwner();
+                const reconnectableChatsResponse = await this.withAuthTokenRetry("GetReconnectableChats", authenticatedUserToken => {
+                    const params = { requestId: owner.requestId, authenticatedUserToken: authenticatedUserToken as string };
+                    if (validation) return validation.client.getReconnectableChats(params);
+                    return owner.send(owner.shared.sessionId, client => owner.shared.getReconnectableChats.call(client, params));
+                }, sameSignIn);
 
                 if (reconnectableChatsResponse && reconnectableChatsResponse.reconnectid) {
                     reconnectId = reconnectableChatsResponse.reconnectid;
@@ -1342,7 +1341,7 @@ class OmnichannelChatSDK {
                 this.ocConfiguration.authCodeNonce = configuration.authCodeNonce;
             }
         };
-        return { client, commitNonce };
+        return { client, configuration, commitNonce };
     }
 
     private startPersistentTokenRefresh(): void {
@@ -4066,21 +4065,30 @@ class OmnichannelChatSDK {
 
             assertOwner();
             const key = owner.shared.sessionId;
-            const { client, commitNonce } = this.createTokenClient(key);
+            const { client, configuration, commitNonce } = this.createTokenClient(key);
+            // A returned nonce can equal the request nonce. Distinguish that from an absent header.
+            const requestNonce = configuration.authCodeNonce;
+            let responseNonce: string | undefined;
+            Object.defineProperty(configuration, "authCodeNonce", {
+                get: () => responseNonce ?? requestNonce,
+                set: (value: string) => { responseNonce = value; }
+            });
             await owner.shared.midConversationAuthenticateChat.call(client, owner.requestId, {
                 chatId: owner.chatId as string,
                 authenticatedUserToken: token
             });
             assertOwner();
+            const newSignIn = token !== this.authenticatedUserToken;
+            // Only a new sign-in supersedes a concurrent response from the previous identity.
+            if (newSignIn && responseNonce) this.ocConfiguration.authCodeNonce = responseNonce;
             if (key === owner.shared.sessionId) {
-                commitNonce();
+                if (!newSignIn) commitNonce();
                 owner.shared.sessionId = client.sessionId;
             }
 
             // Persist token
-            const previousToken = this.authenticatedUserToken;
             this.authenticatedUserToken = token;
-            if (token !== previousToken) {
+            if (newSignIn) {
                 this.signInGeneration++;
                 this.uploadCredential = undefined;
                 this.authTokenRefreshPromise = null;

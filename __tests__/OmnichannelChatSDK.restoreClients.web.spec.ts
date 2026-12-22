@@ -835,7 +835,8 @@ it("waits for a new AMS iframe handshake before downloading from an ended chat",
 it.each(["replace", "failed restore", "end then start", "adapter ended", "send fails", "upload fails", "text after failure",
     "sign-in adapter create", "sign-in adapter upload", "sign-in adapter 401", "sign-in direct create", "sign-in direct upload", "sign-in direct 401",
     "renew adapter create", "renew direct create", "sign-in adapter without recovery",
-    "renew adapter end without recovery", "renew direct end without recovery", "sign-in during replacement"
+    "renew adapter end without recovery", "renew direct end without recovery", "sign-in during replacement",
+    "sign-in adapter then end", "sign-in direct then replace"
 ])("keeps attachment delivery on the original sign-in (%s)", async transition => {
     const renew = transition.startsWith("renew");
     const endAfterRenewal = transition.includes("end without recovery");
@@ -862,6 +863,7 @@ it.each(["replace", "failed restore", "end then start", "adapter ended", "send f
     });
     jest.spyOn(platform, "isNode").mockReturnValue(false);
     const started = gate(), resume = gate(), sending = gate(), finish = gate();
+    const retireAfterSignIn = transition.endsWith("then end") || transition.endsWith("then replace");
     const reads: string[] = [];
     const sent: { path: string; identity: string; status: number; files?: string; text?: string }[] = [];
     const uploads: string[][] = [];
@@ -888,7 +890,10 @@ it.each(["replace", "failed restore", "end then start", "adapter ended", "send f
     }
     first.uploadDocument = jest.fn().mockImplementation(async (id, file, token) => {
         if (sameChat) transfers.push(`upload:${id}:${identity((token || first["chatToken"]).token)}`);
-        if (!transition.endsWith("create") && id !== "file-B") await hold();
+        if (retireAfterSignIn && id === "file-B") {
+            sending.release();
+            await finish.promise;
+        } else if (!transition.endsWith("create") && id !== "file-B") await hold();
         return { id: "file" };
     });
     const second = attachmentClient(uploads);
@@ -1015,6 +1020,42 @@ it.each(["replace", "failed restore", "end then start", "adapter ended", "send f
     const pending = a.upload();
     await started.promise;
     startedB = true;
+    if (retireAfterSignIn) {
+        const renewing = gate(), renewed = gate();
+        jest.mocked(OCSDK.prototype.renewChatToken).mockImplementationOnce(async () => {
+            renewing.release();
+            await renewed.promise;
+            return Object.assign(new RenewChatTokenResponse(), { ChatId: "chat-A", Token: renewedA.chatToken.token });
+        });
+        const renewal = refreshFirstCredential();
+        await renewing.promise;
+        await sdk.authenticateChat("auth-B", { refreshChatToken: true });
+        const pendingB = a.upload();
+        await sending.promise;
+        if (transition.endsWith("then end")) await sdk.endChat({ isSessionEnded: true });
+        else {
+            jest.spyOn(OCSDK.prototype, "getLWIDetails").mockImplementation(sdk.OCClient.getLWIDetails);
+            await sdk.startChat({ liveChatContext: adapterChat("C") });
+        }
+        expect(dispose).not.toHaveBeenCalled();
+        renewed.release();
+        const fallback = identity(await renewal);
+        finish.release();
+        await pendingB;
+        resume.release();
+        await pending;
+        a.end();
+        if (transition.endsWith("then replace")) await sdk.endChat({ isSessionEnded: true });
+        expect(transfers).toEqual(["create:A", "upload:file-A:A", "create:B", "upload:file-B:B"]);
+        expect({ fallback, reads, sent }).toEqual({
+            fallback: "B", reads: ["chat-A:B", "chat-A:A"], sent: [
+                { path: "/chat/threads/chat-A/messages", identity: "B", files: '["file-B"]', status: 201 },
+                { path: "/chat/threads/chat-A/messages", identity: "A", files: '["file-A"]', status: 201 }
+            ]
+        });
+        expect(dispose).toHaveBeenCalledTimes(1);
+        return;
+    }
     if (sameChat) {
         if (renew) {
             jest.mocked(OCSDK.prototype.renewChatToken).mockImplementationOnce(jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: endAfterRenewal ? renewedA.chatToken.token : chatB.chatToken.token }));
