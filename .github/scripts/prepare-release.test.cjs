@@ -130,9 +130,12 @@ function assertPullRequestPackageCheck(workflow) {
 	assert.match(job, /PACKAGE_VERSION: \$\{\{ steps\.release\.outputs\.version \}\}\n        run: \|\n          tarball=/);
 	assert.match(job, /test "\$packed_version" = "\$PACKAGE_VERSION"/);
 	const originalPack = job.indexOf("npm pack --ignore-scripts");
+	const manifest = job.indexOf('python3 - "$tarball"');
 	const rewrite = job.indexOf("npm version");
 	const install = job.indexOf("npm install --ignore-scripts");
 	assert.ok(job.indexOf("npm ci --ignore-scripts") < originalPack);
+	assert.ok(originalPack < manifest && manifest < install);
+	assert.match(job.slice(originalPack, manifest), /sha256sum "\$tarball"\s+node --version\s+npm --version/);
 	assert.ok(originalPack < install && install < rewrite && rewrite < job.lastIndexOf("npm pack --ignore-scripts"));
 	assert.match(job, /npm ci --ignore-scripts --registry=https:\/\/registry\.npmjs\.org --cache "\$\(mktemp -d\)"/);
 	assert.match(job, /npm install --ignore-scripts --registry=https:\/\/registry\.npmjs\.org --cache "\$\(mktemp -d\)" "\.\/\$tarball"/);
@@ -149,6 +152,7 @@ test("pull request CI packs the release tarball the same way as the release buil
 	assert.throws(() => assertPullRequestPackageCheck(workflow.replace('test "$packed_version" = "$PACKAGE_VERSION"', 'test "$packed_version" = "$(node -p "require(\'./package.json\').version")"')), "the tarball must match the metadata version");
 	assert.throws(() => assertPullRequestPackageCheck(workflow.replace(/      - name: Set main prerelease version\n[\s\S]*?(?=\n      - name: Pack)/, "")));
 	assert.throws(() => assertPullRequestPackageCheck(workflow.replace('cd "$consumer"', 'cd "$GITHUB_WORKSPACE"')));
+	assert.throws(() => assertPullRequestPackageCheck(workflow.replace('python3 - "$tarball"', 'python3 - "$other"')));
 	assert.throws(() => assertPullRequestPackageCheck(workflow.replace('--skipLibCheck false', '--skipLibCheck true')));
 });
 

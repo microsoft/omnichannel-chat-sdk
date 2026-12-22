@@ -86,6 +86,31 @@ jobs:
           tsc="$PWD/node_modules/typescript/bin/tsc"
           cd "$consumer"
           sha256sum "$tarball"
+          node --version
+          npm --version
+          python3 - "$tarball" <<'PY'
+          import hashlib, json, sys, tarfile
+
+          manifest = []
+          with tarfile.open(sys.argv[1], "r|gz") as archive:
+              for entry in archive:
+                  if not entry.isfile():
+                      continue
+                  path = entry.name.removeprefix("package/")
+                  if path.endswith(".d.ts"):
+                      role = "declaration"
+                  elif path.endswith((".tsbuildinfo", ".map")):
+                      role = "build-metadata"
+                  elif path.startswith("lib/"):
+                      role = "runtime"
+                  else:
+                      role = "package"
+                  with archive.extractfile(entry) as stream:
+                      digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                  manifest.append({"path": path, "role": role, "bytes": entry.size, "sha256": digest})
+          for item in sorted(manifest, key=lambda item: item["path"]):
+              print(json.dumps(item))
+          PY
           echo '{"private":true}' > package.json
           npm install --ignore-scripts --registry=https://registry.npmjs.org --cache "$(mktemp -d)" "./$tarball"
           node --no-global-search-paths - "$version" <<'NODE'

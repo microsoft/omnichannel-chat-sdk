@@ -18,6 +18,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 ### Changed
 
 - **Breaking change for hosts with a restrictive Content Security Policy (CSP):** AMS Client 1.0.0 loads `livechatwidget/amsclient/1.0.0/iframe.html` from the supported regional widget snippet origin. Before upgrading, allow that origin in `frame-src`. For missing or unsupported snippets or `disableAMSRegionBasedUrl: true`, allow `https://oc-cdn-ocprod.azureedge.net` instead. The old `comms.omnichannelengagementhub.com` origin alone no longer works. A blocked iframe can cause sequential SDK initialization to fail. Parallel initialization continues and records the attachment client failure.
+- **Saved chat recovery:** If `startChat({ liveChatContext })` reports `ConversationDetailsRetrievalFailure` after a transient non-404 lookup failure, keep the nonempty saved context. On reload, retry the same chat with that context. Clear it only for a confirmed invalid chat (including HTTP 404) or a closed chat.
 - Updated the SDK development tools, the local `axios` and `js-yaml` overrides, and the Playwright harness Babel and YAML dependencies.
 - Main prereleases now publish with the npm `next` dist-tag and create a GitHub prerelease. Stable release tags use `latest`. Existing versions are not retagged.
 - Release builds validate version metadata as data, use lockfile-only installation, and isolate OIDC permission to tarball publishing.
@@ -25,8 +26,8 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 - Prerelease `v*-*` tags no longer start the npm or package release workflows.
 - The stable release-notes check no longer counts Setext underlines, reference-title lines, HTML entities, or empty-text links as notes.
 - Updated supported Azure Communication and test dependencies, and patched vulnerable transitive dependencies in this repository's install.
-- Pin [OCSDK 1.0.0](https://github.com/microsoft/omnichannel-sdk/releases/tag/v1.0.0) and [IC3Core 0.1.6](https://github.com/microsoft/omnichannel-ic3core/releases/tag/v0.1.6) so hosts install the same versions as the SDK build.
-- `@azure/communication-common` 2.5.0 accepts non-empty undecodable chat tokens as opaque values and assigns a fallback expiry. The SDK does not validate token format during initialization, so ACS can reject an unusable token on a later request. Empty tokens also construct. The credential reports an error when it refreshes them.
+- Compared with Chat SDK 2.1.0, OCSDK changes from `0.6.0-main.316a2fa` to [1.0.0](https://github.com/microsoft/omnichannel-sdk/releases/tag/v1.0.0) and AMS Client from `0.2.0` to `1.0.0`. IC3Core changes from `^0.1.5` to [0.1.6](https://github.com/microsoft/omnichannel-ic3core/releases/tag/v0.1.6). All three versions are exact.
+- `@azure/communication-common` changes from `2.4.2` to `2.5.0`. Version 2.5.0 accepts non-empty undecodable chat tokens as opaque values and assigns a fallback expiry. The SDK does not validate token format during initialization, so ACS can reject an unusable token on a later request. Empty tokens also construct. The credential reports an error when it refreshes them.
 - The `axios`, `follow-redirects`, and `js-yaml` overrides apply only to this repository's install. They do not fix consumers' installs.
 - Updated the Playwright test harness dev dependencies (`esbuild` 0.25, plus patched `brace-expansion`, `minimatch`, `picomatch`, `browserslist` and Babel packages in `playwright/package-lock.json`). Dev-only; the published package is unchanged.
 - After participant removal, failed lookups record `ConversationDetailsLookupFailed` telemetry. HTTP 401 retains the existing pending check when authenticated-token preflight is enabled. Other non-404 failures keep polling without a pending authentication check, even when preflight is off or disabled.
@@ -35,6 +36,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 
 ### Fixed
 
+- Concurrent `getChatToken(false)` calls in the same chat return the first successful refresh without overwriting its session key or nonce. Overlapping authentication refreshes across sessions report separate telemetry results.
 - Late token, conversation details and read receipt responses no longer change the next chat's credentials. Read receipts cannot retry against a replacement chat.
 - Retired ACS conversations stop notifications and release their credentials. Rejected AMS downloads record a separate failure without interrupting an active download's telemetry.
 - Include the configuration and response declarations in the npm package so TypeScript can resolve the public types, including `GetUnreadMessageCountResponse`.
