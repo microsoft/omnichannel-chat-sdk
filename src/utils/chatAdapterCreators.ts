@@ -65,7 +65,7 @@ interface UploadState {
     setState(key: "acs.chatThreadClient", thread: ChatThreadClient): void;
 }
 
-const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatSDKConfig: ChatSDKConfig, liveChatVersion: LiveChatVersion, protocol: string, telemetry: typeof AriaTelemetry, scenarioMarker: ScenarioMarker, omnichannelConfig: OmnichannelConfig, chatToken: IChatToken, fileManager: AMSFileManager, chatClient: ChatClient, logger: ACSAdapterLogger, conversation?: ACSConversation): Promise<unknown> => {
+const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatSDKConfig: ChatSDKConfig, liveChatVersion: LiveChatVersion, protocol: string, telemetry: typeof AriaTelemetry, scenarioMarker: ScenarioMarker, omnichannelConfig: OmnichannelConfig, chatToken: IChatToken, fileManager: AMSFileManager, chatClient: ChatClient, logger: ACSAdapterLogger, conversation?: ACSConversation, isConversationRetired?: () => boolean): Promise<unknown> => {
     const adapterParams = optionalParams.ACSAdapter;
     const options = adapterParams ? adapterParams.options : {};
 
@@ -133,12 +133,20 @@ const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatS
     }
     const egressMiddleware = options?.egressMiddleware ? [...options.egressMiddleware, ...defaultEgressMiddlewares] : [...defaultEgressMiddlewares];
     const ingressMiddleware = options?.ingressMiddleware ? [...options.ingressMiddleware, ...defaultIngressMiddlewares] : [...defaultIngressMiddlewares];
+    let ended = false;
+    const retired = () => ended || isConversationRetired?.() === true;
+    const polling: { getIsPollingEnabled(): boolean; stopPolling(): boolean } | undefined = options?.messagePollingHandle;
     const featuresOption = {
         enableAdaptiveCards: true, // Whether to enable adaptive card payload in adapter (payload in JSON string)
         enableThreadMemberUpdateNotification: true, // Whether to enable chat thread member join/leave notification
         enableLeaveThreadOnWindowClosed: false, // Whether to remove user on browser close event
         enableSenderDisplayNameInTypingNotification: true, // Whether to send sender display name in typing notification
         ...options, // overrides
+        // beta.8 checks the pending tick and the next timer separately, even after end().
+        messagePollingHandle: {
+            getIsPollingEnabled: () => !retired() && (polling?.getIsPollingEnabled() ?? true),
+            stopPolling: () => retired() || (polling?.stopPolling() ?? false)
+        },
         ingressMiddleware,
         egressMiddleware
     };
@@ -159,14 +167,17 @@ const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatS
             featuresOption,
         );
         scenarioMarker.completeScenario(TelemetryEvent.CreateACSAdapter);
-        if (optionalParams.ACSAdapter?.fileScan?.disabled === false) {
-            if (adapter.end) {
-                const { end } = adapter;
-                adapter.end = () => {
-                    adapter.fileManager.fileScanner.end()
-                    end();
-                }
-            }
+        const scanFiles = adapterParams?.fileScan?.disabled === false;
+        for (const method of ["end", "close"]) {
+            const close = adapter[method];
+            if (!close) continue;
+            adapter[method] = () => {
+                ended = true;
+                if (method === "end" && scanFiles) adapter.fileManager.fileScanner.end();
+                return close.call(adapter);
+            };
+        }
+        if (scanFiles) {
             (window as any).chatAdapter = adapter;  // eslint-disable-line @typescript-eslint/no-explicit-any
         }
         return adapter;

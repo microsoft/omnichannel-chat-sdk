@@ -43,6 +43,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 - Concurrent `getChatToken(false)` calls in the same chat return the first successful refresh without overwriting its session key or nonce. Overlapping authentication refreshes across sessions report separate telemetry results.
 - A same-chat token refresh keeps a newer authentication nonce from a receipt or details response. Conversation details use the nonce at dispatch, including after an authentication retry. A saved-context lookup can finish after the active chat ends without changing its credentials.
 - Late token, conversation details and read receipt responses no longer change the next chat's credentials. Read receipts cannot retry against a replacement chat.
+- The Web Chat adapter stops polling when it ends or the SDK retires its conversation, even if the next chat reuses the thread ID.
 - Retired ACS conversations stop notifications and release their credentials. Rejected AMS downloads record a separate failure without interrupting an active download's telemetry.
 - An accepted V2 attachment upload keeps its original chat credential through the final message send. Chat replacement and chat end do not wait for the upload.
 - Include the configuration and response declarations in the npm package so TypeScript can resolve the public types, including `GetUnreadMessageCountResponse`.
