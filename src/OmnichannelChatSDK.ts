@@ -929,13 +929,14 @@ class OmnichannelChatSDK {
             reconnectId: reconnectId || savedChat.reconnectId,
             state: "pending"
         } : undefined;
-        // A second create can return the same chat and request IDs with new credentials.
+        // A second start can return the same chat and request IDs with new credentials.
         const replacement: ChatRestore | undefined = !context && this.liveChatVersion === LiveChatVersion.V2 && this.conversation ? {
             requestId: this.requestId, reconnectId: reconnectId || undefined, chatToken: this.chatToken,
             sessionId: this.OCClient.sessionId || undefined, state: "pending"
         } : undefined;
         if (!restore && !replacement) this.reconnectId = reconnectId;
-        if (!restore && this.chatSDKConfig.useCreateConversation?.disable && this.chatToken && Object.keys(this.chatToken).length === 0) {
+        const useSessionInit = this.chatSDKConfig.useCreateConversation?.disable;
+        if (!restore && !replacement && useSessionInit && this.chatToken && Object.keys(this.chatToken).length === 0) {
             await this.getChatToken(false);
         }
         if (this.chatToken?.chatId) {
@@ -969,7 +970,7 @@ class OmnichannelChatSDK {
             sessionInitOptionalParams.initContext!.longitude = location.longitude;
         }
 
-        const staged = replacement && this.createTokenClient(replacement.sessionId, replacement);
+        const staged = replacement && this.createTokenClient(useSessionInit ? undefined : replacement.sessionId, replacement);
         const client = staged?.client ?? this.OCClient;
         const sessionInitPromise = async () => {
             // Skip session init when there's a valid live chat context
@@ -1021,9 +1022,12 @@ class OmnichannelChatSDK {
 
         this.pendingDirectJoin = replacement;
         try {
-            if (!this.chatSDKConfig.useCreateConversation?.disable) {
+            if (!useSessionInit) {
                 await createConversationPromise();
             } else {
+                if (replacement && staged) {
+                    await this.internalGetChatToken(false, undefined, { client: staged.client, replacement });
+                }
                 await sessionInitPromise();
             }
             if (replacement && staged) {
@@ -1784,12 +1788,12 @@ class OmnichannelChatSDK {
         return this.getChatConfig({ sendCacheHeaders: optionalParams?.sendCacheHeaders || false });
     }
 
-    private getChatTokenParams(optionalParams?: GetChatTokenOptionalParams): IGetChatTokenOptionalParams {
+    private getChatTokenParams(optionalParams?: GetChatTokenOptionalParams, reconnectId = this.reconnectId): IGetChatTokenOptionalParams {
         const params: IGetChatTokenOptionalParams = {};
         if (this.authenticatedUserToken) params.authenticatedUserToken = this.authenticatedUserToken;
         if ((this.isPersistentChat && !this.chatSDKConfig.persistentChat?.disable) ||
             (this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat)) {
-            params.reconnectId = this.reconnectId as string;
+            params.reconnectId = reconnectId as string;
         }
         if (optionalParams?.refreshToken === true) params.refreshToken = true;
         if (this.botCSPId) params.MsOcBotApplicationId = this.botCSPId;
@@ -1797,6 +1801,10 @@ class OmnichannelChatSDK {
     }
 
     public async getChatToken(cached = true, optionalParams?: GetChatTokenOptionalParams): Promise<IChatToken> {
+        return this.internalGetChatToken(cached, optionalParams);
+    }
+
+    private async internalGetChatToken(cached: boolean, optionalParams?: GetChatTokenOptionalParams, staged?: { client: OCSDK; replacement: ChatRestore }): Promise<IChatToken> {
         this.scenarioMarker.startScenario(TelemetryEvent.GetChatToken, {
             RequestId: this.requestId
         });
@@ -1808,12 +1816,14 @@ class OmnichannelChatSDK {
         if (!cached) {
             try {
                 await this.ensureFreshAuthToken("GetChatToken");
-                const chatToken = await this.OCClient.getChatToken(this.requestId, this.getChatTokenParams(optionalParams));
-                this.setChatToken(chatToken)
-                this.scenarioMarker.completeScenario(TelemetryEvent.GetChatToken, {
-                    RequestId: this.requestId,
-                    ChatId: this.chatToken.chatId as string
-                });
+                const client = staged?.client ?? this.OCClient;
+                const reconnectId = staged ? staged.replacement.reconnectId || null : this.reconnectId;
+                const chatToken = await client.getChatToken(this.requestId, this.getChatTokenParams(optionalParams, reconnectId));
+                if (staged) {
+                    staged.replacement.chatToken = this.toChatToken(chatToken);
+                } else {
+                    this.setChatToken(chatToken);
+                }
             } catch (error) {
                 const telemetryData = {
                     RequestId: this.requestId,
@@ -1826,14 +1836,14 @@ class OmnichannelChatSDK {
                     exceptionThrowers.throwChatTokenRetrievalFailure(error, this.scenarioMarker, TelemetryEvent.GetChatToken, telemetryData);
                 }
             }
-        } else {
-            this.scenarioMarker.completeScenario(TelemetryEvent.GetChatToken, {
-                RequestId: this.requestId,
-                ChatId: this.chatToken.chatId as string
-            });
         }
 
-        return this.chatToken;
+        const token = staged?.replacement.chatToken ?? this.chatToken;
+        this.scenarioMarker.completeScenario(TelemetryEvent.GetChatToken, {
+            RequestId: this.requestId,
+            ChatId: token.chatId as string
+        });
+        return token;
     }
 
     public setChatToken(chatToken: FetchChatTokenResponse): void {

@@ -11,6 +11,7 @@ import PostMessageEventStatus from "@microsoft/omnichannel-amsclient/lib/PostMes
 import PostMessageEventType from "@microsoft/omnichannel-amsclient/lib/PostMessageEventType";
 import OmnichannelChatSDK from "../src/OmnichannelChatSDK";
 import OCSDK from "@microsoft/ocsdk/lib/SDK";
+import axios from "axios";
 import LiveChatVersion from "../src/core/LiveChatVersion";
 import WebUtils from "../src/utils/WebUtils";
 import platform from "../src/utils/platform";
@@ -316,6 +317,70 @@ it.each([false, true])("stops the retired scanner even with no files (removed la
     expect(poll).toHaveBeenCalledTimes(1);
     expect(jest.getTimerCount()).toBe(0);
 });
+
+it.each(["direct", "reconnect", "failed join", "empty token response", "saved restore"])(
+    "joins with the selected sessionInit credential on a second start (%s)", async mode => {
+        const adapter = axios.defaults.adapter;
+        const calls: string[] = [];
+        let tokens = 0;
+        axios.defaults.adapter = async config => {
+            const getToken = config.url?.includes("/getchattoken/");
+            if (getToken) tokens++;
+            const suffix = tokens === 1 ? "A" : "B";
+            const route = config.url?.endsWith("/reconnect-B") ? "reconnect-B" : "direct";
+            const operation = getToken ? "token" : config.url?.includes("/sessioninit/") ? "init" : config.url;
+            calls.push(`${operation}:${route}:${config.headers.get("oc-sessionid") ?? "none"}`);
+            const token = { ChatId: `chat-${suffix}`, Token: `token-${suffix}`, ACSEndpoint: "https://a.test", RegionGtms: "{}" };
+            return {
+                config, status: 200, statusText: "OK",
+                headers: getToken ? { "oc-sessionid": `key-${suffix}` } : {},
+                data: getToken && tokens === 2 && mode === "empty token response" ? "" : getToken ? token : {}
+            };
+        };
+        try {
+            jest.mocked(createAMSClient).mockImplementation(async () => attachmentClient([]));
+            const join = jest.fn().mockResolvedValueOnce(undefined);
+            if (mode === "failed join") join.mockRejectedValueOnce(new Error("Join failed"));
+            const sdk = await setupAttachmentRestore(false, join);
+            sdk.chatSDKConfig.useCreateConversation = { disable: true };
+            sdk["isChatReconnect"] = true;
+            sdk.chatSDKConfig.chatReconnect = { disable: false };
+            await sdk.getChatToken(false);
+            await sdk.startChat();
+            const active = await sdk.getCurrentLiveChatContext();
+            expect(calls).toEqual(["token:direct:none", "init:direct:key-A"]);
+            calls.length = 0;
+            const saved = mode === "saved restore";
+            const params = saved ? { liveChatContext: savedChat("B") } : mode === "reconnect" ? { reconnectId: "reconnect-B" } : {};
+            const start = sdk.startChat(params);
+            if (mode === "empty token response") {
+                await expect(start).rejects.toMatchObject({ message: "ChatTokenRetrievalFailure" });
+                expect(calls).toEqual(["token:direct:none"]);
+                expect(ChatClient).toHaveBeenCalledTimes(1);
+                expect(await sdk.getCurrentLiveChatContext()).toEqual(active);
+                expect(sdk.OCClient.sessionId).toBe("key-A");
+                return;
+            }
+            if (mode === "failed join") await expect(start).rejects.toMatchObject({ message: "MessagingClientConversationJoinFailure" });
+            else await start;
+            const route = mode === "reconnect" ? "reconnect-B" : "direct";
+            const credentials = jest.mocked(AzureCommunicationTokenCredential).mock;
+            const clients = jest.mocked(ChatClient).mock;
+            expect({
+                calls, credential: credentials.calls[1][0], thread: jest.mocked(clients.instances[1].getChatThreadClient).mock.calls[0][0]
+            }).toEqual({
+                calls: saved ? [] : [`token:${route}:none`, `init:${route}:key-B`],
+                credential: expect.objectContaining({ token: "token-B" }), thread: "chat-B"
+            });
+            expect(clients.calls[1][1]).toBe(credentials.instances[1]);
+            if (mode === "failed join") expect(await sdk.getCurrentLiveChatContext()).toEqual(active);
+            else expect(await sdk.getCurrentLiveChatContext()).toMatchObject({
+                chatToken: { chatId: "chat-B", token: "token-B" }, sessionId: saved ? "session-B" : "key-B"
+            });
+        } finally {
+            axios.defaults.adapter = adapter;
+        }
+    });
 
 it("discards a pending agent-end check after a direct start with the same IDs", async () => {
     jest.mocked(createAMSClient).mockImplementation(async () => attachmentClient([]));
