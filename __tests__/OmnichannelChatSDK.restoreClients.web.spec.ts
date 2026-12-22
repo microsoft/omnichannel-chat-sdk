@@ -12,6 +12,8 @@ import PostMessageEventStatus from "@microsoft/omnichannel-amsclient/lib/PostMes
 import PostMessageEventType from "@microsoft/omnichannel-amsclient/lib/PostMessageEventType";
 import OmnichannelChatSDK from "../src/OmnichannelChatSDK";
 import OCSDK from "@microsoft/ocsdk/lib/SDK";
+import FetchChatTokenResponse from "@microsoft/ocsdk/lib/Model/FetchChatTokenResponse";
+import RenewChatTokenResponse from "@microsoft/ocsdk/lib/Model/RenewChatTokenResponse";
 import axios from "axios";
 import LiveChatVersion from "../src/core/LiveChatVersion";
 import WebUtils from "../src/utils/WebUtils";
@@ -118,7 +120,7 @@ it.each(["joined", "stop fails", "join fails"])("releases only retired ACS resou
 async function refreshFirstCredential() {
     const [credential] = jest.mocked(AzureCommunicationTokenCredential).mock.calls[0];
     if (typeof credential === "string" || !("tokenRefresher" in credential) || typeof credential.tokenRefresher !== "function") throw new Error("Missing refresher");
-    await credential.tokenRefresher();
+    return credential.tokenRefresher();
 }
 
 it.each([false, true])("protects the replacement from a late initial AMS handshake (load fails: %s)", async fail => {
@@ -671,9 +673,11 @@ it("waits for a new AMS iframe handshake before downloading from an ended chat",
 
 it.each(["replace", "failed restore", "end then start", "adapter ended", "send fails", "upload fails", "text after failure",
     "sign-in adapter create", "sign-in adapter upload", "sign-in adapter 401", "sign-in direct create", "sign-in direct upload", "sign-in direct 401",
-    "renew adapter create", "renew direct create", "sign-in adapter without recovery"
+    "renew adapter create", "renew direct create", "sign-in adapter without recovery",
+    "renew adapter end without recovery", "renew direct end without recovery", "sign-in during replacement"
 ])("keeps attachment delivery on the original sign-in (%s)", async transition => {
     const renew = transition.startsWith("renew");
+    const endAfterRenewal = transition.includes("end without recovery");
     const sameChat = transition.startsWith("sign-in") || renew;
     const direct = transition.includes("direct");
     const withText = transition === "text after failure";
@@ -683,7 +687,18 @@ it.each(["replace", "failed restore", "end then start", "adapter ended", "send f
     const { createHttpHeaders } = jest.requireActual<typeof import("@azure/core-rest-pipeline")>("@azure/core-rest-pipeline");
     jest.mocked(createACSAdapter).mockImplementation(createAdapter);
     const { AzureCommunicationTokenCredential: Credential } = jest.requireActual<typeof import("@azure/communication-common")>("@azure/communication-common");
-    jest.mocked(AzureCommunicationTokenCredential).mockImplementation(options => new Credential(options));
+    const frozenDisposals: string[] = [];
+    jest.mocked(AzureCommunicationTokenCredential).mockImplementation(options => {
+        const credential = new Credential(options);
+        if (typeof options === "string") {
+            const dispose = credential.dispose.bind(credential);
+            jest.spyOn(credential, "dispose").mockImplementation(() => {
+                frozenDisposals.push(identity(options));
+                dispose();
+            });
+        }
+        return credential;
+    });
     jest.spyOn(platform, "isNode").mockReturnValue(false);
     const started = gate(), resume = gate(), sending = gate(), finish = gate();
     const reads: string[] = [];
@@ -695,8 +710,9 @@ it.each(["replace", "failed restore", "end then start", "adapter ended", "send f
         context.chatToken.token = `test.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600, id }))}.signature`;
         return context;
     };
-    const chatA = chat("A"), chatB = chat("B");
-    const identity = (token: string) => token === chatA.chatToken.token ? "A" : token === chatB.chatToken.token ? "B" : "unknown";
+    const chatA = chat("A"), chatB = chat("B"), renewedA = chat("A1");
+    const identity = (token: string) => token === chatA.chatToken.token ? "A" : token === chatB.chatToken.token ? "B"
+        : token === renewedA.chatToken.token ? "A1" : "unknown";
     const first = attachmentClient(uploads);
     Object.assign(first, { chatToken: chatA.chatToken, fetchBlob: jest.fn().mockResolvedValue(new Blob(["data"])) });
     const hold = async () => {
@@ -728,6 +744,16 @@ it.each(["replace", "failed restore", "end then start", "adapter ended", "send f
     sdk["liveChatConfig"] = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: "true" } };
     if (transition.endsWith("without recovery")) sdk["chatSDKConfig"].chatTokenRenewal = { disable: false, disableUnauthorizedRecovery: true };
     const log = jest.spyOn(sdk["acsAdapterLogger"]!, "logEvent");
+    let debugSend = false, debugContent = false;
+    if (withText) {
+        jest.spyOn(console, "log").mockImplementation(event => {
+            if (event?.CustomProperties) {
+                debugSend ||= event.Event === "ACS_ADAPTER_SEND_MESSAGE_SUCCESS";
+                debugContent ||= JSON.stringify(event.CustomProperties).includes("accompanying text");
+            }
+        });
+        sdk["acsAdapterLogger"]!.setDebug(true);
+    }
     jest.mocked(ChatClient).mockImplementation(function (this: ChatClient, _endpoint, credential, options) {
         this.on = jest.fn();
         this.off = jest.fn();
@@ -742,7 +768,7 @@ it.each(["replace", "failed restore", "end then start", "adapter ended", "send f
         const client = new ChatThreadClient("https://acs.test", thread, {
             dispose: () => credential.dispose(),
             getToken: async options => {
-                if (thread === "chat-A" && (!sameChat || sent.length)) {
+                if (thread === "chat-A" && (!sameChat || sent.length || endAfterRenewal)) {
                     sending.release();
                     await finish.promise;
                 }
@@ -798,14 +824,64 @@ it.each(["replace", "failed restore", "end then start", "adapter ended", "send f
         sdk.OCClient.getChatToken = jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: chatB.chatToken.token, ACSEndpoint: chatA.chatToken.acsEndpoint, RegionGtms: "{}" });
         await sdk.authenticateChat("auth-A");
     }
+    if (transition === "sign-in during replacement") {
+        const renewing = gate(), staged = gate();
+        jest.mocked(OCSDK.prototype.renewChatToken).mockImplementationOnce(async () => {
+            renewing.release();
+            await resume.promise;
+            return Object.assign(new RenewChatTokenResponse(), { ChatId: "chat-A", Token: renewedA.chatToken.token });
+        });
+        const renewal = refreshFirstCredential();
+        await renewing.promise;
+        jest.spyOn(OCSDK.prototype, "createConversation").mockImplementationOnce(async () => {
+            staged.release();
+            await finish.promise;
+            return Object.assign(new FetchChatTokenResponse(), { ChatId: "chat-C", Token: chat("C").chatToken.token, ACSEndpoint: "https://c.test", RegionGtms: "{}" });
+        });
+        const replacement = sdk.startChat();
+        await staged.promise;
+        await sdk.authenticateChat("auth-B", { refreshChatToken: true });
+        const recovery = sdk["chatTokenUnauthorizedRecovery"]!;
+        const observe = jest.spyOn(recovery, "observeToken");
+        resume.release();
+        const fallback = identity(await renewal);
+        finish.release();
+        await expect(replacement).rejects.toBeDefined();
+        await sdk.sendMessage({ content: "control" });
+        await sdk.endChat({ isSessionEnded: true });
+        expect({ fallback, observed: observe.mock.calls.map(([token]) => identity(token)), reads, sent }).toEqual({
+            fallback: "B", observed: ["B"], reads: ["chat-A:B"],
+            sent: [{ path: "/chat/threads/chat-A/messages", identity: "B", status: 201 }]
+        });
+        return;
+    }
     const a = direct ? { upload: () => sdk.uploadFileAttachment(new File(["data"], "file.txt")), end: jest.fn() } : await create();
     const pending = a.upload();
     await started.promise;
     startedB = true;
     if (sameChat) {
         if (renew) {
-            jest.mocked(OCSDK.prototype.renewChatToken).mockImplementationOnce(jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: chatB.chatToken.token }));
+            jest.mocked(OCSDK.prototype.renewChatToken).mockImplementationOnce(jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: endAfterRenewal ? renewedA.chatToken.token : chatB.chatToken.token }));
             await refreshFirstCredential();
+            if (endAfterRenewal) {
+                expect(identity((await sdk.getChatToken()).token!)).toBe("A1");
+                await sdk.endChat({ isSessionEnded: true });
+                resume.release();
+                await sending.promise;
+                expect(dispose).not.toHaveBeenCalled();
+                expect(frozenDisposals).toEqual([]);
+                finish.release();
+                await pending;
+                a.end();
+                expect(transfers).toEqual(["create:A", "upload:file-A:A"]);
+                expect({ reads, sent }).toEqual({ reads: ["chat-A:A1"], sent: [
+                    { path: "/chat/threads/chat-A/messages", identity: "A1", files: '["file-A"]', status: 201 }
+                ] });
+                expect(dispose).toHaveBeenCalledTimes(1);
+                expect(frozenDisposals).toEqual(["A1"]);
+                expect(first.dispose).toHaveBeenCalledTimes(1);
+                return;
+            }
         } else {
             await sdk.authenticateChat("auth-B", { refreshChatToken: true });
         }
@@ -876,6 +952,7 @@ it.each(["replace", "failed restore", "end then start", "adapter ended", "send f
         expect(errors).toHaveBeenCalledWith(expect.objectContaining({ ErrorType: "EGRESS_ATTACHMENT_UPLOAD_FAILED" }));
         expect(log.mock.calls.some(([, event]) => event.AdditionalParams?.activity)).toBe(false);
         if (withText) {
+            expect({ debugSend, debugContent }).toEqual({ debugSend: true, debugContent: false });
             expect(sent.slice(1)).toEqual([{ path: "/chat/threads/chat-A/messages", identity: "A", text: "accompanying text", status: 201 }]);
             return;
         }

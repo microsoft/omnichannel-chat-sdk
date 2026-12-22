@@ -358,8 +358,6 @@ export class ACSAdapterLogger {
     public logEvent(logLevel: LogLevel, event: any): void {  // eslint-disable-line @typescript-eslint/no-explicit-any
         /* istanbul ignore next */
         this.debug && console.log(`[ACSAdapterLogger][logClientSdkTelemetryEvent][${logLevel}]`);
-        /* istanbul ignore next */
-        this.debug && console.log(event);
 
         const baseProperties: AWTEventData["properties"] = {
             ChatSDKRuntimeId: this.runtimeId,
@@ -379,6 +377,9 @@ export class ACSAdapterLogger {
         if (event.Description) {
             event.Description = JSON.stringify(redactPII(event.Description, false, true));
         }
+
+        /* istanbul ignore next */
+        this.debug && console.log(event);
 
         const additionalProperties: AWTEventData["properties"] = {
             ...event,

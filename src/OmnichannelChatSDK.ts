@@ -202,6 +202,7 @@ class OmnichannelChatSDK {
     // Session key of the most recently ended chat. MRT validates it on transcript calls made after endChat.
     private endedChatSessionKey: { chatId: string; requestId: string; token: string; sessionId: string } | null = null;
     private joinedDownloadToken?: { credential: OmnichannelChatToken; expiresOn?: number };
+    private uploadCredential?: { current: IChatToken };
     private downloadExpiryTimer?: ReturnType<typeof setTimeout>;
     private readonly renewalExpiries = new WeakMap<IChatToken, number>();
     private attachmentOperations = new AttachmentOperations();
@@ -1114,6 +1115,7 @@ class OmnichannelChatSDK {
 
     private commitRestoreIdentity(restore: ChatRestore): void {
         this.chatSessionGeneration++;
+        this.uploadCredential = undefined;
         this.authTokenRefreshPromise = null;
         this.pendingAgentEndCheck = null;
         this.deferredAgentEndSession = null;
@@ -1154,9 +1156,10 @@ class OmnichannelChatSDK {
                         tokenRefresher,
                         captureUpload: () => {
                             const owner = this.captureRequestOwner();
-                            const initial = this.chatToken;
+                            // Accepted uploads retain the last renewal of their own sign-in after retirement.
+                            const credential = this.uploadCredential ??= { current: this.chatToken };
                             return {
-                                token: () => (owner.isCurrent() ? this.chatToken : initial) as OmnichannelChatToken,
+                                token: () => credential.current as OmnichannelChatToken,
                                 sameSignIn: owner.sameSignIn,
                                 hasExplicitSignIn: owner.signIn !== 0
                             };
@@ -1574,6 +1577,7 @@ class OmnichannelChatSDK {
         }
 
         this.chatSessionGeneration++;
+        this.uploadCredential = undefined;
         this.authTokenRefreshPromise = null;
         if (this.liveChatVersion === LiveChatVersion.V2) {
             this.attachmentOperations.retire(this.AMSClient);
@@ -1988,6 +1992,10 @@ class OmnichannelChatSDK {
 
     public setChatToken(chatToken: FetchChatTokenResponse): void {
         this.chatToken = this.toChatToken(chatToken);
+        if (this.uploadCredential) {
+            if (this.uploadCredential.current.chatId === this.chatToken.chatId) this.uploadCredential.current = this.chatToken;
+            else this.uploadCredential = undefined;
+        }
         if (this.OCClient.sessionId) {
             this.sessionId = this.OCClient.sessionId;
         }
@@ -2033,13 +2041,14 @@ class OmnichannelChatSDK {
             }
 
             const generation = this.chatSessionGeneration;
-            const isChatActive = () => {
+            const ownsChat = () => {
                 if (this.isEndingChat || restore?.state === "failed") return false;
                 if (restore?.state === "pending") return this.chatSessionGeneration === generation && restore.signIn === this.signInGeneration;
-                if (this.pendingDirectJoin?.state === "pending") return false;
                 return this.chatSessionGeneration === generation + (restore ? 1 : 0)
                     && this.requestId === requestId && this.chatToken?.chatId === chatId;
             };
+            // Staging another join pauses renewal, but the current chat still owns its sign-in.
+            const isChatActive = () => ownsChat() && (restore?.state === "pending" || this.pendingDirectJoin?.state !== "pending");
             // A reconnected chat is found by its reconnect id, not by the new request id
             const renewalId = reconnectId || requestId;
             const telemetryData = {
@@ -2091,6 +2100,7 @@ class OmnichannelChatSDK {
                         return;
                     }
                     this.chatToken = updated;
+                    if (this.uploadCredential) this.uploadCredential.current = updated;
                     if (this.conversation && this.joinedDownloadToken?.credential.chatId === chatId) this.rememberDownloadToken(updated);
                     this.refreshAttachmentClientToken(chatId);
                     this.notifyChatTokenRenewed(requestId, chatId);
@@ -2140,12 +2150,12 @@ class OmnichannelChatSDK {
             const currentToken = () => (restore?.state === "pending" ? restore.chatToken : this.chatToken).token || initialToken;
             const refresh = async (recover: boolean) => {
                 const owner = this.signInGeneration;
-                if (signIn !== owner && isChatActive()) {
+                if (signIn !== owner && ownsChat()) {
                     signIn = owner;
                     refresher = forSignIn(owner, currentToken(), this.scenarioMarker.createScope());
                 }
                 const token = await (recover ? refresher.recoverFromUnauthorized() : refresher());
-                return owner !== this.signInGeneration && isChatActive() ? currentToken() : token;
+                return owner !== this.signInGeneration && ownsChat() ? currentToken() : token;
             };
             return Object.assign(() => refresh(false), { recoverFromUnauthorized: () => refresh(true) });
         } catch {
@@ -4072,6 +4082,7 @@ class OmnichannelChatSDK {
             this.authenticatedUserToken = token;
             if (token !== previousToken) {
                 this.signInGeneration++;
+                this.uploadCredential = undefined;
                 this.authTokenRefreshPromise = null;
                 this.chatTokenUnauthorizedRecovery?.resetForSignIn?.(this.chatToken.token as string);
                 this.reconcilePendingAgentEndCheck();
