@@ -318,6 +318,44 @@ it.each([false, true])("stops the retired scanner even with no files (removed la
     expect(jest.getTimerCount()).toBe(0);
 });
 
+it.each(["joined", "keyless response", "failed join"])(
+    "creates a fresh V2 replacement without the active session key (%s)", async mode => {
+        const adapter = axios.defaults.adapter;
+        const calls: string[] = [];
+        axios.defaults.adapter = async config => {
+            const create = config.url?.endsWith("/conversation");
+            if (!create && !config.url?.includes("/sessionclose/")) throw new Error(`Unexpected request: ${config.url}`);
+            const suffix = calls.length === 0 ? "A" : "B";
+            const keyless = suffix === "B" && mode === "keyless response";
+            calls.push(`${create ? "create" : "close"}:${config.headers.get("oc-sessionid") ?? "none"}`);
+            return {
+                config, status: 200, statusText: "OK",
+                headers: create && !keyless ? { "oc-sessionid": `key-${suffix}` } : {},
+                data: create ? { ChatId: `chat-${suffix}`, Token: `token-${suffix}`, ACSEndpoint: "https://a.test", RegionGtms: "{}" } : {}
+            };
+        };
+        try {
+            jest.mocked(createAMSClient).mockImplementation(async () => attachmentClient([]));
+            const join = jest.fn().mockResolvedValueOnce(undefined);
+            if (mode === "failed join") join.mockRejectedValueOnce(new Error("Join failed"));
+            const sdk = await setupAttachmentRestore(false, join);
+            await sdk.startChat();
+            expect(sdk.OCClient.sessionId).toBe("key-A");
+            if (mode === "failed join") {
+                await expect(sdk.startChat()).rejects.toMatchObject({ message: "MessagingClientConversationJoinFailure" });
+                expect(await sdk.getCurrentLiveChatContext()).toEqual({});
+            } else {
+                await sdk.startChat();
+                expect(await sdk.getCurrentLiveChatContext()).toMatchObject({ chatToken: { chatId: "chat-B", token: "token-B" } });
+                expect(sdk.OCClient.sessionId).toBe(mode === "keyless response" ? null : "key-B");
+                await sdk.endChat();
+            }
+            expect(calls).toEqual(["create:none", "create:none", mode === "keyless response" ? "close:none" : "close:key-B"]);
+        } finally {
+            axios.defaults.adapter = adapter;
+        }
+    });
+
 it.each(["direct", "reconnect", "failed join", "empty token response", "saved restore"])(
     "joins with the selected sessionInit credential on a second start (%s)", async mode => {
         const adapter = axios.defaults.adapter;
@@ -537,6 +575,40 @@ it.each([
     await expect(sdk.downloadFileAttachment(file)).rejects.toThrow("DownloadFileAttachmentFailed");
     expect(createAMSClient).toHaveBeenCalledTimes(2);
     expect(OCSDK.prototype.renewChatToken).toHaveBeenCalledTimes(1);
+});
+
+it("waits for a new AMS iframe handshake before downloading from an ended chat", async () => {
+    const factory = jest.requireActual<typeof import("@microsoft/omnichannel-amsclient")>("@microsoft/omnichannel-amsclient").default;
+    jest.mocked(createAMSClient).mockResolvedValueOnce(attachmentClient([])).mockImplementationOnce(factory);
+    const sdk = await setupAttachmentRestore(false, async () => {});
+    const saved = savedChat("A");
+    saved.chatToken.token = `test.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }))}.signature`;
+    await sdk.startChat({ liveChatContext: saved });
+    await sdk.endChat({ isSessionEnded: true });
+
+    const download = sdk.downloadFileAttachment({ id: "file", type: "text/plain" });
+    const iframe = document.head.querySelector("iframe");
+    if (!iframe?.contentWindow) throw new Error("Missing AMS iframe");
+    const source = iframe.contentWindow;
+    const url = new URL(iframe.src);
+    const blob = new Blob(["file"]);
+    const respond = (data: object) => window.dispatchEvent(new MessageEvent("message", {
+        source, origin: url.origin, data: { ...data, eventType: PostMessageEventType.Response, eventStatus: PostMessageEventStatus.Success }
+    }));
+    const requests: string[][] = [];
+    jest.spyOn(source, "postMessage").mockImplementation(data => {
+        requests.push([data.eventName, data.chatToken.token]);
+        respond({ ...data, response: data.eventName === PostMessageEventName.GetViewStatus ? { view_location: "view" } : blob });
+    });
+    await Promise.resolve();
+    expect(requests).toEqual([]);
+    respond({ clientId: url.searchParams.get("clientId"), eventName: PostMessageEventName.IframeLoaded });
+    await expect(download).resolves.toBe(blob);
+    expect(requests).toEqual([
+        [PostMessageEventName.GetViewStatus, saved.chatToken.token],
+        [PostMessageEventName.GetView, saved.chatToken.token]
+    ]);
+    expect(iframe.isConnected).toBe(false);
 });
 
 it.each(["failed restore", "restore", "end then start", "fresh start"])("settles framed transfers once on the original chat (%s)", async transition => {

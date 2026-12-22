@@ -975,8 +975,7 @@ class OmnichannelChatSDK {
         } : undefined;
         // A second start can return the same chat and request IDs with new credentials.
         const replacement: ChatRestore | undefined = !context && this.liveChatVersion === LiveChatVersion.V2 && this.conversation ? {
-            requestId: this.requestId, reconnectId: reconnectId || undefined, chatToken: this.chatToken,
-            sessionId: this.OCClient.sessionId || undefined, state: "pending"
+            requestId: this.requestId, reconnectId: reconnectId || undefined, chatToken: {}, state: "pending"
         } : undefined;
         if (!restore && !replacement) this.reconnectId = reconnectId;
         const useSessionInit = this.chatSDKConfig.useCreateConversation?.disable;
@@ -1014,7 +1013,7 @@ class OmnichannelChatSDK {
             sessionInitOptionalParams.initContext!.longitude = location.longitude;
         }
 
-        const staged = replacement && this.createTokenClient(useSessionInit ? undefined : replacement.sessionId, replacement);
+        const staged = replacement && this.createTokenClient(undefined, replacement);
         const client = staged?.client ?? this.OCClient;
         const sessionInitPromise = async () => {
             // Skip session init when there's a valid live chat context
