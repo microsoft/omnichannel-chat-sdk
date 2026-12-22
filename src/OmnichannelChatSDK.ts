@@ -1767,12 +1767,11 @@ class OmnichannelChatSDK {
         try {
             const shared: OCSDK = this.OCClient;
             const signIn = this.signInGeneration;
-            const originalAuth = this.authenticatedUserToken;
             const savedLookup = !!optionalParams.liveChatContext && !validationClient;
             // A caller's saved context can outlive the active chat, but cannot borrow another sign-in.
             const canDispatch = () => shared === this.OCClient && signIn === this.signInGeneration &&
                 (generation === this.chatSessionGeneration ||
-                    (savedLookup && generation + 1 === this.chatSessionGeneration && !this.chatToken.chatId && originalAuth === this.authenticatedUserToken));
+                    (savedLookup && generation + 1 === this.chatSessionGeneration && !this.chatToken.chatId));
             const lwiDetails = await this.withAuthTokenRetry("GetConversationDetails", async authenticatedUserToken => {
                 const params = this.withAuthenticatedUserToken(getLWIDetailsOptionalParams, authenticatedUserToken);
                 if (validationClient) return validationClient.getLWIDetails(requestId, params) as Promise<LiveWorkItemDetailsResponse>;

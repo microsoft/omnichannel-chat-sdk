@@ -210,11 +210,15 @@ describe('Chat session key', () => {
 
     const contextWithoutKey = { requestId: 'request-B', chatToken: { chatId: 'chat-B', token: 'token-B', regionGTMS: {} } };
 
-    it('reads the saved context without restoring its credentials when the active chat ends during preflight', async () => {
-        const sdk = await createStartedChatSDK();
+    it.each([false, true])('reads the saved context without restoring its credentials when the active chat ends during preflight (renewal: %s)', async renew => {
+        const sdk = await createStartedChatSDK({ getAuthToken: async () => renewedToken });
         sdk.authenticatedUserToken = 'auth-A';
         const saved = { ...contextWithoutKey, sessionId: 'session-B' };
-        jest.spyOn(sdk, 'ensureFreshAuthToken').mockImplementationOnce(() => sdk.endChat());
+        const preflight = sdk.ensureFreshAuthToken.bind(sdk);
+        jest.spyOn(sdk, 'ensureFreshAuthToken').mockImplementationOnce(async () => {
+            await preflight('GetConversationDetails', renew);
+            await sdk.endChat();
+        });
 
         await expect(sdk.getConversationDetails({ liveChatContext: saved })).resolves.toEqual({
             state: 'Active', conversationId: 'conversation-id'
@@ -222,7 +226,7 @@ describe('Chat session key', () => {
         const lookups = requestsMatching('getliveworkitemdetails');
         expect(lookups).toHaveLength(1);
         expect(lookups[0].url).toContain('/request-B');
-        expect(lookups[0].headers).toMatchObject({ 'oc-sessionid': 'session-B', authenticatedusertoken: 'auth-A' });
+        expect(lookups[0].headers).toMatchObject({ 'oc-sessionid': 'session-B', authenticatedusertoken: renew ? renewedToken : 'auth-A' });
         expect(sdk.OCClient.sessionId).toBeNull();
         expect(sdk.OCClient.configuration.authCodeNonce).toBe(lookups[0].headers.authcodenonce);
         expect(await sdk.getCurrentLiveChatContext()).toEqual({});
