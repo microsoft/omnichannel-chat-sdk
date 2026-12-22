@@ -37,6 +37,7 @@ export interface ChatTokenUnauthorizedRecoveryParams {
 }
 
 export interface ChatTokenUnauthorizedRecovery {
+    readonly signIn?: number;
     /** An explicit sign-in starts a new recovery lifetime on the same ACS client. */
     resetForSignIn?: (token: string) => void;
     /** Returns the latest usable backend-issued token, falling back to the given token when none is usable. */
@@ -61,11 +62,17 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
     let signIn = 0;
     let lastRenewalTime: number | null = null;
     let activeRenewal: Promise<string | undefined> | null = null;
+    let pendingSource: UnauthorizedRecoverySource | undefined;
     let rejectedRenewals = 0;
     // Renewed token whose first ACS response has not been reported yet
     let unverifiedRenewal: { token: string; source: UnauthorizedRecoverySource } | null = null;
 
     const resetForSignIn = (token: string) => {
+        if (pendingSource !== undefined) {
+            const source = pendingSource;
+            safeInvoke(() => params.onFailure?.(source, UnauthorizedRecoveryFailureReason.NoNewToken));
+            pendingSource = undefined;
+        }
         signIn++;
         latestToken = token;
         lastRenewalTime = null;
@@ -107,6 +114,7 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
     const renew = async (failedToken: string | undefined, source: UnauthorizedRecoverySource): Promise<string | undefined> => {
         const owner = signIn;
         lastRenewalTime = now();
+        pendingSource = source;
         safeInvoke(() => params.onStart?.(source));
 
         let token: string | undefined;
@@ -116,7 +124,9 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
             token = undefined;
         }
 
-        if (owner !== signIn || !token || token === failedToken || !isChatTokenUsable(token, now())) {
+        if (owner !== signIn) return undefined;
+        if (!token || token === failedToken || !isChatTokenUsable(token, now())) {
+            pendingSource = undefined;
             safeInvoke(() => params.onFailure?.(source, UnauthorizedRecoveryFailureReason.NoNewToken));
             return undefined;
         }
@@ -134,6 +144,7 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
 
             const { source } = unverifiedRenewal;
             unverifiedRenewal = null;
+            pendingSource = undefined;
             if (accepted) {
                 rejectedRenewals = 0;
                 safeInvoke(() => params.onSuccess?.(source, false));
@@ -177,7 +188,7 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
         }
     };
 
-    return { selectToken, observeToken, recover, reportTokenResult, resetForSignIn };
+    return { get signIn() { return signIn; }, selectToken, observeToken, recover, reportTokenResult, resetForSignIn };
 };
 
 type ChatAdditionalPolicy = NonNullable<ChatClientOptions["additionalPolicies"]>[number];
@@ -204,11 +215,14 @@ const isReplayableBody = (request: ChatPipelineRequest): boolean => {
  * Pipeline policy for ACS chat requests. Runs after the authentication policy on every attempt, sends the latest
  * usable backend-issued token, and resends a request that failed with 401 once with a different usable token.
  */
-export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUnauthorizedRecovery, credential?: ChatTokenUnauthorizedRecoveryCredential): ChatAdditionalPolicy => {
+export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUnauthorizedRecovery, credential?: ChatTokenUnauthorizedRecoveryCredential, sameSignIn?: () => boolean): ChatAdditionalPolicy => {
     const policy: ChatPipelinePolicy = {
         name: chatTokenUnauthorizedRecoveryPolicyName,
         sendRequest: async (request, next) => {
             if (credential?.isDisposed) throw new Error("Chat credential disposed");
+            if (sameSignIn && !sameSignIn()) return next(request);
+            const signIn = recovery.signIn;
+            const stopped = () => credential?.isRecoveryStopped || signIn !== recovery.signIn;
             let sentToken = getBearerToken(request);
             if (sentToken) {
                 const selectedToken = recovery.selectToken(sentToken);
@@ -219,7 +233,7 @@ export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUna
             }
 
             const response = await next(request);
-            if (credential?.isRecoveryStopped) return response;
+            if (stopped()) return response;
             if (sentToken) {
                 recovery.reportTokenResult(sentToken, response.status !== 401);
             }
@@ -229,13 +243,13 @@ export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUna
             }
 
             const token = await recovery.recover(sentToken, UnauthorizedRecoverySource.ChatRequest);
-            if (credential?.isRecoveryStopped || !token || token === sentToken) {
+            if (stopped() || !token || token === sentToken) {
                 return response;
             }
 
             request.headers.set(authorizationHeaderName, `${bearerPrefix}${token}`);
             const retryResponse = await next(request);
-            recovery.reportTokenResult(token, retryResponse.status !== 401);
+            if (!stopped()) recovery.reportTokenResult(token, retryResponse.status !== 401);
             return retryResponse;
         }
     };

@@ -7,6 +7,7 @@ import { AdapterErrorEvent } from "../external/ACSAdapter/AdapterErrorEvent";
 import AriaTelemetry from "../telemetry/AriaTelemetry";
 import ChatAdapterOptionalParams from "../core/messaging/ChatAdapterOptionalParams";
 import { ChatClient } from "@azure/communication-chat";
+import type { ChatThreadClient } from "@azure/communication-chat";
 import ChatSDKConfig from "../core/ChatSDKConfig";
 import IChatToken from "../external/IC3Adapter/IChatToken";
 import IIC3AdapterOptions from "../external/IC3Adapter/IIC3AdapterOptions";
@@ -52,10 +53,17 @@ const createDirectLine = async (optionalParams: ChatAdapterOptionalParams, chatS
 
 type UploadActivity = {
     type: string;
+    text?: string;
     timestamp?: string;
     attachments?: Parameters<AMSFileManager["uploadFiles"]>[0];
     channelData?: { uploadedFiles?: Awaited<ReturnType<AMSFileManager["uploadFiles"]>> };
 };
+
+interface UploadState {
+    getState(key: "acs.eventManager"): { handleError(error: unknown): void };
+    getState(key: "acs.chatThreadClient"): ChatThreadClient;
+    setState(key: "acs.chatThreadClient", thread: ChatThreadClient): void;
+}
 
 const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatSDKConfig: ChatSDKConfig, liveChatVersion: LiveChatVersion, protocol: string, telemetry: typeof AriaTelemetry, scenarioMarker: ScenarioMarker, omnichannelConfig: OmnichannelConfig, chatToken: IChatToken, fileManager: AMSFileManager, chatClient: ChatClient, logger: ACSAdapterLogger, conversation?: ACSConversation): Promise<unknown> => {
     const adapterParams = optionalParams.ACSAdapter;
@@ -71,7 +79,8 @@ const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatS
 
     const errorEventSubscriber = {
         notifyErrorEvent: (adapterErrorEvent: AdapterErrorEvent) => {
-            logger.logEvent(LogLevel.ERROR, {...adapterErrorEvent});
+            const { ErrorType, StatusCode, Timestamp, AcsChatDetails, correlationVector } = adapterErrorEvent;
+            logger.logEvent(LogLevel.ERROR, { ErrorType, StatusCode, Timestamp, AcsChatDetails, correlationVector });
             if (adapterParams?.errorEventSubscriber) {
                 adapterParams?.errorEventSubscriber?.notifyErrorEvent(adapterErrorEvent);
             }
@@ -81,16 +90,11 @@ const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatS
     if (conversation) {
         // beta.8 starts the send without awaiting it after an upload. Pass uploaded files directly
         // to its message middleware so the credential stays live until the send actually settles.
-        defaultEgressMiddlewares.push(({ getState }: { getState(key: string): { handleError(error: unknown): void } }) =>
+        defaultEgressMiddlewares.push(({ getState, setState }: UploadState) =>
             (next: (activity: UploadActivity) => Promise<void>) => async (activity: UploadActivity) => {
                 const { attachments } = activity;
                 if (activity.type !== "message" || !attachments?.length) return next(activity);
-                try {
-                    await conversation.withUploadCredential(async () => {
-                        const uploadedFiles = await fileManager.uploadFiles(attachments);
-                        await next({ ...activity, attachments: [], channelData: { ...activity.channelData, uploadedFiles } });
-                    });
-                } catch (error) {
+                const reportFailure = (error: unknown) => {
                     errorEventSubscriber.notifyErrorEvent({
                         ErrorType: "EGRESS_ATTACHMENT_UPLOAD_FAILED",
                         ErrorMessage: error instanceof Error ? error.message : String(error),
@@ -101,6 +105,29 @@ const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatS
                         AdditionalParams: { activity }
                     });
                     getState("acs.eventManager").handleError(error);
+                };
+                try {
+                    await conversation.withUploadCredential(async (owner, thread) => {
+                        let uploadedFiles;
+                        try {
+                            uploadedFiles = await fileManager.uploadFiles(attachments, owner?.token);
+                        } catch (error) {
+                            reportFailure(error);
+                            if (!activity.text) return;
+                        }
+                        const message = { ...activity, attachments: [], channelData: { ...activity.channelData, uploadedFiles } };
+                        if (!thread) return next(message);
+                        // beta.8 reads the thread synchronously. Restore it before any other activity can run.
+                        const previous = getState("acs.chatThreadClient");
+                        setState("acs.chatThreadClient", thread);
+                        try {
+                            return next(message);
+                        } finally {
+                            setState("acs.chatThreadClient", previous);
+                        }
+                    });
+                } catch (error) {
+                    reportFailure(error);
                 }
             });
     }

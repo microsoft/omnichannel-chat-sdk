@@ -7,7 +7,8 @@ import { AWTLogManager } from "../src/external/aria/webjs/AriaSDK";
 import LiveChatVersion from "../src/core/LiveChatVersion";
 import TelemetryEvent from "../src/telemetry/TelemetryEvent";
 import { AzureCommunicationTokenCredential } from "@azure/communication-common";
-import { ChatTokenUnauthorizedRecoveryCredential } from "../src/utils/chatTokenUnauthorizedRecovery";
+import { ChatTokenUnauthorizedRecoveryCredential, createChatTokenUnauthorizedRecoveryPolicy } from "../src/utils/chatTokenUnauthorizedRecovery";
+import { createHttpHeaders, createPipelineRequest } from "@azure/core-rest-pipeline";
 import FramedlessClient from "@microsoft/omnichannel-amsclient/lib/FramedlessClient";
 import OCSDK from "@microsoft/ocsdk/lib/SDK";
 
@@ -558,7 +559,22 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
     describe('recovery from 401 with an unexpired token', () => {
         const getUnauthorizedRecovery = (chatSDK: any) => (chatSDK.ACSClient.initialize as jest.Mock).mock.calls[0][0].unauthorizedRecovery;
 
+        it('does not replay an ACS request rejected after an explicit sign-in', async () => {
+            const { chatSDK } = await startChat({ renewalEnabled: 'true', authenticatedUserToken: 'auth-A', renewChatToken: jest.fn() });
+            chatSDK.OCClient.midConversationAuthenticateChat = jest.fn().mockResolvedValue(undefined);
+            chatSDK.OCClient.getChatToken.mockResolvedValue({ ChatId: chatId, Token: createJwt(7200), RegionGtms: '{}' });
+            const { policy } = createChatTokenUnauthorizedRecoveryPolicy(getUnauthorizedRecovery(chatSDK));
+            const request = createPipelineRequest({ url: 'https://acs.test', headers: createHttpHeaders({ authorization: `Bearer ${initialToken}` }), body: '{}' });
+            const next = jest.fn(async () => {
+                await chatSDK.authenticateChat('auth-B', { refreshChatToken: true });
+                return { request, status: 401, headers: createHttpHeaders() };
+            });
+            await expect(policy.sendRequest(request, next)).resolves.toMatchObject({ status: 401 });
+            expect(next).toHaveBeenCalledTimes(1);
+        });
+
         it('lets B recover from a 401 while A still has a pending renewal', async () => {
+            const warnings = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
             const nextToken = createJwt(7200);
             let release!: () => void;
             const wait = new Promise<void>(resolve => { release = resolve; });
@@ -581,6 +597,8 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
             await expect(second).resolves.toBe(nextToken);
             expect(calls).toEqual(['auth-A', 'auth-B']);
             expect(recovery.selectToken(initialToken)).toBe(nextToken);
+            recovery.reportTokenResult(nextToken, true);
+            expect(warnings).not.toHaveBeenCalledWith(expect.stringMatching(/(RenewChatToken|ChatTokenUnauthorizedRecovery).*has not started/));
         });
 
         it.each([

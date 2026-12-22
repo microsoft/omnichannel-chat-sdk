@@ -603,7 +603,8 @@ await chatSDK.emailLiveChatTranscript(body);
 ```
 
 If `authenticateChat` changes the sign-in before dispatch, the SDK rejects the call with `AuthenticationFailure` and sends no email request.
-After dispatch, the SDK does not retry the request. The promise can resolve even after an HTTP error. Resolution does not confirm delivery.
+After dispatch, the Chat SDK does not replay the email request after an authentication failure. The underlying OCSDK transport can retry a POST after an HTTP 503.
+The promise can resolve even after an HTTP error. Resolution does not confirm delivery.
 
 ### Get Live Chat Transcript
 
@@ -630,6 +631,8 @@ const fileInfo = {
 };
 await chatSDK.uploadFileAttachment(fileInfo);
 ```
+
+In V2, an accepted upload stays with its original chat and sign-in through the final message. A new sign-in cannot retry that upload with the new credentials.
 
 ### Download File Attachment
 

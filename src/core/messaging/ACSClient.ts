@@ -7,6 +7,7 @@ import { MessagePrinterFactory, PrinterType } from "../../utils/printers/Message
 
 import ACSChatMessageType from "./ACSChatMessageType";
 import ACSClientConfig from "./ACSClientConfig";
+import type { UploadOwner } from "./ACSClientConfig";
 import { ACSClientLogger } from "../../utils/loggers";
 import ACSGetMessagesOptionalParams from "./ACSClientGetMessagesOptionParams";
 import ACSParticipantDisplayName from "./ACSParticipantDisplayName";
@@ -86,7 +87,7 @@ export class ACSConversation {
     private finalizedMessageIds: Set<string> = new Set();
     private streamingMessageCallback: ((message: OmnichannelStreamingMessage) => void) | null = null;
 
-    constructor(tokenCredential: CommunicationTokenCredential, chatClient: ChatClient, logger: ACSClientLogger | null = null, private resetFailedRealtimeStart = false) {
+    constructor(tokenCredential: CommunicationTokenCredential, chatClient: ChatClient, logger: ACSClientLogger | null = null, private resetFailedRealtimeStart = false, private config?: ACSClientConfig) {
         this.logger = logger;
         this.tokenCredential = tokenCredential;
         this.chatClient = chatClient;
@@ -647,7 +648,7 @@ export class ACSConversation {
         }
     }
 
-    public async sendMessage(message: ChatSDKMessage): Promise<OmnichannelMessage> {
+    public async sendMessage(message: ChatSDKMessage, thread = this.chatThreadClient): Promise<OmnichannelMessage> {
         this.logger?.startScenario(ACSClientEvent.SendMessage);
 
         if (!message.metadata) {
@@ -668,7 +669,7 @@ export class ACSConversation {
         }
 
         try {
-            const response = await this.chatThreadClient?.sendMessage(sendMessageRequest, sendMessageOptions);
+            const response = await thread?.sendMessage(sendMessageRequest, sendMessageOptions);
             this.logger?.completeScenario(ACSClientEvent.SendMessage);
 
             if (response?.id) {
@@ -760,12 +761,34 @@ export class ACSConversation {
         return undefined;
     }
 
-    public async withUploadCredential<T>(upload: () => Promise<T>): Promise<T> {
+    public async withUploadCredential<T>(upload: (owner?: UploadOwner, thread?: ChatThreadClient) => Promise<T>): Promise<T> {
         if (this.disconnected) throw new Error("Chat credential disposed");
         this.pendingUploads++;
+        let frozen: AzureCommunicationTokenCredential | undefined;
         try {
-            return await upload();
+            const owner = this.config?.captureUpload?.();
+            const recovery = this.config?.unauthorizedRecovery;
+            if (!owner || !this.config || !this.sessionInfo || (!this.config.tokenRefresher && !owner.hasExplicitSignIn)) return await upload(owner);
+
+            // Give each upload its own bearer cache. A later sign-in must not replace the
+            // credential between AMS acceptance and the final ACS request (including retries).
+            const credential: CommunicationTokenCredential = {
+                getToken: async options => {
+                    if (recovery && owner.sameSignIn()) {
+                        const token = await this.tokenCredential.getToken(options);
+                        if (owner.sameSignIn()) return token;
+                    }
+                    frozen ??= new AzureCommunicationTokenCredential(owner.token().token);
+                    return frozen.getToken(options);
+                },
+                dispose: () => frozen?.dispose()
+            };
+            const options = recovery && this.tokenCredential instanceof ChatTokenUnauthorizedRecoveryCredential
+                ? { additionalPolicies: [createChatTokenUnauthorizedRecoveryPolicy(recovery, this.tokenCredential, owner.sameSignIn)] } : undefined;
+            const thread = new ChatThreadClient(this.config.environmentUrl, this.sessionInfo.threadId, credential, options);
+            return await upload(owner, thread);
         } finally {
+            if (frozen) void releaseResources(frozen, null, this.logger);
             this.pendingUploads--;
             if (this.disconnected && !this.pendingUploads) {
                 void releaseResources(this.tokenCredential, null, this.logger);
@@ -851,6 +874,7 @@ export class ACSConversation {
 }
 
 class ACSClient {
+    private config?: ACSClientConfig;
     private logger: ACSClientLogger | null = null;
     private tokenCredential: CommunicationTokenCredential | null = null;
     private chatClient: ChatClient | null = null;
@@ -861,6 +885,7 @@ class ACSClient {
     }
 
     public async initialize(acsClientConfig: ACSClientConfig): Promise<void> {
+        this.config = acsClientConfig;
         this.logger?.startScenario(ACSClientEvent.InitializeACSClient);
 
         const tokenRefresher = async () => {
@@ -934,7 +959,7 @@ class ACSClient {
     }
 
     public async joinConversation(sessionInfo: ACSSessionInfo): Promise<ACSConversation> {
-        const conversation = new ACSConversation(this.tokenCredential as CommunicationTokenCredential, this.chatClient as ChatClient, this.logger, this.resetFailedRealtimeStart);
+        const conversation = new ACSConversation(this.tokenCredential as CommunicationTokenCredential, this.chatClient as ChatClient, this.logger, this.resetFailedRealtimeStart, this.config);
         await conversation.initialize(sessionInfo);
         return conversation;
     }

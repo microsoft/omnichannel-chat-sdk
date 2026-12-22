@@ -5428,7 +5428,11 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect((chatSDK as any).isEndingChat).toBe(false);
 
             // Start a new session
+            const nextAMS = new FramedlessClient();
+            nextAMS.initialize = jest.fn();
+            jest.spyOn(chatSDK, 'createConfiguredAMSClient').mockResolvedValueOnce(nextAMS);
             await chatSDK.startChat();
+            expect(nextAMS.initialize).toHaveBeenCalledTimes(1);
 
             // Register onAgentEndSession for the new session
             const handlers: {captured: any} = { captured: null };
