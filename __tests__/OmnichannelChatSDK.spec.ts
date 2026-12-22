@@ -3819,6 +3819,22 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 return { sdk, amsClient, blob };
             }
 
+            it.each([true, false])('attributes a delayed download to its original chat (success: %s)', async success => {
+                const { sdk, amsClient, blob } = downloadFixture({ status: 'passed' });
+                const original = { ChatId: sdk.chatToken.chatId, RequestId: sdk.requestId };
+                amsClient.getView.mockImplementationOnce(async () => {
+                    sdk.chatToken = { chatId: 'replacement' };
+                    sdk.requestId = 'replacement-request';
+                    if (!success) throw new Error('download failed');
+                    return blob;
+                });
+                const download = sdk.downloadFileAttachment(metadata);
+                if (success) await expect(download).resolves.toBe(blob);
+                else await expect(download).rejects.toThrow('DownloadFileAttachmentFailed');
+                const event = success ? sdk.scenarioMarker.completeScenario : sdk.scenarioMarker.failScenario;
+                expect(event).toHaveBeenCalledWith(expect.any(String), expect.objectContaining(original));
+            });
+
             it('uses the same passed status response to download the typed Blob', async () => {
                 const { sdk, amsClient, blob } = downloadFixture({ status: 'passed' });
                 amsClient.getViewStatus.mockResolvedValueOnce({ view_location: 'passed-view', scan: { status: 'passed' } })
