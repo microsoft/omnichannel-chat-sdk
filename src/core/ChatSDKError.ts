@@ -96,8 +96,8 @@ export class ChatSDKError {
     public message: ChatSDKErrorName;
     public httpResponseStatusCode: number | undefined;
     public exceptionDetails: ChatSDKExceptionDetails | undefined;
-    public code: string | undefined;
-    public retryAfterMs: number | undefined;
+    public code?: string;
+    public retryAfterMs?: number;
 
     constructor(message: ChatSDKErrorName, httpResponseStatusCode?: number, exceptionDetails?: ChatSDKExceptionDetails,
         diagnostics?: ChatSDKErrorDiagnostics) {
