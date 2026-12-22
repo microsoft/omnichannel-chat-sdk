@@ -1866,24 +1866,24 @@ class OmnichannelChatSDK {
     }
 
     private async internalGetChatToken(cached: boolean, optionalParams?: GetChatTokenOptionalParams, staged?: { client: OCSDK; replacement: ChatRestore }): Promise<IChatToken> {
-        this.scenarioMarker.startScenario(TelemetryEvent.GetChatToken, {
-            RequestId: this.requestId
-        });
+        const requestId = this.requestId;
+        const marker = cached ? this.scenarioMarker : this.createScenarioMarker();
+        marker.startScenario(TelemetryEvent.GetChatToken, { RequestId: requestId });
 
         if (!this.isInitialized) {
-            exceptionThrowers.throwUninitializedChatSDK(this.scenarioMarker, TelemetryEvent.GetChatToken);
+            exceptionThrowers.throwUninitializedChatSDK(marker, TelemetryEvent.GetChatToken);
         }
 
         if (!cached) {
+            const originalToken = this.chatToken;
             try {
                 const generation = this.chatSessionGeneration;
-                const requestId = this.requestId;
-                const token = this.chatToken;
                 const shared: OCSDK = this.OCClient;
                 const key = shared.sessionId;
+                const ownsCredentials = () => originalToken === this.chatToken && key === shared.sessionId;
                 const assertOwner = () => {
-                    if (generation !== this.chatSessionGeneration || requestId !== this.requestId || shared !== this.OCClient
-                        || (!staged && (token !== this.chatToken || key !== shared.sessionId))) {
+                    if (generation !== this.chatSessionGeneration || requestId !== this.requestId || shared !== this.OCClient ||
+                        (!staged && originalToken.chatId && originalToken.chatId !== this.chatToken.chatId)) {
                         throw new Error("Chat token request no longer belongs to the current session");
                     }
                 };
@@ -1893,32 +1893,35 @@ class OmnichannelChatSDK {
                 const params = this.getChatTokenParams(optionalParams, reconnectId);
                 if (staged) {
                     staged.replacement.chatToken = this.toChatToken(await staged.client.getChatToken(requestId, params));
-                } else {
+                } else if (ownsCredentials()) {
                     const { client, commitNonce } = this.createTokenClient(key);
                     const chatToken = await shared.getChatToken.call(client, requestId, params);
                     assertOwner();
-                    this.setChatToken(chatToken);
-                    shared.sessionId = client.sessionId;
-                    this.sessionId = client.sessionId || null;
-                    commitNonce();
+                    // Another refresh in this session can publish first. Keep its token, key and nonce together.
+                    if (ownsCredentials()) {
+                        this.setChatToken(chatToken);
+                        shared.sessionId = client.sessionId;
+                        this.sessionId = client.sessionId || null;
+                        commitNonce();
+                    }
                 }
             } catch (error) {
                 const telemetryData = {
-                    RequestId: this.requestId,
-                    ChatId: this.chatToken?.chatId as string,
+                    RequestId: requestId,
+                    ChatId: originalToken?.chatId as string,
                 };
 
                 if (isClientIdNotFoundErrorMessage(error)) {
-                    exceptionThrowers.throwAuthContactIdNotFoundFailure(error, this.scenarioMarker, TelemetryEvent.GetChatToken, telemetryData);
+                    exceptionThrowers.throwAuthContactIdNotFoundFailure(error, marker, TelemetryEvent.GetChatToken, telemetryData);
                 } else {
-                    exceptionThrowers.throwChatTokenRetrievalFailure(error, this.scenarioMarker, TelemetryEvent.GetChatToken, telemetryData);
+                    exceptionThrowers.throwChatTokenRetrievalFailure(error, marker, TelemetryEvent.GetChatToken, telemetryData);
                 }
             }
         }
 
         const token = staged?.replacement.chatToken ?? this.chatToken;
-        this.scenarioMarker.completeScenario(TelemetryEvent.GetChatToken, {
-            RequestId: this.requestId,
+        marker.completeScenario(TelemetryEvent.GetChatToken, {
+            RequestId: requestId,
             ChatId: token.chatId as string
         });
         return token;
@@ -2279,7 +2282,8 @@ class OmnichannelChatSDK {
             SecondsToExpiryBucket: getSecondsToExpiryBucket(previousToken)
         };
 
-        this.scenarioMarker.startScenario(TelemetryEvent.EnsureFreshAuthToken, telemetryData);
+        const marker = this.scenarioMarker.createScope();
+        marker.startScenario(TelemetryEvent.EnsureFreshAuthToken, telemetryData);
         let returnedTokenData = {};
 
         try {
@@ -2304,13 +2308,13 @@ class OmnichannelChatSDK {
                 }
             }
 
-            this.scenarioMarker.completeScenario(TelemetryEvent.EnsureFreshAuthToken, {
+            marker.completeScenario(TelemetryEvent.EnsureFreshAuthToken, {
                 ...telemetryData,
                 ...returnedTokenData,
                 ElapsedTimeInMilliseconds: Date.now() - startTime
             });
         } catch (error) {
-            this.scenarioMarker.failScenario(TelemetryEvent.EnsureFreshAuthToken, {
+            marker.failScenario(TelemetryEvent.EnsureFreshAuthToken, {
                 ...telemetryData,
                 TokenChanged: "false",
                 ...returnedTokenData,

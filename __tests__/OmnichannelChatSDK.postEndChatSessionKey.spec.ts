@@ -26,6 +26,7 @@ describe('Chat session key', () => {
     let authChatExist: boolean | undefined;
     let tokenBodyless = false;
     let tokenStatus = 200;
+    let tokenSessionId = 'session-new';
     let renewalStatus = 200;
     let transcriptStatus = 200;
     let receiptStatus = 200;
@@ -43,6 +44,7 @@ describe('Chat session key', () => {
         authChatExist = undefined;
         tokenBodyless = false;
         tokenStatus = 200;
+        tokenSessionId = 'session-new';
         renewalStatus = 200;
         transcriptStatus = 200;
         receiptStatus = 200;
@@ -74,7 +76,7 @@ describe('Chat session key', () => {
                 data = { State: detailsState, ConversationId: 'conversation-id' };
             } else if (config.url.includes('/getchattoken/')) {
                 status = tokenStatus;
-                responseHeaders['oc-sessionid'] = 'session-new';
+                responseHeaders['oc-sessionid'] = tokenSessionId;
                 responseHeaders.authcodenonce = 'nonce-new';
                 data = tokenBodyless ? '' : { ChatId: 'chat-A', Token: 'token-refreshed', RegionGtms: '{}' };
             } else if (config.url.includes('renewchattoken')) {
@@ -400,6 +402,54 @@ describe('Chat session key', () => {
     const releaseHeldResponses = (): void => {
         heldResponses.splice(0).forEach((release) => release());
     };
+
+    it('returns the winning token to both callers when two same-session refreshes overlap', async () => {
+        const sdk = await createStartedChatSDK();
+        sdk.authenticatedUserToken = 'auth-A';
+        heldValidation = 'getchattoken';
+        const slow = sdk.getChatToken(false);
+        await waitForRequests('getchattoken', 1);
+        heldValidation = '';
+        const winner = await sdk.getChatToken(false);
+        expect(winner.token).toBe('token-refreshed');
+        await sdk.sendReadReceipt('message-A');
+        tokenSessionId = 'session-stale';
+        releaseHeldResponses();
+
+        await expect(slow).resolves.toBe(winner);
+        expect(sdk.chatToken).toBe(winner);
+        expect(requestsMatching('getchattoken')).toHaveLength(2);
+        await sdk.getConversationDetails();
+        expect(lastRequestMatching('getliveworkitemdetails').headers).toMatchObject({
+            'oc-sessionid': 'session-new', authcodenonce: 'receipt-session-new'
+        });
+    });
+
+    it('does not return another chat token when the host changes the chat ID during refresh', async () => {
+        const sdk = await createStartedChatSDK();
+        heldValidation = 'getchattoken';
+        const pending = sdk.getChatToken(false);
+        await waitForRequests('getchattoken', 1);
+        sdk.setChatToken({ ChatId: 'chat-B', Token: 'token-B', RegionGtms: '{}' });
+        releaseHeldResponses();
+
+        await expect(pending).rejects.toMatchObject({ message: 'ChatTokenRetrievalFailure' });
+        expect(sdk.chatToken.token).toBe('token-B');
+    });
+
+    it('rejects a late token even when the replacement restores the same IDs', async () => {
+        const sdk = await createStartedChatSDK();
+        const saved = await sdk.getCurrentLiveChatContext();
+        heldValidation = 'getchattoken';
+        const pending = sdk.getChatToken(false);
+        await waitForRequests('getchattoken', 1);
+        heldValidation = '';
+        await sdk.startChat({ liveChatContext: saved });
+        releaseHeldResponses();
+
+        await expect(pending).rejects.toMatchObject({ message: 'ChatTokenRetrievalFailure' });
+        expect(await sdk.getCurrentLiveChatContext()).toEqual(saved);
+    });
 
     it.each([
         ['getchattoken', 'Active'], ['getliveworkitemdetails', 'Active'],
@@ -1038,6 +1088,26 @@ describe('Chat session key', () => {
             expect(saved).toEqual({ ...storedContext, reconnectId: 'reconnect-1' });
             const reloaded = await createRestoredPersistentChatSDK(saved);
             expect(await reloaded.getCurrentLiveChatContext()).toEqual(saved);
+        });
+
+        it('returns the persistent refresh result to a slower manual caller in the same session', async () => {
+            const sdk = await createRestoredPersistentChatSDK(storedContext);
+            const timers = jest.mocked(setInterval).mock.calls;
+            heldValidation = '/getchattoken/';
+            const pending = sdk.getChatToken(false);
+            await waitForRequests('/getchattoken/', 1);
+            heldValidation = '';
+            await timers[timers.length - 1][0]();
+            const saved = await sdk.getCurrentLiveChatContext();
+            expect(saved).toMatchObject({ sessionId: 'session-new', chatToken: { token: 'token-refreshed' } });
+            tokenSessionId = 'session-stale';
+            releaseHeldResponses();
+
+            await expect(pending).resolves.toBe(saved.chatToken);
+            await sdk.getLiveChatTranscript();
+            expect(lastRequestMatching('getchattranscripts').headers).toMatchObject({
+                authorization: 'token-refreshed', 'oc-sessionid': 'session-new'
+            });
         });
 
         it('ignores a queued persistent refresh after replacement but runs the new session timer', async () => {
