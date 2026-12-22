@@ -89,3 +89,10 @@ jobs:
           packed_version=$(tar -xOzf "$tarball" package/package.json | jq -r '.version')
           test "$packed_version" = "$PACKAGE_VERSION"
           tar -tzf "$tarball" | grep -qx 'package/lib/index.js'
+          consumer=$(mktemp -d ./consumer.XXXXXX)
+          sdk="$consumer/node_modules/@microsoft/omnichannel-chat-sdk"
+          mkdir -p "$sdk"
+          tar -xzf "$tarball" -C "$sdk" --strip-components=1
+          cp .github/scripts/packed-types.ts "$consumer/"
+          node_modules/.bin/tsc --strict --noEmit --skipLibCheck false --target es2020 \
+            --module commonjs --esModuleInterop --types node "$consumer/packed-types.ts"
