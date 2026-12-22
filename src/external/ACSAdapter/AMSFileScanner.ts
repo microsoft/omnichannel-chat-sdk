@@ -1,6 +1,7 @@
 import { AMSViewScanStatus } from "./AMSFileManager";
 import FileMetadata from "@microsoft/omnichannel-amsclient/lib/FileMetadata";
 import type { AmsClient } from "../../types/config";
+import AttachmentOperations from "../../utils/AttachmentOperations";
 import { ChatSDKError, ChatSDKErrorName } from "../../core/ChatSDKError";
 import WebUtils from "../../utils/WebUtils";
 import activityUtils from "./activityUtils";
@@ -31,7 +32,7 @@ class AMSFileScanner {
     private test: boolean;
     private options: AMSFileScannerOptions;
 
-    constructor(amsClient: AmsClient, options: AMSFileScannerOptions = {}) {
+    constructor(amsClient: AmsClient, options: AMSFileScannerOptions = {}, private readonly operations = new AttachmentOperations()) {
         this.amsClient = amsClient;
         this.scanResults = new Map<string, FileScanResult>();
         this.shouldQueueScan = false;
@@ -41,6 +42,7 @@ class AMSFileScanner {
     }
 
     public async queueScan(): Promise<void> {
+        if (this.operations.isRetired) return;
         this.shouldQueueScan = true;
         try {
             await this.scanFiles();
@@ -48,7 +50,7 @@ class AMSFileScanner {
             console.error(e);
         } finally {
             await WebUtils.sleep(this.options?.pollingInterval || defaultScanPollingInterval);
-            this.shouldQueueScan && !this.test && await this.queueScan();
+            this.shouldQueueScan && !this.test && !this.operations.isRetired && await this.queueScan();
         }
     }
 
@@ -80,6 +82,14 @@ class AMSFileScanner {
     }
 
     public async scanFileCallback(scanResult: FileScanResult, id: string): Promise<void> {
+        if (this.operations.isRetired) {
+            this.end();
+            return;
+        }
+        return this.operations.run(() => this.scanFile(scanResult, id));
+    }
+
+    private async scanFile(scanResult: FileScanResult, id: string): Promise<void> {
         const { fileMetadata, next, activity, scan } = scanResult;
 
         if (scan?.status === AMSViewScanStatus.INPROGRESS && this.amsClient) {

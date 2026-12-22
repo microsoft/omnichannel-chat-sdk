@@ -30,6 +30,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Authenticated restores keep the candidate chat's nonce separate until the SDK switches sessions. Failed ownership checks and failed V2 joins leave the active chat's nonce intact.
+- V2 downloads after `endChat()` stop at token expiry or the next `startChat()` attempt. If the absolute expiry is unknown, download files before `endChat()`. The SDK now discards that download credential at chat end. Post-chat access does not permit uploads or token renewal.
+- A direct V2 replacement no longer sends the previous chat's session key to `createConversation`. If the response has no key, the new chat stays keyless. When `useCreateConversation.disable` is true, a direct V2 replacement requests its own token before `sessionInit` and joins with that token.
 - Preserve success and scan-failure telemetry for overlapping attachment downloads.
 - Overlapping AMS recovery attempts across chat sessions now report separate `InitializeMessagingClient` results and elapsed times. Each sequential `initialize()` call reports its own result even when it shares a handshake.
 - Overlapping sequential `initialize()` calls now wait for the same AMS handshake so `startChat()` can initialize the attachment client with the chat token.
@@ -40,6 +43,7 @@ All notable changes to this project will be documented in this file.
 - Preserve valid `errorCode` when `code` is malformed, and recognize `retry-after-ms` alongside `x-ms-retry-after-ms` and `Retry-After` on send failures.
 - Retain renewed ACS chat tokens regardless of their expiry relative to the previous token.
 - When `startChat` cleans up after a conversation join failure, the session is now always released, even if the cleanup close fails with `AuthenticationExpired` or `ConversationClosureRetryable`. Previously a 401 during this cleanup with `retainSessionOnAuthExpired` kept the failed session's request id and chat token.
+- Conversation details and transcript requests keep the selected chat's session key across token refresh and retries. Nonpersistent restores use the saved reconnect ID or the caller's explicit fallback. ACS keeps the previous chat active until the saved chat joins. A new ACS session ignores late renewals and agent-end results from the previous session, even when the IDs match. Pending transfers keep their original credentials. Retired attachment scanners stop polling even with no files. A stalled persistent token refresh no longer blocks chat start or end. With OCSDK 1.0.0, the next scheduled refresh can retry after an empty HTTP success. A reconnect 204 still stops the timer. Legacy IC3 applies the validated identity before initialization. As before, a failed IC3 join leaves the previous conversation in place.
 - Conversation-details lookup failures no longer end the chat or stop polling after participant removal, regardless of authentication-preflight configuration. Only HTTP 404 or a confirmed `WrapUp`/`Closed` state ends the chat. Restoring saved context now throws `ConversationDetailsRetrievalFailure` for lookup failures instead of `InvalidConversation`; HTTP 404 still throws `InvalidConversation`. Public `getConversationDetails()` keeps its existing empty-result fallback.
 - Agent-end checks ignore terminal responses from an ending or replaced chat. A retained session gets a fresh check after `endChat` rejects. A replaced session discards the old check.
 - Pending agent-end checks now treat HTTP 404 during token-refresh reconciliation as terminal only for the current chat.

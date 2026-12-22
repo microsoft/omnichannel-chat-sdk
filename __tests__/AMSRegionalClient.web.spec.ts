@@ -97,6 +97,7 @@ it("recovers the SDK and an existing adapter on the same origin after a backgrou
 
     await sdk.initialize({ useParallelLoad: true });
     sdk["chatToken"] = { chatId: "chat-id", token: "synthetic" };
+    Object.assign(sdk, { conversation: { disconnect: jest.fn() } });
     jest.spyOn(platform, "isNode").mockReturnValueOnce(false);
     await sdk.createChatAdapter({ ACSAdapter: { fileScan: { disabled: false } } });
     const manager = jest.mocked(createACSAdapter).mock.calls[0][8];
@@ -131,12 +132,14 @@ it("keeps the upload error and does not block a new chat on the previous chat's 
         .mockImplementationOnce(() => new Promise(resolve => { finishRetry = resolve; }));
     await sdk.initialize({ useParallelLoad: true });
     sdk["chatToken"] = { chatId: "chat-a", token: "synthetic-a" };
+    Object.assign(sdk, { conversation: { disconnect: jest.fn() } });
     const file = new File(["example"], "example.txt");
     await expect(sdk.uploadFileAttachment(file)).rejects.toMatchObject({ message: ChatSDKErrorName.AttachmentClientNotLoaded });
     expect(createAMSClient).toHaveBeenCalledTimes(2);
 
     const upload = expect(sdk.uploadFileAttachment(file)).rejects.toMatchObject({ message: ChatSDKErrorName.AttachmentClientNotLoaded });
     sdk["chatToken"] = {};
+    sdk["conversation"] = null;
     sdk.OCClient.createConversation = jest.fn().mockResolvedValue({ ChatId: "chat-b", Token: "synthetic-b", RegionGtms: "{}" });
     let started = false;
     const start = sdk.startChat().then(() => { started = true; });
@@ -185,6 +188,7 @@ it.each([
     const oldLoad = sdk["getAMSClient"]();
     sdk["releaseEndedChat"]();
     sdk["chatToken"] = { chatId: nextChatId, token: "new" };
+    Object.assign(sdk, { conversation: { disconnect: jest.fn() } });
     jest.setSystemTime(100);
     const download = sdk.downloadFileAttachment({ id: "id", type: "text/plain" });
     jest.setSystemTime(110);
