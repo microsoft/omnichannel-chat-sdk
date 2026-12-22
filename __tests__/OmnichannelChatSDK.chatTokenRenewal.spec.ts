@@ -41,7 +41,7 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
 
     afterEach(() => jest.restoreAllMocks());
 
-    const startChat = async (options: { chatSDKConfig?: any, renewalEnabled?: any, renewChatToken?: any, authenticatedUserToken?: string, reconnectId?: string, initialToken?: string } = {}) => {
+    const startChat = async (options: { chatSDKConfig?: any, renewalEnabled?: any, renewChatToken?: any, authenticatedUserToken?: string, reconnectId?: string, initialToken?: string, attachments?: boolean } = {}) => {
         const chatSDK = new OmnichannelChatSDK(omnichannelConfig, {
             useCreateConversation: {
                 disable: true,
@@ -49,9 +49,10 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
             ...options.chatSDKConfig
         });
         chatSDK.getChatConfig = jest.fn();
-        chatSDK["isAMSClientAllowed"] = false;
+        chatSDK["isAMSClientAllowed"] = !!options.attachments;
 
         await chatSDK.initialize();
+        if (options.attachments) chatSDK.AMSClient.initialize = jest.fn().mockResolvedValue(undefined);
 
         chatSDK["liveChatConfig"] = options.renewalEnabled === undefined ? {} : {
             LcwFcbConfiguration: {
@@ -161,6 +162,55 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
             expect(chatToken.acsEndpoint).toBe('acsEndpoint');
             await expect(chatSDK.getCallingToken()).resolves.toBe(renewedToken);
             expect(chatSDK.scenarioMarker.completeScenario).toHaveBeenCalledWith(TelemetryEvent.RenewChatToken, { RequestId: chatSDK.requestId, ChatId: chatId });
+        });
+
+        it.each(['success', 'failure', 'provider'])('discards a late renewal after a new sign-in and permits the next renewal (%s)', async outcome => {
+            const signedInToken = createJwt(7200);
+            const renewedToken = createJwt(10800);
+            let release!: () => void;
+            const pending = new Promise<void>(resolve => { release = resolve; });
+            let started!: () => void;
+            const dispatched = new Promise<void>(resolve => { started = resolve; });
+            const renewChatToken = jest.fn(async (_id, { authenticatedUserToken }) => {
+                if (authenticatedUserToken === 'auth-B') return { ChatId: chatId, Token: renewedToken };
+                started();
+                await pending;
+                if (outcome === 'failure') throw Object.assign(new Error('Not found'), { response: { status: 404 } });
+                return { ChatId: chatId, Token: createJwt(86400) };
+            });
+            const { chatSDK, tokenRefresher } = await startChat({ renewalEnabled: 'true', authenticatedUserToken: 'auth-A', renewChatToken, attachments: true });
+            if (outcome === 'provider') {
+                chatSDK.chatSDKConfig.getAuthToken = jest.fn().mockImplementationOnce(async () => {
+                    started();
+                    await pending;
+                    return 'auth-A';
+                }).mockResolvedValue('auth-B');
+            }
+            const listener = jest.fn();
+            chatSDK.onChatTokenRenewed(listener);
+            chatSDK.OCClient.midConversationAuthenticateChat = jest.fn().mockResolvedValue(undefined);
+            chatSDK.OCClient.getChatToken.mockResolvedValue({ ChatId: chatId, Token: signedInToken, RegionGtms: '{}' });
+            const late = tokenRefresher();
+            await dispatched;
+            await chatSDK.authenticateChat('auth-B', { refreshChatToken: true });
+            expect((await chatSDK.getChatToken()).token).toBe(signedInToken);
+            const download = chatSDK.joinedDownloadToken;
+            expect(download.credential.token).toBe(signedInToken);
+            expect(chatSDK.AMSClient.initialize).toHaveBeenLastCalledWith({ chatToken: expect.objectContaining({ token: signedInToken }) });
+            chatSDK.AMSClient.initialize.mockClear();
+            release();
+            await expect(late).resolves.toBe(signedInToken);
+            expect((await chatSDK.getChatToken()).token).toBe(signedInToken);
+            expect(chatSDK.joinedDownloadToken).toBe(download);
+            expect(chatSDK.AMSClient.initialize).not.toHaveBeenCalled();
+            expect(listener).not.toHaveBeenCalled();
+            expect(renewChatToken).toHaveBeenCalledTimes(outcome === 'provider' ? 0 : 1);
+            await expect(tokenRefresher()).resolves.toBe(renewedToken);
+            expect(renewChatToken).toHaveBeenLastCalledWith(chatSDK.requestId, { authenticatedUserToken: 'auth-B' });
+            expect((await chatSDK.getChatToken()).token).toBe(renewedToken);
+            expect(chatSDK.joinedDownloadToken.credential.token).toBe(renewedToken);
+            expect(chatSDK.AMSClient.initialize).toHaveBeenCalledWith({ chatToken: expect.objectContaining({ token: renewedToken }) });
+            expect(listener).toHaveBeenCalledTimes(1);
         });
 
         it('renews a reconnected chat by its reconnect id', async () => {
@@ -507,6 +557,31 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
 
     describe('recovery from 401 with an unexpired token', () => {
         const getUnauthorizedRecovery = (chatSDK: any) => (chatSDK.ACSClient.initialize as jest.Mock).mock.calls[0][0].unauthorizedRecovery;
+
+        it('lets B recover from a 401 while A still has a pending renewal', async () => {
+            const nextToken = createJwt(7200);
+            let release!: () => void;
+            const wait = new Promise<void>(resolve => { release = resolve; });
+            const renewChatToken = jest.fn(async (_id, { authenticatedUserToken }) => {
+                if (authenticatedUserToken === 'auth-B') return { ChatId: chatId, Token: nextToken };
+                await wait;
+                return { ChatId: chatId, Token: createJwt(86400) };
+            });
+            const { chatSDK } = await startChat({ renewalEnabled: 'true', authenticatedUserToken: 'auth-A', renewChatToken });
+            chatSDK.OCClient.midConversationAuthenticateChat = jest.fn().mockResolvedValue(undefined);
+            const recovery = getUnauthorizedRecovery(chatSDK);
+            const first = recovery.recover(initialToken, 'ChatRequest');
+            await new Promise(resolve => setTimeout(resolve, 0));
+            await chatSDK.authenticateChat('auth-B');
+            const second = recovery.recover(initialToken, 'ChatRequest');
+            await new Promise(resolve => setTimeout(resolve, 0));
+            const calls = renewChatToken.mock.calls.map(([, params]) => params.authenticatedUserToken);
+            release();
+            await expect(first).resolves.toBeUndefined();
+            await expect(second).resolves.toBe(nextToken);
+            expect(calls).toEqual(['auth-A', 'auth-B']);
+            expect(recovery.selectToken(initialToken)).toBe(nextToken);
+        });
 
         it.each([
             ['renewal is not enabled', { renewalEnabled: 'false', renewChatToken: jest.fn() }],

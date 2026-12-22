@@ -602,6 +602,9 @@ const body = {
 await chatSDK.emailLiveChatTranscript(body);
 ```
 
+If `authenticateChat` changes the sign-in before dispatch, the SDK rejects the call with `AuthenticationFailure` and sends no email request.
+After dispatch, the SDK does not retry the request. The promise can resolve even after an HTTP error. Resolution does not confirm delivery.
+
 ### Get Live Chat Transcript
 
 It fetches the current conversation transcript data in JSON.

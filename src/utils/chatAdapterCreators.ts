@@ -1,6 +1,7 @@
 import { ACSAdapterLogger, IC3ClientLogger } from "./loggers";
 
 import ACSParticipantDisplayName from "../core/messaging/ACSParticipantDisplayName";
+import type { ACSConversation } from "../core/messaging/ACSClient";
 import AMSFileManager from "../external/ACSAdapter/AMSFileManager";
 import { AdapterErrorEvent } from "../external/ACSAdapter/AdapterErrorEvent";
 import AriaTelemetry from "../telemetry/AriaTelemetry";
@@ -49,7 +50,14 @@ const createDirectLine = async (optionalParams: ChatAdapterOptionalParams, chatS
     }
 };
 
-const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatSDKConfig: ChatSDKConfig, liveChatVersion: LiveChatVersion, protocol: string, telemetry: typeof AriaTelemetry, scenarioMarker: ScenarioMarker, omnichannelConfig: OmnichannelConfig, chatToken: IChatToken, fileManager: AMSFileManager, chatClient: ChatClient, logger: ACSAdapterLogger): Promise<unknown> => {
+type UploadActivity = {
+    type: string;
+    timestamp?: string;
+    attachments?: Parameters<AMSFileManager["uploadFiles"]>[0];
+    channelData?: { uploadedFiles?: Awaited<ReturnType<AMSFileManager["uploadFiles"]>> };
+};
+
+const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatSDKConfig: ChatSDKConfig, liveChatVersion: LiveChatVersion, protocol: string, telemetry: typeof AriaTelemetry, scenarioMarker: ScenarioMarker, omnichannelConfig: OmnichannelConfig, chatToken: IChatToken, fileManager: AMSFileManager, chatClient: ChatClient, logger: ACSAdapterLogger, conversation?: ACSConversation): Promise<unknown> => {
     const adapterParams = optionalParams.ACSAdapter;
     const options = adapterParams ? adapterParams.options : {};
 
@@ -70,6 +78,32 @@ const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatS
         }
     };
 
+    if (conversation) {
+        // beta.8 starts the send without awaiting it after an upload. Pass uploaded files directly
+        // to its message middleware so the credential stays live until the send actually settles.
+        defaultEgressMiddlewares.push(({ getState }: { getState(key: string): { handleError(error: unknown): void } }) =>
+            (next: (activity: UploadActivity) => Promise<void>) => async (activity: UploadActivity) => {
+                const { attachments } = activity;
+                if (activity.type !== "message" || !attachments?.length) return next(activity);
+                try {
+                    await conversation.withUploadCredential(async () => {
+                        const uploadedFiles = await fileManager.uploadFiles(attachments);
+                        await next({ ...activity, attachments: [], channelData: { ...activity.channelData, uploadedFiles } });
+                    });
+                } catch (error) {
+                    errorEventSubscriber.notifyErrorEvent({
+                        ErrorType: "EGRESS_ATTACHMENT_UPLOAD_FAILED",
+                        ErrorMessage: error instanceof Error ? error.message : String(error),
+                        ErrorStack: error instanceof Error ? error.stack : undefined,
+                        ErrorDetails: (error as { details?: object })?.details,
+                        Timestamp: activity.timestamp || new Date().toISOString(),
+                        AcsChatDetails: { ThreadId: chatToken.chatId, RequesterUserId: chatToken.visitorId || "teamsvisitor" },
+                        AdditionalParams: { activity }
+                    });
+                    getState("acs.eventManager").handleError(error);
+                }
+            });
+    }
     const egressMiddleware = options?.egressMiddleware ? [...options.egressMiddleware, ...defaultEgressMiddlewares] : [...defaultEgressMiddlewares];
     const ingressMiddleware = options?.ingressMiddleware ? [...options.ingressMiddleware, ...defaultIngressMiddlewares] : [...defaultIngressMiddlewares];
     const featuresOption = {

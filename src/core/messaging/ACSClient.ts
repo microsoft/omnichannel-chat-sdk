@@ -761,6 +761,7 @@ export class ACSConversation {
     }
 
     public async withUploadCredential<T>(upload: () => Promise<T>): Promise<T> {
+        if (this.disconnected) throw new Error("Chat credential disposed");
         this.pendingUploads++;
         try {
             return await upload();

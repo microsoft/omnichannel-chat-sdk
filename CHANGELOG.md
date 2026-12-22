@@ -19,6 +19,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 
 ### Changed
 
+- If an explicit sign-in change cancels `emailLiveChatTranscript` before dispatch, the promise rejects with `AuthenticationFailure`. The SDK sends no request. After dispatch, HTTP errors still resolve without a retry.
 - **Breaking change for hosts with a restrictive Content Security Policy (CSP):** AMS Client 1.0.0 loads `livechatwidget/amsclient/1.0.0/iframe.html` from the supported regional widget snippet origin. Standard Live Chat Widget hosts that already allow that origin in `frame-src` need no change for this iframe. Permission in `script-src` alone does not permit the iframe. Before upgrading, allow that origin in `frame-src`. For missing or unsupported snippets or `disableAMSRegionBasedUrl: true`, allow `https://oc-cdn-ocprod.azureedge.net` instead. The old `comms.omnichannelengagementhub.com` origin alone no longer works. A blocked iframe can cause sequential SDK initialization to fail. Parallel initialization continues and records the attachment client failure.
 - **Saved chat recovery:** If `startChat({ liveChatContext })` reports `ConversationDetailsRetrievalFailure` after a transient non-404 lookup failure, keep the nonempty saved context. On reload, retry the same chat with that context. Clear it only for a confirmed invalid chat (including HTTP 404) or a closed chat.
 - Updated the SDK development tools, the local `axios` and `js-yaml` overrides, and the Playwright harness Babel and YAML dependencies.
@@ -38,6 +39,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 
 ### Fixed
 
+- A sign-in change now isolates pending authentication, renewal, and authenticated requests. Explicit saved reads can finish after a same-user chat replacement without changing the new session. Web Chat uploads keep the original ACS credential until the final send settles.
 - Concurrent `getChatToken(false)` calls in the same chat return the first successful refresh without overwriting its session key or nonce. Overlapping authentication refreshes across sessions report separate telemetry results.
 - A same-chat token refresh keeps a newer authentication nonce from a receipt or details response. Conversation details use the nonce at dispatch, including after an authentication retry. A saved-context lookup can finish after the active chat ends without changing its credentials.
 - Late token, conversation details and read receipt responses no longer change the next chat's credentials. Read receipts cannot retry against a replacement chat.

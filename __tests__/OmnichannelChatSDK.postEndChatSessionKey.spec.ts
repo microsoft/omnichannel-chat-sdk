@@ -7,6 +7,7 @@ import OCSDK from "@microsoft/ocsdk/lib/SDK";
 import ScenarioMarker from "../src/telemetry/ScenarioMarker";
 import TelemetryEvent from "../src/telemetry/TelemetryEvent";
 import axios from "axios";
+import ACSClient from "../src/core/messaging/ACSClient";
 
 // MRT validates Oc-Sessionid on v2 transcript calls and returns 401 when it is missing, including after
 // endChat. These tests run the real OCSDK request code and replace only the HTTP adapter, so they check
@@ -32,6 +33,7 @@ describe('Chat session key', () => {
     let renewalStatus = 200;
     let transcriptStatus = 200;
     let receiptStatus = 200;
+    let receipts: { messageId: string; target: string; identity: string; status: number }[];
     let holdTranscriptResponses = false;
     let heldValidation = '';
     let heldResponses: Array<() => void> = [];
@@ -50,6 +52,7 @@ describe('Chat session key', () => {
         renewalStatus = 200;
         transcriptStatus = 200;
         receiptStatus = 200;
+        receipts = [];
         holdTranscriptResponses = false;
         heldValidation = '';
         heldResponses = [];
@@ -86,8 +89,13 @@ describe('Chat session key', () => {
                 if (headers.authenticatedusertoken) responseHeaders.authcodenonce = `renewed-${headers['oc-sessionid']}`;
                 data = { ChatId: 'chat-A', Token: headers['oc-sessionid'] === 'session-new' ? nextToken : renewedToken };
             } else if (config.url.includes('/reconnectablechats/')) {
+                status = transcriptStatus;
                 data = { reconnectid: 'reconnect-1' };
                 responseHeaders.authcodenonce = 'reconnect-nonce';
+            } else if (config.url.includes('/unreadmessages') || config.url.includes('/getsurveyinvite/')) {
+                status = transcriptStatus;
+                data = { count: 1, inviteList: [{ invitationLink: 'https://survey.test' }] };
+                responseHeaders.authcodenonce = 'read-nonce';
             } else if (config.url.includes('validateauthchatmaprecord')) {
                 if (headers.authenticatedusertoken === 'stale-auth') status = 401;
                 else if (authChatExist === undefined) status = 403;
@@ -97,10 +105,20 @@ describe('Chat session key', () => {
                 }
             } else if (config.url.endsWith('/readreceipt')) {
                 status = receiptStatus;
+                receipts.push({
+                    messageId: JSON.parse(config.data).messageId,
+                    target: config.url.split('/conversations/')[1].split('/')[0],
+                    identity: headers.authenticatedusertoken,
+                    status
+                });
                 responseHeaders.authcodenonce = `receipt-${headers['oc-sessionid']}`;
-            } else if (isTranscriptCall) {
+            } else if (isTranscriptCall || config.url.includes('/conversation/history')) {
                 status = transcriptStatus;
+                if (heldValidation && config.url.includes(heldValidation) && headers.authenticatedusertoken) responseHeaders.authcodenonce = 'read-nonce';
                 data = config.url.includes('getchattranscripts') ? '{"Messages":[]}' : {};
+            } else if (config.url.includes('/authenticateChat/') && headers.authenticatedusertoken === 'late-auth') {
+                responseHeaders.authcodenonce = 'late-nonce';
+                responseHeaders['oc-sessionid'] = 'late-key';
             }
 
             const response = { data, status, statusText: status === 200 ? 'OK' : 'Error', headers: responseHeaders, config, request: {} };
@@ -117,16 +135,22 @@ describe('Chat session key', () => {
 
     afterEach(() => {
         axios.defaults.adapter = originalAdapter;
+        jest.restoreAllMocks();
     });
 
-    const createStartedChatSDK = async (chatSDKConfig: any = {}, reconnectId?: string) => {
+    const createStartedChatSDK = async (chatSDKConfig: any = {}, reconnectId?: string, join = false) => {
         const chatSDK = new OmnichannelChatSDK(omnichannelConfig, chatSDKConfig);
         chatSDK.getChatConfig = jest.fn();
         chatSDK["isAMSClientAllowed"] = true;
         await chatSDK.initialize();
 
-        chatSDK.ACSClient.initialize = jest.fn();
-        chatSDK.ACSClient.joinConversation = jest.fn();
+        if (join) {
+            jest.spyOn(ACSClient.prototype, 'initialize').mockResolvedValue(undefined);
+            jest.spyOn(ACSClient.prototype, 'joinConversation').mockImplementation(jest.fn().mockResolvedValue({ disconnect: jest.fn() }));
+        } else {
+            chatSDK.ACSClient.initialize = jest.fn();
+            chatSDK.ACSClient.joinConversation = jest.fn();
+        }
         chatSDK.AMSClient.initialize = jest.fn();
 
         if (reconnectId) chatSDK.isChatReconnect = true;
@@ -158,27 +182,38 @@ describe('Chat session key', () => {
         expect(chatSDK.OCClient.sessionId).toBe('session-A');
     });
 
-    it('getConversationDetails retries the original request with its own key if the active chat changes during refresh', async () => {
-        const getAuthToken = jest.fn().mockResolvedValue('auth-A');
-        const chatSDK = await createStartedChatSDK({ getAuthToken });
-        chatSDK.authenticatedUserToken = 'auth-A';
-        const originalRequestId = chatSDK.requestId;
-        detailsStatus = 401;
-        getAuthToken.mockImplementationOnce(async () => {
-            detailsStatus = 200;
-            chatSDK.requestId = 'request-B';
-            chatSDK.chatToken = { chatId: 'chat-B' };
-            chatSDK.sessionId = 'session-B';
-            chatSDK.OCClient.sessionId = 'session-B';
-            return 'auth-B';
-        });
-
-        await expect(chatSDK.getConversationDetails()).resolves.toMatchObject({ state: 'Active' });
-
-        const lookups = requestsMatching('getliveworkitemdetails');
-        expect(lookups.map(r => r.url)).toEqual([expect.stringContaining(originalRequestId), expect.stringContaining(originalRequestId)]);
-        expect(lookups.map(r => r.headers['oc-sessionid'])).toEqual(['session-A', 'session-A']);
-        expect(chatSDK.OCClient.sessionId).toBe('session-B');
+    it.each(['replace', 'end then start', 'retry'])('keeps explicit saved details across same-user %s', async transition => {
+        const getAuthToken = jest.fn().mockResolvedValue(renewedToken);
+        const sdk = await createStartedChatSDK({ getAuthToken }, undefined, true);
+        await sdk.authenticateChat('auth-A');
+        const liveChatContext = await sdk.getCurrentLiveChatContext();
+        const retry = transition === 'retry';
+        const replace = () => sdk.startChat({ liveChatContext: { ...contextWithoutKey, sessionId: 'session-B' } });
+        if (retry) {
+            heldValidation = 'getliveworkitemdetails';
+        } else {
+            const preflight = sdk.ensureFreshAuthToken.bind(sdk);
+            jest.spyOn(sdk, 'ensureFreshAuthToken').mockImplementationOnce(async () => {
+                await preflight('GetConversationDetails', true);
+                if (transition === 'end then start') await sdk.endChat({ isSessionEnded: true });
+                await replace();
+            });
+        }
+        const pending = sdk.getConversationDetails({ liveChatContext });
+        if (retry) {
+            await waitForRequests('getliveworkitemdetails', 1);
+            heldValidation = '';
+            await replace();
+            detailsStatus = 401;
+            getAuthToken.mockImplementationOnce(async () => { detailsStatus = 200; return renewedToken; });
+            releaseHeldResponses();
+        }
+        await expect(pending).resolves.toMatchObject({ state: 'Active' });
+        const lookups = requestsMatching('getliveworkitemdetails').filter(r => r.url.includes(liveChatContext.requestId));
+        expect(lookups.map(r => r.headers['oc-sessionid'])).toEqual(retry ? ['session-A', 'session-A'] : ['session-A']);
+        expect(lookups[lookups.length - 1].headers.authenticatedusertoken).toBe(renewedToken);
+        expect(sdk.OCClient.sessionId).toBe('session-B');
+        expect(sdk.OCClient.configuration.authCodeNonce).toBe('validated-session-B');
     });
 
     it('getConversationDetails leaves the key null after endChat', async () => {
@@ -442,6 +477,188 @@ describe('Chat session key', () => {
         heldResponses.splice(0).forEach((release) => release());
     };
 
+    const readOperation = (sdk: any, operation: string): Promise<unknown> => {
+        if (operation === 'unreadmessages') return sdk.getUnreadMessageCount();
+        if (operation === 'reconnectablechats') return sdk.getChatReconnectContext();
+        if (operation === 'getsurveyinvite') {
+            sdk.liveChatConfig.LiveWSAndLiveChatEngJoin = {
+                msdyn_postconversationsurveyenable: 'true', msfp_sourcesurveyidentifier: 'form', postConversationSurveyOwnerId: 'owner'
+            };
+            return sdk.getPostChatSurveyContext();
+        }
+        if (operation === 'createemailrequest') return sdk.emailLiveChatTranscript({ emailAddress: 'a@b.test', attachmentMessage: 'msg' });
+        return sdk.isPersistentChat ? sdk.getPersistentChatHistory({ pageToken: 'page-A' }) : sdk.getLiveChatTranscript();
+    };
+
+    it.each(['getchattranscripts', 'createemailrequest', 'conversation/history', 'unreadmessages', 'reconnectablechats', 'getsurveyinvite'])('isolates a late %s nonce from a new sign-in', async operation => {
+        const sdk = await createStartedChatSDK({}, undefined, true);
+        await sdk.authenticateChat('auth-A');
+        sdk.isPersistentChat = operation === 'conversation/history';
+        sdk.chatSDKConfig.persistentChat = { disable: false };
+        heldValidation = operation;
+        const pending = readOperation(sdk, operation);
+        await waitForRequests(operation, 1);
+        await sdk.authenticateChat('auth-B');
+        const nonce = sdk.OCClient.configuration.authCodeNonce;
+        releaseHeldResponses();
+        if (operation === 'createemailrequest') await expect(pending).resolves.toBeUndefined();
+        else await pending;
+        expect(requestsMatching(operation).map(r => r.headers.authenticatedusertoken)).toEqual(['auth-A']);
+        expect(sdk.OCClient.configuration.authCodeNonce).toBe(nonce);
+    });
+
+    it.each(['conversation/history', 'unreadmessages', 'reconnectablechats', 'getsurveyinvite'].flatMap(operation =>
+        [true, false].flatMap(switchUser => [true, false].map(retry => ({ operation, switchUser, retry })))
+    ))('binds $operation to its sign-in during refresh (retry: $retry, change: $switchUser)', async ({ operation, switchUser, retry }) => {
+        const getAuthToken = jest.fn().mockResolvedValue('auth-A');
+        const sdk = await createStartedChatSDK({ getAuthToken }, undefined, true);
+        await sdk.authenticateChat(retry ? 'auth-A' : `test.${Buffer.from('{"exp":1}').toString('base64url')}.signature`);
+        sdk.isPersistentChat = operation === 'conversation/history';
+        sdk.chatSDKConfig.persistentChat = { disable: false };
+        transcriptStatus = retry ? 401 : 200;
+        getAuthToken.mockImplementationOnce(async () => {
+            transcriptStatus = 200;
+            if (switchUser) await sdk.authenticateChat('auth-B');
+            return renewedToken;
+        });
+        const outcome = await readOperation(sdk, operation).then(() => 'success', (error: Error) => error.message);
+        const expected = retry ? ['auth-A'] : [];
+        if (!switchUser) expected.push(renewedToken);
+        expect(requestsMatching(operation).map(r => r.headers.authenticatedusertoken)).toEqual(expected);
+        if (!switchUser) expect(outcome).toBe('success');
+        else if (operation === 'conversation/history') expect(outcome).toBe('PersistentChatConversationRetrievalFailure');
+    });
+
+    it.each([false, true])('keeps a config provider result only for the original sign-in (change: %s)', async switchUser => {
+        let release!: () => void;
+        const wait = new Promise<void>(resolve => { release = resolve; });
+        const getAuthToken = jest.fn(async () => { await wait; return renewedToken; });
+        const sdk = await createStartedChatSDK({ getAuthToken }, undefined, true);
+        await sdk.authenticateChat('auth-A');
+        delete sdk.getChatConfig;
+        sdk.OCClient.getChatConfig = jest.fn().mockResolvedValue({
+            DataMaskingInfo: { setting: {} }, LiveChatConfigAuthSettings: {}, LiveWSAndLiveChatEngJoin: {},
+            LiveChatVersion: 2, ChatWidgetLanguage: { msdyn_localeid: '1033' }
+        });
+        await sdk.getLiveChatConfig({ useRuntimeCache: false });
+        expect(getAuthToken).toHaveBeenCalledTimes(1);
+        if (switchUser) await sdk.authenticateChat('auth-B');
+        release();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        await sdk.getConversationDetails();
+        expect(lastRequestMatching('getliveworkitemdetails').headers.authenticatedusertoken).toBe(switchUser ? 'auth-B' : renewedToken);
+    });
+
+    it.each(['provider', 'response', 'same IDs', 'overlap'])('does not authenticate a replacement after a late %s', async phase => {
+        const sdk = await createStartedChatSDK({}, undefined, true);
+        const saved = await sdk.getCurrentLiveChatContext();
+        let release!: () => void;
+        const wait = new Promise<void>(resolve => { release = resolve; });
+        heldValidation = 'authenticateChat';
+        const pending = sdk.authenticateChat(phase === 'provider' ? async () => { await wait; return 'late-auth'; } : 'late-auth');
+        if (phase !== 'provider') await waitForRequests('authenticatechat', 1);
+        heldValidation = '';
+        if (phase !== 'overlap') {
+            await sdk.startChat({ liveChatContext: phase === 'same IDs' ? saved : { ...contextWithoutKey, sessionId: 'session-B' } });
+        }
+        await sdk.authenticateChat('auth-B');
+        const nonce = sdk.OCClient.configuration.authCodeNonce;
+        const key = sdk.OCClient.sessionId;
+        release();
+        releaseHeldResponses();
+        await expect(pending).rejects.toMatchObject({ message: 'MidConversationAuthFailure' });
+        expect(requestsMatching('authenticatechat').map(r => r.headers.authenticatedusertoken)).toEqual(phase === 'provider' ? ['auth-B'] : ['late-auth', 'auth-B']);
+        expect(sdk.authenticatedUserToken).toBe('auth-B');
+        expect(sdk.OCClient.sessionId).toBe(key);
+        expect(sdk.OCClient.configuration.authCodeNonce).toBe(nonce);
+    });
+
+    it('allows the new sign-in to refresh before the previous provider returns', async () => {
+        const getAuthToken = jest.fn().mockResolvedValue(renewedToken);
+        const sdk = await createStartedChatSDK({ getAuthToken }, undefined, true);
+        await sdk.authenticateChat('auth-A');
+        let release!: () => void;
+        const wait = new Promise<void>(resolve => { release = resolve; });
+        getAuthToken.mockImplementationOnce(async () => { await wait; return 'stale-auth'; });
+        transcriptStatus = 401;
+        const first = sdk.getLiveChatTranscript().catch((e: Error) => e.message);
+        await waitForRequests('getchattranscripts', 1);
+        await sdk.authenticateChat('auth-B');
+        getAuthToken.mockImplementationOnce(async () => { transcriptStatus = 200; return renewedToken; });
+        const second = sdk.getLiveChatTranscript().then(() => 'success', (e: Error) => e.message);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const beforeRelease = requestsMatching('getchattranscripts').map(r => r.headers.authenticatedusertoken);
+        release();
+        expect(await first).toBe('LiveChatTranscriptRetrievalFailure');
+        expect(await second).toBe('success');
+        expect(beforeRelease).toEqual(['auth-A', 'auth-B', renewedToken]);
+        expect(sdk.authenticatedUserToken).toBe(renewedToken);
+    });
+
+    it('discards a refresh after the original sign-in token is reused', async () => {
+        const getAuthToken = jest.fn().mockResolvedValue('auth-A');
+        const sdk = await createStartedChatSDK({ getAuthToken }, undefined, true);
+        await sdk.authenticateChat('auth-A');
+        const liveChatContext = await sdk.getCurrentLiveChatContext();
+        transcriptStatus = 401;
+        getAuthToken.mockImplementationOnce(async () => {
+            await sdk.authenticateChat('auth-B');
+            await sdk.authenticateChat('auth-A');
+            return renewedToken;
+        });
+        await expect(sdk.getLiveChatTranscript({ liveChatContext })).rejects.toMatchObject({ message: 'LiveChatTranscriptRetrievalFailure' });
+        expect(sdk.authenticatedUserToken).toBe('auth-A');
+        expect(requestsMatching('getchattranscripts')).toHaveLength(1);
+    });
+
+    it.each([
+        { retry: false, switchUser: true }, { retry: true, switchUser: true },
+        { retry: false, switchUser: false }, { retry: true, switchUser: false }
+    ])('binds a saved transcript to the initial sign-in (retry: $retry, change: $switchUser)', async ({ retry, switchUser }) => {
+        const getAuthToken = jest.fn().mockResolvedValue('auth-A');
+        const sdk = await createStartedChatSDK({ getAuthToken }, undefined, true);
+        await sdk.authenticateChat(retry ? 'auth-A' : `test.${Buffer.from('{"exp":1}').toString('base64url')}.signature`);
+        const liveChatContext = { ...contextWithoutKey, sessionId: 'session-B' };
+        transcriptStatus = retry ? 401 : 200;
+        getAuthToken.mockImplementationOnce(async () => {
+            transcriptStatus = 200;
+            if (switchUser) await sdk.authenticateChat('auth-B');
+            return renewedToken;
+        });
+        const result = sdk.getLiveChatTranscript({ liveChatContext }).then(() => 'success', (error: Error) => error.message);
+        const outcome = await result;
+        const calls = requestsMatching('getchattranscripts');
+        const identities = retry ? ['auth-A'] : [];
+        if (!switchUser) identities.push(renewedToken);
+        expect(calls.map(r => r.headers.authenticatedusertoken)).toEqual(identities);
+        for (const call of calls) {
+            expect(call.url).toContain('/auth/getchattranscripts/chat-B/');
+            expect(call.headers).toMatchObject({ authorization: 'token-B', 'oc-sessionid': 'session-B' });
+        }
+        expect(outcome).toBe(switchUser ? 'LiveChatTranscriptRetrievalFailure' : 'success');
+    });
+
+    it.each([
+        { switchUser: true, status: 200 }, { switchUser: false, status: 200 }, { switchUser: false, status: 401 }
+    ])('binds a saved transcript email without replay (change: $switchUser, HTTP: $status)', async ({ switchUser, status }) => {
+        const getAuthToken = jest.fn().mockResolvedValue('auth-A');
+        const sdk = await createStartedChatSDK({ getAuthToken }, undefined, true);
+        await sdk.authenticateChat(`test.${Buffer.from('{"exp":1}').toString('base64url')}.signature`);
+        getAuthToken.mockImplementationOnce(async () => {
+            if (switchUser) await sdk.authenticateChat('auth-B');
+            return renewedToken;
+        });
+        transcriptStatus = status;
+        const liveChatContext = { ...contextWithoutKey, sessionId: 'session-B' };
+        const email = sdk.emailLiveChatTranscript({ emailAddress: 'a@b.test', attachmentMessage: 'msg' }, { liveChatContext });
+        if (switchUser) await expect(email).rejects.toMatchObject({ message: 'AuthenticationFailure' });
+        else await expect(email).resolves.toBeUndefined();
+        const calls = requestsMatching('createemailrequest');
+        expect(calls.map(r => r.method)).toEqual(switchUser ? [] : ['POST']);
+        expect(calls.map(r => r.headers.authenticatedusertoken)).toEqual(switchUser ? [] : [renewedToken]);
+        if (!switchUser) expect(calls[0].headers).toMatchObject({ authorization: 'token-B', 'oc-sessionid': 'session-B' });
+    });
+
     it.each(['preflight', '401 retry'])('uses the latest receipt nonce when details dispatches after %s', async phase => {
         const getAuthToken = jest.fn().mockResolvedValue('auth-A');
         const sdk = await createStartedChatSDK({ getAuthToken });
@@ -531,14 +748,14 @@ describe('Chat session key', () => {
         ['getchattoken', 'Active'], ['getliveworkitemdetails', 'Active'],
         ['getliveworkitemdetails', 'Closed'], ['readreceipt', 'Active']
     ])('keeps B credentials after a late A %s response (%s)', async (operation, state) => {
-        const sdk = await createStartedChatSDK();
-        sdk.authenticatedUserToken = 'auth-A';
+        const sdk = await createStartedChatSDK({}, undefined, true);
+        await sdk.authenticateChat('auth-A');
         heldValidation = operation;
         const pending = operation === 'getchattoken' ? sdk.getChatToken(false)
             : operation === 'readreceipt' ? sdk.sendReadReceipt('message-A') : sdk.getConversationDetails();
         await waitForRequests(operation, 1);
         heldValidation = '';
-        sdk.authenticatedUserToken = 'auth-B';
+        await sdk.authenticateChat('auth-B');
         await sdk.startChat({ liveChatContext: { ...contextWithoutKey, sessionId: 'session-B' } });
         const saved = await sdk.getCurrentLiveChatContext();
         detailsState = state;
@@ -594,14 +811,19 @@ describe('Chat session key', () => {
         releaseHeldResponses();
         if (action === 'active') {
             await pending;
-            expect(requestsMatching('readreceipt').map(r => r.headers.authenticatedusertoken)).toEqual(['original', 'refreshed']);
+            expect(receipts).toEqual([
+                { messageId: 'message-A', target: saved.requestId, identity: 'original', status: 401 },
+                { messageId: 'message-A', target: saved.requestId, identity: 'refreshed', status: 200 }
+            ]);
         } else {
             await expect(pending).rejects.toMatchObject({ message: 'SendReadReceiptFailure' });
+            expect(receipts).toEqual([{ messageId: 'message-A', target: saved.requestId, identity: 'original', status: 401 }]);
             expect(getAuthToken).not.toHaveBeenCalled();
             expect(requestsMatching('readreceipt')).toHaveLength(1);
             if (action !== 'end') {
                 receiptStatus = 200;
                 await sdk.sendReadReceipt('message-B');
+                expect(receipts[1]).toEqual({ messageId: 'message-B', target: sdk.requestId, identity: 'original', status: 200 });
                 expect(requestsMatching('readreceipt')).toHaveLength(2);
                 expect(lastRequestMatching('readreceipt').headers['oc-sessionid']).toBe(action === 'same IDs' ? 'session-A' : 'session-B');
                 await sdk.endChat();

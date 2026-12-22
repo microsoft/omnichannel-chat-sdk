@@ -19,6 +19,7 @@ import platform from "../src/utils/platform";
 import AMSFileScanner from "../src/external/ACSAdapter/AMSFileScanner";
 import AttachmentOperations from "../src/utils/AttachmentOperations";
 import { ACSConversation } from "../src/core/messaging/ACSClient";
+import { randomUUID } from "node:crypto";
 
 jest.mock("@azure/communication-chat", () => ({ ChatClient: jest.fn() }));
 jest.mock("@azure/communication-common", () => ({ AzureCommunicationTokenCredential: jest.fn() }));
@@ -666,6 +667,153 @@ it("waits for a new AMS iframe handshake before downloading from an ended chat",
         [PostMessageEventName.GetView, saved.chatToken.token]
     ]);
     expect(iframe.isConnected).toBe(false);
+});
+
+it.each(["replace", "failed restore", "end then start", "adapter ended", "send fails", "upload fails"])("keeps Web Chat adapter delivery on the original chat (%s)", async transition => {
+    jest.spyOn(window, "crypto", "get").mockReturnValue({ ...window.crypto, randomUUID });
+    const { createACSAdapter: createAdapter } = jest.requireActual<typeof import("@microsoft/botframework-webchat-adapter-azure-communication-chat")>("@microsoft/botframework-webchat-adapter-azure-communication-chat");
+    const { ChatThreadClient } = jest.requireActual<typeof import("@azure/communication-chat")>("@azure/communication-chat");
+    const { createHttpHeaders } = jest.requireActual<typeof import("@azure/core-rest-pipeline")>("@azure/core-rest-pipeline");
+    jest.mocked(createACSAdapter).mockImplementation(createAdapter);
+    const { AzureCommunicationTokenCredential: Credential } = jest.requireActual<typeof import("@azure/communication-common")>("@azure/communication-common");
+    jest.mocked(AzureCommunicationTokenCredential).mockImplementation(options => new Credential(options));
+    jest.spyOn(platform, "isNode").mockReturnValue(false);
+    const started = gate(), resume = gate(), sending = gate(), finish = gate();
+    const reads: string[] = [];
+    const sent: { path: string; identity: string; status: number; files: string }[] = [];
+    const uploads: string[][] = [];
+    const errors = jest.fn();
+    const chat = (id: string) => {
+        const context = savedChat(id);
+        context.chatToken.token = `test.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600, id }))}.signature`;
+        return context;
+    };
+    const chatA = chat("A"), chatB = chat("B");
+    const identity = (token: string) => token === chatA.chatToken.token ? "A" : token === chatB.chatToken.token ? "B" : "unknown";
+    const first = attachmentClient(uploads);
+    Object.assign(first, { chatToken: chatA.chatToken, fetchBlob: jest.fn().mockResolvedValue(new Blob(["data"])) });
+    first.uploadDocument = jest.fn().mockResolvedValue({ id: "file" }).mockImplementationOnce(async () => {
+        started.release();
+        await resume.promise;
+        if (transition === "upload fails") throw new Error("AMS failed");
+        return { id: "file" };
+    });
+    const second = attachmentClient(uploads);
+    Object.assign(second, { chatToken: chatB.chatToken, fetchBlob: first.fetchBlob });
+    jest.mocked(createAMSClient).mockResolvedValueOnce(first);
+    if (transition === "failed restore") jest.mocked(createAMSClient).mockResolvedValueOnce(attachmentClient(uploads));
+    jest.mocked(createAMSClient).mockResolvedValueOnce(second);
+    const sdk = await setupAttachmentRestore(false, jest.fn());
+    sdk["liveChatConfig"] = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: "true" } };
+    jest.mocked(ChatClient).mockImplementation(function (this: ChatClient, _endpoint, credential) {
+        this.on = jest.fn();
+        this.off = jest.fn();
+        this.startRealtimeNotifications = jest.fn().mockResolvedValue(undefined);
+        if (_endpoint === "https://failed.test") jest.mocked(this.startRealtimeNotifications).mockRejectedValueOnce(new Error("Join failed"));
+        this.stopRealtimeNotifications = jest.fn().mockResolvedValue(undefined);
+        this.getChatThreadClient = jest.fn().mockImplementation((thread: string) => {
+            // History cannot populate the send pipeline's bearer cache.
+            const client = new ChatThreadClient("https://acs.test", thread, {
+                dispose: () => credential.dispose(),
+                getToken: async options => {
+                    if (thread === "chat-A") {
+                        sending.release();
+                        await finish.promise;
+                    }
+                    const token = await credential.getToken(options);
+                    reads.push(`${thread}:${identity(token.token)}`);
+                    return token;
+                }
+            }, {
+                retryOptions: { maxRetries: 0 },
+                httpClient: { sendRequest: async request => {
+                    const status = thread === "chat-A" && transition === "send fails" ? 403 : 201;
+                    sent.push({
+                        path: new URL(request.url).pathname,
+                        identity: identity((request.headers.get("authorization") || "").slice(7)),
+                        files: JSON.parse(String(request.body)).metadata.amsReferences,
+                        status
+                    });
+                    return { request, status, headers: createHttpHeaders({ "content-type": "application/json" }),
+                        bodyAsText: JSON.stringify(status === 201 ? { id: "message" } : { error: { code: "Forbidden", message: "Send failed" } }) };
+                } }
+            });
+            client.listMessages = jest.fn().mockReturnValue({ next: async () => ({ done: true }) });
+            return client;
+        });
+        return this;
+    });
+    await sdk.startChat({ liveChatContext: chatA });
+    const credential = jest.mocked(ChatClient).mock.calls[0][1];
+    const dispose = jest.spyOn(credential, "dispose");
+    const create = async () => {
+        const adapter = await sdk.createChatAdapter({ ACSAdapter: { errorEventSubscriber: { notifyErrorEvent: errors } } }) as {
+            connectionStatus$: { subscribe: (next: (status: number) => void) => { unsubscribe(): void } };
+            postActivity: (activity: object) => { subscribe(observer: { complete(): void; error(error: Error): void }): void };
+            end(): void;
+        };
+        const connected = gate();
+        const subscription = adapter.connectionStatus$.subscribe(status => { if (status === 2) connected.release(); });
+        await connected.promise;
+        return {
+            upload: () => new Promise<void>((resolve, reject) => adapter.postActivity({
+                type: "message", channelData: { clientActivityID: "upload" },
+                attachments: [{ name: "file.txt", contentType: "text/plain", contentUrl: "blob:test" }]
+            }).subscribe({ complete: resolve, error: reject })),
+            end: () => { subscription.unsubscribe(); adapter.end(); }
+        };
+    };
+    const a = await create();
+    const pending = a.upload();
+    await started.promise;
+    if (transition === "failed restore") {
+        const failed = chat("failed");
+        failed.chatToken.acsEndpoint = "https://failed.test";
+        await expect(sdk.startChat({ liveChatContext: failed })).rejects.toMatchObject({ message: "MessagingClientConversationJoinFailure" });
+        await expect(sdk.getCurrentLiveChatContext()).resolves.toMatchObject({ chatToken: { chatId: "chat-A" } });
+        expect(dispose).not.toHaveBeenCalled();
+    }
+    if (transition === "adapter ended") a.end();
+    if (transition === "end then start" || transition === "adapter ended") await sdk.endChat({ isSessionEnded: true });
+    await sdk.startChat({ liveChatContext: chatB });
+    const b = await create();
+    await b.upload();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(errors).not.toHaveBeenCalled();
+    expect(sent).toEqual([{ path: "/chat/threads/chat-B/messages", identity: "B", files: '["file"]', status: 201 }]);
+    resume.release();
+    if (transition !== "upload fails") await sending.promise;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const disposedDuringSend = dispose.mock.calls.length;
+    finish.release();
+    await pending;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(jest.mocked(ChatClient).mock.instances[0].stopRealtimeNotifications).toHaveBeenCalledTimes(1);
+    expect(credential).toHaveProperty("isRecoveryStopped", true);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(first.dispose).toHaveBeenCalledTimes(1);
+    expect(uploads.map(([thread, token]) => [thread, identity(token)])).toEqual([["chat-A", "A"], ["chat-B", "B"]]);
+    if (transition === "end then start") {
+        await a.upload();
+        expect(errors).toHaveBeenCalledWith(expect.objectContaining({ ErrorType: "EGRESS_ATTACHMENT_UPLOAD_FAILED" }));
+        expect(uploads).toHaveLength(2);
+        errors.mockClear();
+    }
+    if (transition !== "adapter ended") a.end();
+    b.end();
+    await sdk.endChat({ isSessionEnded: true });
+    if (transition === "upload fails") {
+        expect(errors).toHaveBeenCalledWith(expect.objectContaining({ ErrorType: "EGRESS_ATTACHMENT_UPLOAD_FAILED" }));
+        expect(reads).toEqual(["chat-B:B"]);
+        expect(sent).toHaveLength(1);
+    } else {
+        expect(disposedDuringSend).toBe(0);
+        expect(reads).toEqual(["chat-B:B", "chat-A:A"]);
+        expect(sent).toHaveLength(2);
+        expect(sent[1]).toEqual({ path: "/chat/threads/chat-A/messages", identity: "A", files: '["file"]', status: transition === "send fails" ? 403 : 201 });
+        if (transition === "send fails") expect(errors).toHaveBeenCalledWith(expect.objectContaining({ ErrorType: "EGRESS_SEND_MESSAGE_FAILED", StatusCode: 403 }));
+        else expect(errors).not.toHaveBeenCalled();
+    }
 });
 
 it.each(["failed restore", "restore", "end then start", "fresh start", "send fails"])("settles framed transfers once on the original chat (%s)", async transition => {

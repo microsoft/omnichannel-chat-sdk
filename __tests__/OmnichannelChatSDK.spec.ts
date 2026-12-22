@@ -3955,7 +3955,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                     expect(sdk.createConfiguredAMSClient).toHaveBeenCalledTimes(1);
                     expect(sdk.OCClient.renewChatToken).not.toHaveBeenCalled();
                     expect(sdk.OCClient.getChatToken).not.toHaveBeenCalled();
-                    sdk.OCClient.getChatTranscripts = jest.fn(async () => sdk.OCClient.sessionId);
+                    sdk.OCClient.getChatTranscripts = jest.fn(async function (this: { sessionId: string }) { return this.sessionId; });
                     await expect(sdk.getLiveChatTranscript({ liveChatContext: {
                         requestId: 'request-A', chatToken: { chatId: 'chat-A', token: credential }
                     } })).resolves.toBe('session-A');

@@ -37,6 +37,8 @@ export interface ChatTokenUnauthorizedRecoveryParams {
 }
 
 export interface ChatTokenUnauthorizedRecovery {
+    /** An explicit sign-in starts a new recovery lifetime on the same ACS client. */
+    resetForSignIn?: (token: string) => void;
     /** Returns the latest usable backend-issued token, falling back to the given token when none is usable. */
     selectToken: (token: string) => string;
     /** Records a backend refresher result, such as a proactive renewal, not a cached credential read. */
@@ -56,11 +58,21 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
     const now = params.now ?? (() => Date.now());
 
     let latestToken = params.initialToken;
+    let signIn = 0;
     let lastRenewalTime: number | null = null;
     let activeRenewal: Promise<string | undefined> | null = null;
     let rejectedRenewals = 0;
     // Renewed token whose first ACS response has not been reported yet
     let unverifiedRenewal: { token: string; source: UnauthorizedRecoverySource } | null = null;
+
+    const resetForSignIn = (token: string) => {
+        signIn++;
+        latestToken = token;
+        lastRenewalTime = null;
+        activeRenewal = null;
+        rejectedRenewals = 0;
+        unverifiedRenewal = null;
+    };
 
     const safeInvoke = (callback: () => void) => {
         try {
@@ -93,6 +105,7 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
     };
 
     const renew = async (failedToken: string | undefined, source: UnauthorizedRecoverySource): Promise<string | undefined> => {
+        const owner = signIn;
         lastRenewalTime = now();
         safeInvoke(() => params.onStart?.(source));
 
@@ -103,7 +116,7 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
             token = undefined;
         }
 
-        if (!token || token === failedToken || !isChatTokenUsable(token, now())) {
+        if (owner !== signIn || !token || token === failedToken || !isChatTokenUsable(token, now())) {
             safeInvoke(() => params.onFailure?.(source, UnauthorizedRecoveryFailureReason.NoNewToken));
             return undefined;
         }
@@ -149,11 +162,12 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
                 return undefined;
             }
 
+            const owner = signIn;
             activeRenewal = (async () => {
                 try {
                     return await renew(failedToken, source);
                 } finally {
-                    activeRenewal = null;
+                    if (owner === signIn) activeRenewal = null;
                 }
             })();
 
@@ -163,7 +177,7 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
         }
     };
 
-    return { selectToken, observeToken, recover, reportTokenResult };
+    return { selectToken, observeToken, recover, reportTokenResult, resetForSignIn };
 };
 
 type ChatAdditionalPolicy = NonNullable<ChatClientOptions["additionalPolicies"]>[number];
