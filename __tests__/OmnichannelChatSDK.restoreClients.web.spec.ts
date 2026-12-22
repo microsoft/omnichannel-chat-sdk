@@ -274,6 +274,33 @@ it.each([true, false])("can upload after a failed same-chat restore (recovery fi
     expect(createAMSClient).toHaveBeenCalledTimes(2);
 });
 
+it("does not dispatch an upload through a replacement while the original AMS client recovers", async () => {
+    const recovering = gate();
+    const release = gate();
+    const uploads: string[][] = [];
+    const oldClient = attachmentClient(uploads);
+    const newClient = attachmentClient(uploads);
+    const sent: string[] = [];
+    jest.mocked(ChatClient).mockImplementation(function (this: ChatClient) {
+        this.getChatThreadClient = jest.fn().mockImplementation((thread: string) => ({ sendMessage: async () => { sent.push(thread); } }));
+        this.startRealtimeNotifications = jest.fn();
+        return this;
+    });
+    jest.mocked(createAMSClient).mockRejectedValueOnce(new Error("Initial handshake failed"))
+        .mockImplementationOnce(async () => { recovering.release(); await release.promise; return oldClient; })
+        .mockResolvedValueOnce(newClient);
+    const sdk = await startChatA(true);
+    const upload = sdk.uploadFileAttachment(new File(["old"], "old.txt"));
+    await recovering.promise;
+    await sdk.startChat({ liveChatContext: savedChat("B") });
+    await sdk.uploadFileAttachment(new File(["new"], "new.txt"));
+    release.release();
+    await expect(upload).rejects.toMatchObject({ message: "AttachmentClientNotLoaded" });
+    expect(oldClient.dispose).toHaveBeenCalledTimes(1);
+    expect(uploads).toEqual([["chat-B", "token-B"]]);
+    expect(sent).toEqual(["chat-B"]);
+});
+
 it("discards the old recovery when a new session reuses the chat ID", async () => {
     const recovery = gate();
     const uploads: string[][] = [];

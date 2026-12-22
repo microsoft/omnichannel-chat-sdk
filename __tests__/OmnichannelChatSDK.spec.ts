@@ -1067,10 +1067,10 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 }
             }));
 
-            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: 'Active' });
-            jest.spyOn(chatSDK.OCClient, 'sessionInit').mockResolvedValue(Promise.resolve());
-            jest.spyOn(chatSDK.OCClient, 'createConversation').mockResolvedValue(Promise.resolve());
-            jest.spyOn(chatSDK.OCClient, 'validateAuthChatRecord').mockResolvedValue(Promise.resolve());
+            const validateAuthChatRecord = jest.fn().mockResolvedValue({});
+            jest.spyOn(SDKProvider, 'getSDK').mockReturnValueOnce({
+                ...chatSDK.OCClient, getLWIDetails: jest.fn().mockResolvedValue({ State: 'Active' }), validateAuthChatRecord
+            });
             jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.ACSClient, 'initialize').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.ACSClient, 'joinConversation').mockResolvedValue(Promise.resolve());
@@ -1081,7 +1081,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
             await chatSDK.startChat(optionalParams);
 
-            expect(chatSDK.OCClient.validateAuthChatRecord).toHaveBeenCalledTimes(1);
+            expect(validateAuthChatRecord).toHaveBeenCalledTimes(1);
         });
 
         it('Authenticated Chat with liveChatContext should throw an exception if OCClient.validateAuthChatRecord() fails', async () => {
@@ -1106,9 +1106,10 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 }
             }));
 
-            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockResolvedValue({ State: 'Active' });
-            jest.spyOn(chatSDK.OCClient, 'sessionInit').mockResolvedValue(Promise.resolve());
-            jest.spyOn(chatSDK.OCClient, 'validateAuthChatRecord').mockResolvedValue(Promise.reject());
+            const validateAuthChatRecord = jest.fn().mockRejectedValue(new Error('Rejected'));
+            jest.spyOn(SDKProvider, 'getSDK').mockReturnValueOnce({
+                ...chatSDK.OCClient, getLWIDetails: jest.fn().mockResolvedValue({ State: 'Active' }), validateAuthChatRecord
+            });
             jest.spyOn(chatSDK.AMSClient, 'initialize').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.ACSClient, 'initialize').mockResolvedValue(Promise.resolve());
             jest.spyOn(chatSDK.ACSClient, 'joinConversation').mockResolvedValue(Promise.resolve());
@@ -1122,7 +1123,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 fail("Exception was expected");
             } catch (e: any ) {
                 expect(e.message).toBe('AuthenticatedChatConversationRetrievalFailure');
-                expect(chatSDK.OCClient.validateAuthChatRecord).toHaveBeenCalledTimes(1);
+                expect(validateAuthChatRecord).toHaveBeenCalledTimes(1);
             }
         });
 

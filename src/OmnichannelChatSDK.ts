@@ -142,7 +142,7 @@ interface LiveWorkItemDetailsResponse {
 interface ChatRestore extends LiveChatContext {
     state: "pending" | "committed" | "failed";
     stoppedReason?: ChatTokenRenewalStopReason;
-    renewalNonce?: { previous: string; next: string };
+    stagedNonce?: string;
 }
 
 class OmnichannelChatSDK {
@@ -843,12 +843,16 @@ class OmnichannelChatSDK {
 
         const context = optionalParams.liveChatContext;
         const chatReconnectEnabled = this.isChatReconnect && !this.chatSDKConfig.chatReconnect?.disable && !this.isPersistentChat;
-        const savedChat = context && Object.keys(context).length > 0 ? {
+        const savedChat: ChatRestore | undefined = context && Object.keys(context).length > 0 ? {
             requestId: context.requestId || uuidv4(),
             chatToken: { ...context.chatToken },
             reconnectId: chatReconnectEnabled ? context.reconnectId || optionalParams.reconnectId : undefined,
-            sessionId: context.sessionId
+            sessionId: context.sessionId,
+            state: "pending"
         } : undefined;
+        // OCSDK rotates the nonce even if a successful HTTP response denies ownership.
+        let validation = savedChat && (this.authSettings || this.authenticatedUserToken)
+            ? this.createTokenClient(undefined, savedChat) : undefined;
         // A saved chat owns its lookup ID. Only a fresh persistent-chat result can replace it.
         let reconnectId = savedChat ? null : this.reconnectId;
         if (!savedChat && chatReconnectEnabled && optionalParams.reconnectId) {
@@ -862,7 +866,8 @@ class OmnichannelChatSDK {
                     requestId: this.requestId as string
                 }
 
-                const reconnectableChatsResponse = await this.withAuthTokenRetry("GetReconnectableChats", (authenticatedUserToken: string | null) => this.OCClient.getReconnectableChats({ ...reconnectableChatsParams, authenticatedUserToken: authenticatedUserToken as string }));
+                const client = validation?.client ?? this.OCClient;
+                const reconnectableChatsResponse = await this.withAuthTokenRetry("GetReconnectableChats", (authenticatedUserToken: string | null) => client.getReconnectableChats({ ...reconnectableChatsParams, authenticatedUserToken: authenticatedUserToken as string }));
 
                 if (reconnectableChatsResponse && reconnectableChatsResponse.reconnectid) {
                     reconnectId = reconnectableChatsResponse.reconnectid;
@@ -879,6 +884,7 @@ class OmnichannelChatSDK {
 
         let validated = false;
         if (savedChat && !reconnectId) {
+            if (validation) validation.client.sessionId = savedChat.sessionId || undefined;
             const telemetryData = {
                 RequestId: savedChat.requestId,
                 ChatId: savedChat.chatToken.chatId as string,
@@ -887,7 +893,7 @@ class OmnichannelChatSDK {
             // Validate conversation
             let conversationDetails: LiveWorkItemDetails;
             try {
-                conversationDetails = await this.fetchConversationDetails({ liveChatContext: savedChat }, true);
+                conversationDetails = await this.fetchConversationDetails({ liveChatContext: savedChat }, true, validation?.client);
             } catch (error) {
                 if (error instanceof ChatSDKError && error.message === ChatSDKErrorName.AuthContactIdNotFoundFailure) {
                     throw error;
@@ -947,14 +953,15 @@ class OmnichannelChatSDK {
                 }
 
                 if (savedChat) {
-                    // A reconnect skips the details lookup. Check ownership without a session key first.
-                    const validationKey = reconnectId ? null : savedChat.sessionId || null;
+                    // A reconnect skips the details lookup and checks ownership without a session key.
+                    validation ??= this.createTokenClient(reconnectId ? undefined : savedChat.sessionId, savedChat);
+                    const { client } = validation;
                     try {
                         await this.withAuthTokenRetry("ValidateAuthChatRecord", (authenticatedUserToken: string | null) =>
-                            this.withRequestSessionKey<void>(validationKey, () => this.OCClient.validateAuthChatRecord(savedChat.requestId, {
-                                authenticatedUserToken,
+                            client.validateAuthChatRecord(savedChat.requestId, {
+                                authenticatedUserToken: authenticatedUserToken ?? undefined,
                                 chatId: savedChat.chatToken.chatId
-                            })));
+                            }));
                     } catch (e) {
                         const telemetryData = {
                             RequestId: savedChat.requestId,
@@ -968,11 +975,11 @@ class OmnichannelChatSDK {
             }
         }
 
-        const restore: ChatRestore | undefined = savedChat && validated ? {
-            ...savedChat,
-            reconnectId: reconnectId || savedChat.reconnectId,
-            state: "pending"
-        } : undefined;
+        const restore = validated ? savedChat : undefined;
+        if (restore) {
+            restore.reconnectId = reconnectId || restore.reconnectId;
+            validation?.commitNonce();
+        }
         // A second start can return the same chat and request IDs with new credentials.
         const replacement: ChatRestore | undefined = !context && this.liveChatVersion === LiveChatVersion.V2 && this.conversation ? {
             requestId: this.requestId, reconnectId: reconnectId || undefined, chatToken: {}, state: "pending"
@@ -1094,9 +1101,7 @@ class OmnichannelChatSDK {
         this.reconnectId = restore.reconnectId || null;
         this.sessionId = restore.sessionId || null;
         this.OCClient.sessionId = this.sessionId;
-        if (restore.renewalNonce && this.ocConfiguration.authCodeNonce === restore.renewalNonce.previous) {
-            this.ocConfiguration.authCodeNonce = restore.renewalNonce.next;
-        }
+        if (restore.stagedNonce) this.ocConfiguration.authCodeNonce = restore.stagedNonce;
         this.endedChatSessionKey = null;
         restore.state = "committed";
     }
@@ -1258,21 +1263,20 @@ class OmnichannelChatSDK {
     // OCSDK writes response headers before the caller can verify ownership, even on a bodyless response.
     private createTokenClient(sessionId: string | undefined, restore?: ChatRestore) {
         const shared: OCSDK = this.OCClient;
-        const pending = restore?.state === "pending" ? restore.renewalNonce : undefined;
-        const previous = pending?.previous ?? this.ocConfiguration.authCodeNonce;
+        const previous = (restore?.state === "pending" && restore.stagedNonce) || this.ocConfiguration.authCodeNonce;
         const configuration = {
             ...this.ocConfiguration,
             ocUserAgent: shared.ocUserAgent,
-            authCodeNonce: pending?.next ?? previous
+            authCodeNonce: previous
         };
         const client = OCSDKProvider.getSDK(this.omnichannelConfig as IOmnichannelConfiguration, configuration, this.ocSdkLogger as OCSDKLogger) as OCSDK;
         client.liveChatVersion = shared.liveChatVersion;
         client.sessionId = sessionId;
         const commitNonce = () => {
-            if (shared !== this.OCClient || this.ocConfiguration.authCodeNonce !== previous) return;
+            if (shared !== this.OCClient || configuration.authCodeNonce === previous) return;
             if (restore?.state === "pending") {
-                restore.renewalNonce = { previous, next: configuration.authCodeNonce };
-            } else {
+                restore.stagedNonce = configuration.authCodeNonce;
+            } else if (this.ocConfiguration.authCodeNonce === previous) {
                 this.ocConfiguration.authCodeNonce = configuration.authCodeNonce;
             }
         };
@@ -1710,7 +1714,7 @@ class OmnichannelChatSDK {
      * @param throwOnLookupFailure Rethrows lookup failures instead of returning empty details, so that callers can
      * tell a failed lookup apart from a conversation that no longer exists.
      */
-    private async fetchConversationDetails(optionalParams: GetConversationDetailsOptionalParams, throwOnLookupFailure: boolean): Promise<LiveWorkItemDetails> {
+    private async fetchConversationDetails(optionalParams: GetConversationDetailsOptionalParams, throwOnLookupFailure: boolean, validationClient?: OCSDK): Promise<LiveWorkItemDetails> {
         const pendingAgentEndCheckAtStart = this.pendingAgentEndCheck;
         const generation = this.chatSessionGeneration;
         let requestId = this.requestId;
@@ -1759,6 +1763,9 @@ class OmnichannelChatSDK {
                     getLWIDetailsOptionalParams.authenticatedUserToken = authenticatedUserToken;
                 }
 
+                if (validationClient) {
+                    return validationClient.getLWIDetails(requestId, getLWIDetailsOptionalParams) as Promise<LiveWorkItemDetailsResponse>;
+                }
                 return this.withRequestSessionKey<LiveWorkItemDetailsResponse>(requestSessionKey, () =>
                     this.OCClient.getLWIDetails(requestId, getLWIDetailsOptionalParams));
             });
@@ -4560,7 +4567,7 @@ class OmnichannelChatSDK {
                     this.reconnectId = null;
                     this.sessionId = replacement.sessionId || null;
                     this.OCClient.sessionId = this.sessionId;
-                    if (replacement.renewalNonce) this.ocConfiguration.authCodeNonce = replacement.renewalNonce.next;
+                    if (replacement.stagedNonce) this.ocConfiguration.authCodeNonce = replacement.stagedNonce;
                 }
                 /**
                  * Calling cleanup to take care of any session cleanup,

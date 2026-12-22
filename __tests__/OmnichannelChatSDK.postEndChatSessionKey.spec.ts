@@ -22,6 +22,7 @@ describe('Chat session key', () => {
     let requests: RecordedRequest[] = [];
     let conversationCount = 0;
     let detailsStatus = 200;
+    let authChatExist: boolean | undefined;
     let tokenBodyless = false;
     let tokenStatus = 200;
     let renewalStatus = 200;
@@ -36,6 +37,7 @@ describe('Chat session key', () => {
         requests = [];
         conversationCount = 0;
         detailsStatus = 200;
+        authChatExist = undefined;
         tokenBodyless = false;
         tokenStatus = 200;
         renewalStatus = 200;
@@ -75,8 +77,16 @@ describe('Chat session key', () => {
                 status = renewalStatus;
                 if (headers.authenticatedusertoken) responseHeaders.authcodenonce = `renewed-${headers['oc-sessionid']}`;
                 data = { ChatId: 'chat-A', Token: headers['oc-sessionid'] === 'session-new' ? nextToken : renewedToken };
+            } else if (config.url.includes('/reconnectablechats/')) {
+                data = { reconnectid: 'reconnect-1' };
+                responseHeaders.authcodenonce = 'reconnect-nonce';
             } else if (config.url.includes('validateauthchatmaprecord')) {
-                status = 403;
+                if (headers.authenticatedusertoken === 'stale-auth') status = 401;
+                else if (authChatExist === undefined) status = 403;
+                else {
+                    data = { authChatExist };
+                    responseHeaders.authcodenonce = 'ownership-B';
+                }
             } else if (isTranscriptCall) {
                 status = transcriptStatus;
                 data = config.url.includes('getchattranscripts') ? '{"Messages":[]}' : {};
@@ -397,7 +407,7 @@ describe('Chat session key', () => {
         chatSDK.authSettings = {};
         chatSDK.authenticatedUserToken = 'auth-A';
         chatSDK.isPersistentChat = persistent;
-        chatSDK.OCClient.getReconnectableChats = jest.fn().mockResolvedValue({ reconnectid: 'reconnect-B' });
+        const originalNonce = chatSDK.OCClient.configuration.authCodeNonce;
         heldValidation = validation;
         const details = validation === 'getliveworkitemdetails';
         detailsStatus = details ? 403 : 200;
@@ -411,6 +421,8 @@ describe('Chat session key', () => {
 
         expect(lastRequestMatching(validation).url).toContain('request-B');
         expect(lastRequestMatching(validation).headers['oc-sessionid']).toBe(persistent ? undefined : 'session-B');
+        if (persistent) expect(lastRequestMatching(validation).headers.authcodenonce).toBe('reconnect-nonce');
+        expect(chatSDK.OCClient.configuration.authCodeNonce).toBe(originalNonce);
         expect(pending).toEqual(active);
         expect(await chatSDK.getCurrentLiveChatContext()).toEqual(active);
         expect(chatSDK.OCClient.sessionId).toBe('session-A');
@@ -636,6 +648,63 @@ describe('Chat session key', () => {
         expect(transcript.headers).toMatchObject({ authorization: 'token-A', 'oc-sessionid': 'session-A' });
     });
 
+    it.each(['rejected ownership', 'failed join', 'joined'])('isolates the saved nonce until commit: %s', async outcome => {
+        const sdk = await createStartedChatSDK({ getAuthToken: async () => 'auth' });
+        sdk.authSettings = {};
+        sdk.authenticatedUserToken = 'auth';
+        sdk.OCClient.configuration.authCodeNonce = 'nonce-A';
+        authChatExist = outcome !== 'rejected ownership';
+        heldValidation = 'validateauthchatmaprecord';
+        let duringJoin;
+        sdk.ACSClient.joinConversation.mockImplementationOnce(async () => {
+            duringJoin = sdk.OCClient.configuration.authCodeNonce;
+            if (outcome === 'failed join') throw new Error('Join failed');
+        });
+        const restore = sdk.startChat({ liveChatContext: { ...contextWithoutKey, sessionId: 'session-B' } });
+        await waitForRequests(heldValidation, 1);
+        await sdk.getLiveChatTranscript();
+        releaseHeldResponses();
+        if (outcome === 'joined') await restore;
+        else await expect(restore).rejects.toMatchObject({
+            message: authChatExist ? 'MessagingClientConversationJoinFailure' : 'AuthenticatedChatConversationRetrievalFailure'
+        });
+        await sdk.getConversationDetails();
+        expect(lastRequestMatching('validateauthchatmaprecord').headers).toMatchObject({
+            'oc-sessionid': 'session-B', authcodenonce: 'validated-session-B'
+        });
+        expect(lastRequestMatching('getchattranscripts').headers).toMatchObject({
+            'oc-sessionid': 'session-A', authcodenonce: 'nonce-A'
+        });
+        expect(duringJoin).toBe(authChatExist ? 'nonce-A' : undefined);
+        expect(lastRequestMatching('getliveworkitemdetails').headers).toMatchObject(outcome === 'joined'
+            ? { 'oc-sessionid': 'session-B', authcodenonce: 'ownership-B' }
+            : { 'oc-sessionid': 'session-A', authcodenonce: 'nonce-A' });
+    });
+
+    it('retries ownership with the candidate nonce even if the active chat rotates its nonce', async () => {
+        const getAuthToken = jest.fn().mockResolvedValue('fresh-auth');
+        const sdk = await createStartedChatSDK({ getAuthToken });
+        sdk.authSettings = {};
+        sdk.authenticatedUserToken = 'stale-auth';
+        authChatExist = true;
+        heldValidation = 'getliveworkitemdetails';
+        const activeLookup = sdk.getConversationDetails();
+        await waitForRequests(heldValidation, 1);
+        heldValidation = '';
+        getAuthToken.mockImplementationOnce(async () => {
+            releaseHeldResponses();
+            await activeLookup;
+            return 'fresh-auth';
+        });
+        await sdk.startChat({ liveChatContext: { ...contextWithoutKey, sessionId: 'session-B' } });
+        expect(requestsMatching('validateauthchatmaprecord').map(({ headers }) =>
+            [headers.authenticatedusertoken, headers['oc-sessionid'], headers.authcodenonce])).toEqual([
+            ['stale-auth', 'session-B', 'validated-session-B'],
+            ['fresh-auth', 'session-B', 'validated-session-B']
+        ]);
+        expect(sdk.OCClient.configuration.authCodeNonce).toBe('ownership-B');
+    });
+
     it.each([true, false])('keeps a validated nonce when the old renewal finishes (during join: %s)', async duringJoin => {
         const sdk = await createStartedChatSDK({ getAuthToken: async () => 'auth' });
         sdk.authenticatedUserToken = 'auth';
@@ -662,6 +731,7 @@ describe('Chat session key', () => {
     it.each([true, false])('publishes a signaling nonce only on commit (failed join: %s)', async fail => {
         const sdk = await createStartedChatSDK({ getAuthToken: async () => 'auth' });
         sdk.authenticatedUserToken = 'auth';
+        sdk.OCClient.configuration.authCodeNonce = 'nonce-A';
         sdk.liveChatConfig = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: 'true' } };
         let duringJoin;
         sdk.ACSClient.joinConversation.mockImplementationOnce(async () => {
@@ -672,9 +742,10 @@ describe('Chat session key', () => {
         const restore = sdk.startChat({ liveChatContext: { ...contextWithoutSessionId(sdk), sessionId: 'session-new' } });
         if (fail) await expect(restore).rejects.toMatchObject({ message: 'MessagingClientConversationJoinFailure' });
         else await restore;
-        expect(duringJoin).toBe('validated-session-new');
+        expect(lastRequestMatching('renewchattoken').headers.authcodenonce).toBe('validated-session-new');
+        expect(duringJoin).toBe('nonce-A');
         await sdk.getConversationDetails();
-        expect(lastRequestMatching('getliveworkitemdetails').headers.authcodenonce).toBe(fail ? 'validated-session-new' : 'renewed-session-new');
+        expect(lastRequestMatching('getliveworkitemdetails').headers.authcodenonce).toBe(fail ? 'nonce-A' : 'renewed-session-new');
     });
 
     it.each([true, false])('ignores a late renewal from the previous instance of the same saved chat (end first: %s)', async (endFirst) => {
@@ -827,8 +898,7 @@ describe('Chat session key', () => {
             chatSDK.ACSClient.initialize = jest.fn();
             chatSDK.ACSClient.joinConversation = jest.fn();
             chatSDK.AMSClient.initialize = jest.fn();
-            chatSDK.OCClient.getReconnectableChats = jest.fn().mockResolvedValue({ reconnectid: 'reconnect-1' });
-            chatSDK.OCClient.validateAuthChatRecord = jest.fn().mockResolvedValue({});
+            authChatExist = true;
 
             await chatSDK.startChat({ liveChatContext: storedContext });
             return chatSDK;
@@ -1111,7 +1181,6 @@ describe('Chat session key', () => {
             chatSDK.ACSClient.initialize = jest.fn();
             chatSDK.ACSClient.joinConversation = jest.fn();
             chatSDK.AMSClient.initialize = jest.fn();
-            chatSDK.OCClient.getReconnectableChats = jest.fn().mockResolvedValue({ reconnectid: 'reconnect-1' });
 
             await expect(chatSDK.startChat({ liveChatContext: storedContext })).rejects.toMatchObject({
                 message: 'AuthenticatedChatConversationRetrievalFailure'

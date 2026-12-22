@@ -5,6 +5,7 @@ const OmnichannelChatSDK = require('../src/OmnichannelChatSDK').default;
 import { AWTLogManager } from "../src/external/aria/webjs/AriaSDK";
 import { ChatSDKError, ChatSDKErrorName } from "../src/core/ChatSDKError";
 import TelemetryEvent from "../src/telemetry/TelemetryEvent";
+import OCSDK from "@microsoft/ocsdk/lib/SDK";
 
 describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
     AWTLogManager.initialize = jest.fn();
@@ -1110,7 +1111,7 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
         ])('should distinguish restored-context lookup failures from missing conversations (%j)', async (error, expectedError) => {
             const chatSDK = await createChatSDK();
             mockStartChatDependencies(chatSDK);
-            jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockRejectedValue(error);
+            jest.spyOn(OCSDK.prototype, 'getLWIDetails').mockRejectedValueOnce(error);
 
             await expect(chatSDK.startChat({
                 liveChatContext: { requestId: 'request-id', chatToken: { chatId: 'chat-id' } }
