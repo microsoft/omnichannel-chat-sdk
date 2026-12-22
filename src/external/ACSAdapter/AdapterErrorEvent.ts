@@ -12,6 +12,7 @@ export interface AdapterErrorEvent {
 
 export interface AcsChatDetails {
 	UserId?: string;
+	RequesterUserId?: string;
 	ThreadId?: string;
 	MessageId?: string;
 }

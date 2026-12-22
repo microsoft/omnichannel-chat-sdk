@@ -3,9 +3,27 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import AMSFileManager from '../../../src/external/ACSAdapter/AMSFileManager';
+import AttachmentOperations from '../../../src/utils/AttachmentOperations';
+import { ACSAdapterLogger } from '../../../src/utils/loggers';
 
 describe('AMSFileManager', () => {
     (global as any).File = (_: any, __: any, ___: any) => {};
+
+    it('records a retired download failure without consuming an active download scenario', async () => {
+        const logger = new ACSAdapterLogger({ orgUrl: 'https://org.test', orgId: 'org', widgetId: 'widget' });
+        const telemetry: any = { info: jest.fn(), error: jest.fn() };
+        logger.useTelemetry(telemetry);
+        const operations = new AttachmentOperations();
+        const manager = new AMSFileManager(null, logger, {}, undefined, operations);
+        operations.retire(null);
+        logger.startScenario('AMSDownload');
+        await expect(manager.downloadFiles([])).resolves.toEqual([]);
+        logger.completeScenario('AMSDownload');
+        expect(telemetry.error.mock.calls[0][0].Event).toBe('AMSDownloadFailed');
+        expect(telemetry.info.mock.calls.map(([event]: any[]) => event.Event)).toEqual([
+            'AMSDownloadStarted', 'AMSDownloadStarted', 'AMSDownloadCompleted'
+        ]);
+    });
 
     it('AMSFileManager constructor should take AMSClient as parameter', () => {
         const amsClient: any = {};

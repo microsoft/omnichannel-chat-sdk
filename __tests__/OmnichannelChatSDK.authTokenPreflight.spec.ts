@@ -50,6 +50,12 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
         return chatSDK;
     };
 
+    const captureRefreshTelemetry = (chatSDK: InstanceType<typeof OmnichannelChatSDK>) => {
+        const telemetry = { info: jest.fn(), error: jest.fn() };
+        chatSDK.scenarioMarker.useTelemetry(telemetry);
+        return telemetry;
+    };
+
     it('should not call getAuthToken when the host disables the preflight', async () => {
         const expiredToken = createJwt(-600);
         const getAuthToken = jest.fn().mockResolvedValue(createJwt(3600));
@@ -112,17 +118,46 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
         expect(chatSDK["authenticatedUserToken"]).toBe(freshToken);
     });
 
+    it.each([true, false])('records both overlapping refresh outcomes across chat end (late success: %s)', async lateSuccess => {
+        let finish!: (token: string) => void;
+        const freshToken = createJwt(3600);
+        const getAuthToken = jest.fn()
+            .mockImplementationOnce(() => new Promise<string>(resolve => { finish = resolve; }))
+            .mockResolvedValueOnce(freshToken);
+        const chatSDK = await createChatSDK({ getAuthToken });
+        const { info, error } = captureRefreshTelemetry(chatSDK);
+        const originalId = chatSDK.requestId;
+        const pending = chatSDK.ensureFreshAuthToken("First", true);
+        await chatSDK.endChat({ isSessionEnded: true });
+        const currentId = chatSDK.requestId;
+        await chatSDK.ensureFreshAuthToken("Second", true);
+        finish(lateSuccess ? createJwt(7200) : "");
+        await pending;
+
+        expect(currentId).not.toBe(originalId);
+        expect(chatSDK.authenticatedUserToken).toBe(freshToken);
+        expect(getAuthToken).toHaveBeenCalledTimes(2);
+        const events = [...info.mock.calls, ...error.mock.calls]
+            .map(([data]) => data).filter(data => data.Event.startsWith("EnsureFreshAuthToken"));
+        expect(events).toEqual([
+            expect.objectContaining({ Event: "EnsureFreshAuthTokenStarted", RequestId: originalId }),
+            expect.objectContaining({ Event: "EnsureFreshAuthTokenStarted", RequestId: currentId }),
+            expect.objectContaining({ Event: "EnsureFreshAuthTokenCompleted", RequestId: currentId }),
+            expect.objectContaining({ Event: lateSuccess ? "EnsureFreshAuthTokenCompleted" : "EnsureFreshAuthTokenFailed", RequestId: originalId })
+        ]);
+    });
+
     it('should keep the current token when getAuthToken times out', async () => {
         const token = createJwt(30);
         let resolveLateToken: (token: string) => void = () => undefined;
         const getAuthToken = jest.fn().mockReturnValue(new Promise<string>((resolve) => { resolveLateToken = resolve; }));
         const chatSDK = await createChatSDK({ getAuthToken, token, authTokenPreflight: { refreshTimeoutInMs: 10 } });
-        const failScenario = jest.spyOn(chatSDK.scenarioMarker, 'failScenario');
+        const { error } = captureRefreshTelemetry(chatSDK);
 
         await chatSDK["ensureFreshAuthToken"]("Test");
 
         expect(chatSDK["authenticatedUserToken"]).toBe(token);
-        expect(failScenario).toHaveBeenCalledWith(TelemetryEvent.EnsureFreshAuthToken, expect.objectContaining({ ExceptionDetails: "Timeout" }));
+        expect(error).toHaveBeenCalledWith(expect.objectContaining({ Event: "EnsureFreshAuthTokenFailed", ExceptionDetails: "Timeout" }), expect.anything());
         expect(chatSDK["authTokenRefreshPromise"]).toBeNull();
 
         // A result that arrives after the timeout must not replace a newer token
@@ -139,28 +174,29 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
         const getAuthToken = jest.fn().mockResolvedValue(createJwt(-10));
         const chatSDK = await createChatSDK({ getAuthToken, token });
 
-        const failScenario = jest.spyOn(chatSDK.scenarioMarker, 'failScenario');
+        const { error } = captureRefreshTelemetry(chatSDK);
 
         await chatSDK["ensureFreshAuthToken"]("Test");
 
         expect(chatSDK["authenticatedUserToken"]).toBe(token);
-        expect(failScenario).toHaveBeenCalledWith(TelemetryEvent.EnsureFreshAuthToken, expect.objectContaining({
+        expect(error).toHaveBeenCalledWith(expect.objectContaining({
+            Event: "EnsureFreshAuthTokenFailed",
             TokenChanged: "true",
             ReturnedTokenExpired: "true",
             ReturnedTokenSecondsToExpiryBucket: "expired",
             ExceptionDetails: "ExpiredAuthToken"
-        }));
+        }), expect.anything());
     });
 
     it('should report a fixed reason instead of the provider error message', async () => {
         const token = createJwt(30);
         const getAuthToken = jest.fn().mockRejectedValue(new Error('user@contoso.com secret-detail'));
         const chatSDK = await createChatSDK({ getAuthToken, token });
-        const failScenario = jest.spyOn(chatSDK.scenarioMarker, 'failScenario');
+        const { error } = captureRefreshTelemetry(chatSDK);
 
         await chatSDK["ensureFreshAuthToken"]("Test");
 
-        const data = failScenario.mock.calls[0][1] as Record<string, string>;
+        const data = error.mock.calls[0][0];
         expect(data.ExceptionDetails).toBe("ProviderError");
         expect(JSON.stringify(data)).not.toContain('secret-detail');
     });
@@ -169,23 +205,23 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
         const token = createJwt(30);
         const getAuthToken = jest.fn().mockResolvedValue(undefined);
         const chatSDK = await createChatSDK({ getAuthToken, token });
-        const failScenario = jest.spyOn(chatSDK.scenarioMarker, 'failScenario');
+        const { error } = captureRefreshTelemetry(chatSDK);
 
         await chatSDK["ensureFreshAuthToken"]("Test");
 
         expect(chatSDK["authenticatedUserToken"]).toBe(token);
-        expect(failScenario).toHaveBeenCalledWith(TelemetryEvent.EnsureFreshAuthToken, expect.objectContaining({ ExceptionDetails: "UndefinedAuthToken" }));
+        expect(error).toHaveBeenCalledWith(expect.objectContaining({ Event: "EnsureFreshAuthTokenFailed", ExceptionDetails: "UndefinedAuthToken" }), expect.anything());
     });
 
     it('should report when getAuthToken returns the same expired token without logging it', async () => {
         const token = createJwt(-10);
         const getAuthToken = jest.fn().mockResolvedValue(token);
         const chatSDK = await createChatSDK({ getAuthToken, token });
-        const failScenario = jest.spyOn(chatSDK.scenarioMarker, 'failScenario');
+        const { error } = captureRefreshTelemetry(chatSDK);
 
         await chatSDK["ensureFreshAuthToken"]("Test");
 
-        const data = failScenario.mock.calls[0][1] as Record<string, string>;
+        const data = error.mock.calls[0][0];
         expect(data).toEqual(expect.objectContaining({ TokenChanged: "false", ReturnedTokenExpired: "true" }));
         expect(JSON.stringify(data)).not.toContain(token);
     });
@@ -193,15 +229,16 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
     it('should report a changed, valid token on success', async () => {
         const getAuthToken = jest.fn().mockResolvedValue(createJwt(3600));
         const chatSDK = await createChatSDK({ getAuthToken });
-        const completeScenario = jest.spyOn(chatSDK.scenarioMarker, 'completeScenario');
+        const { info } = captureRefreshTelemetry(chatSDK);
 
         await chatSDK["ensureFreshAuthToken"]("Test");
 
-        expect(completeScenario).toHaveBeenCalledWith(TelemetryEvent.EnsureFreshAuthToken, expect.objectContaining({
+        expect(info).toHaveBeenCalledWith(expect.objectContaining({
+            Event: "EnsureFreshAuthTokenCompleted",
             TokenChanged: "true",
             ReturnedTokenExpired: "false",
             ReturnedTokenSecondsToExpiryBucket: ">300s"
-        }));
+        }), expect.anything());
     });
 
     it('should retry once with a new token after HTTP 401', async () => {
@@ -231,8 +268,9 @@ describe('Omnichannel Chat SDK, authenticated user token preflight', () => {
             observed.push(`refresh:${chatSDK.OCClient.sessionId}`);
             return createJwt(3600 * getAuthToken.mock.calls.length);
         });
-        const getDetails = jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockImplementation(async () => {
-            observed.push(`dispatch:${chatSDK.OCClient.sessionId}`);
+        const getDetails = jest.spyOn(chatSDK.OCClient, 'getLWIDetails').mockImplementation(async function (this: OCSDK) {
+            observed.push(`dispatch:${this.sessionId}`);
+            expect(chatSDK.OCClient.sessionId).toBe('active-key');
             await Promise.resolve();
             observed.push(`wait:${chatSDK.OCClient.sessionId}`);
             if (getDetails.mock.calls.length === 1) {

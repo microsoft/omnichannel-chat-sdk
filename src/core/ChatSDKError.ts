@@ -58,7 +58,7 @@ export enum ChatSDKErrorName {
     UndefinedAuthToken = "UndefinedAuthToken",
     /** endChat() received HTTP 401 and the host enabled session retention for a retry after sign-in */
     AuthenticationExpired = "AuthenticationExpired",
-    /** The service rejected an authenticated request with HTTP 401 or 403; this does not retain an endChat() session */
+    /** The service returned 401/403, or a sign-in change cancelled a transcript email before dispatch. */
     AuthenticationFailure = "AuthenticationFailure",
     /** Closing the session failed for a reason that may clear on retry; the session was kept so endChat() can be retried */
     ConversationClosureRetryable = "ConversationClosureRetryable",
@@ -96,8 +96,8 @@ export class ChatSDKError {
     public message: ChatSDKErrorName;
     public httpResponseStatusCode: number | undefined;
     public exceptionDetails: ChatSDKExceptionDetails | undefined;
-    public code: string | undefined;
-    public retryAfterMs: number | undefined;
+    public code?: string;
+    public retryAfterMs?: number;
 
     constructor(message: ChatSDKErrorName, httpResponseStatusCode?: number, exceptionDetails?: ChatSDKExceptionDetails,
         diagnostics?: ChatSDKErrorDiagnostics) {

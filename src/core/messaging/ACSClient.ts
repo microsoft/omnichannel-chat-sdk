@@ -1,4 +1,5 @@
 import { AzureCommunicationTokenCredential, CommunicationUserIdentifier } from "@azure/communication-common";
+import type { CommunicationTokenCredential } from "@azure/communication-common";
 import { ChatClient, ChatMessage, ChatParticipant, ChatThreadClient } from "@azure/communication-chat";
 import { ChatMessageEditedEvent, ChatMessageReceivedEvent, ParticipantsRemovedEvent, StreamingChatMessageChunkReceivedEvent, StreamingChatMessageStartEvent, TypingIndicatorReceivedEvent } from '@azure/communication-signaling';
 import { ChatTokenUnauthorizedRecoveryCredential, createChatTokenUnauthorizedRecoveryPolicy } from "../../utils/chatTokenUnauthorizedRecovery";
@@ -6,6 +7,7 @@ import { MessagePrinterFactory, PrinterType } from "../../utils/printers/Message
 
 import ACSChatMessageType from "./ACSChatMessageType";
 import ACSClientConfig from "./ACSClientConfig";
+import type { UploadOwner } from "./ACSClientConfig";
 import { ACSClientLogger } from "../../utils/loggers";
 import ACSGetMessagesOptionalParams from "./ACSClientGetMessagesOptionParams";
 import ACSParticipantDisplayName from "./ACSParticipantDisplayName";
@@ -14,6 +16,7 @@ import ACSSessionInfo from "./ACSSessionInfo";
 import ChatSDKMessage from "./ChatSDKMessage";
 import DeliveryMode from "@microsoft/omnichannel-ic3core/lib/model/DeliveryMode";
 import LiveChatVersion from "../LiveChatVersion";
+import LogLevel from "../../telemetry/LogLevel";
 import { MessageSource } from "../../telemetry/MessageSource";
 import OmnichannelMessage from "./OmnichannelMessage";
 import OmnichannelStreamingMessage from "./OmnichannelStreamingMessage";
@@ -54,9 +57,23 @@ export interface ParticipantMapping {
 function* nextDelay() {
     yield* [1000, 1000, 2000, 3000, 5000, 8000, 10000];
 }
+
+async function releaseResources(credential: CommunicationTokenCredential | null, client: ChatClient | null, logger: ACSClientLogger | null): Promise<void> {
+    try {
+        credential?.dispose();
+    } catch {
+        logger?.logClientSdkTelemetryEvent(LogLevel.ERROR, { Event: "DisposeTokenCredentialFailed" });
+    }
+    try {
+        await client?.stopRealtimeNotifications();
+    } catch {
+        logger?.logClientSdkTelemetryEvent(LogLevel.ERROR, { Event: "StopRealtimeNotificationsFailed" });
+    }
+}
+
 export class ACSConversation {
     private logger: ACSClientLogger | null = null;
-    private tokenCredential: AzureCommunicationTokenCredential;
+    private tokenCredential: CommunicationTokenCredential;
     private chatClient: ChatClient;
     private chatThreadClient?: ChatThreadClient;
     private sessionInfo?: ACSSessionInfo;
@@ -64,12 +81,13 @@ export class ACSConversation {
     private eventListeners: EventListenersMapping;
     private keepPolling = false;
     private disconnected = false;
+    private pendingUploads = 0;
     private pollingTimer: NodeJS.Timeout | number | null = null;
     private streamSequenceCounters: Map<string, number> = new Map();
     private finalizedMessageIds: Set<string> = new Set();
     private streamingMessageCallback: ((message: OmnichannelStreamingMessage) => void) | null = null;
 
-    constructor(tokenCredential: AzureCommunicationTokenCredential, chatClient: ChatClient, logger: ACSClientLogger | null = null, private resetFailedRealtimeStart = false) {
+    constructor(tokenCredential: CommunicationTokenCredential, chatClient: ChatClient, logger: ACSClientLogger | null = null, private resetFailedRealtimeStart = false, private config?: ACSClientConfig) {
         this.logger = logger;
         this.tokenCredential = tokenCredential;
         this.chatClient = chatClient;
@@ -630,7 +648,7 @@ export class ACSConversation {
         }
     }
 
-    public async sendMessage(message: ChatSDKMessage): Promise<OmnichannelMessage> {
+    public async sendMessage(message: ChatSDKMessage, thread = this.chatThreadClient): Promise<OmnichannelMessage> {
         this.logger?.startScenario(ACSClientEvent.SendMessage);
 
         if (!message.metadata) {
@@ -651,7 +669,7 @@ export class ACSConversation {
         }
 
         try {
-            const response = await this.chatThreadClient?.sendMessage(sendMessageRequest, sendMessageOptions);
+            const response = await thread?.sendMessage(sendMessageRequest, sendMessageOptions);
             this.logger?.completeScenario(ACSClientEvent.SendMessage);
 
             if (response?.id) {
@@ -743,9 +761,48 @@ export class ACSConversation {
         return undefined;
     }
 
+    public async withUploadCredential<T>(upload: (owner?: UploadOwner, thread?: ChatThreadClient) => Promise<T>): Promise<T> {
+        if (this.disconnected) throw new Error("Chat credential disposed");
+        this.pendingUploads++;
+        let frozen: AzureCommunicationTokenCredential | undefined;
+        try {
+            const owner = this.config?.captureUpload?.();
+            const recovery = this.config?.unauthorizedRecovery;
+            if (!owner || !this.config || !this.sessionInfo || (!this.config.tokenRefresher && !owner.hasExplicitSignIn)) return await upload(owner);
+
+            // Give each upload its own bearer cache. A later sign-in must not replace the
+            // credential between AMS acceptance and the final ACS request (including retries).
+            const credential: CommunicationTokenCredential = {
+                getToken: async options => {
+                    if (recovery && owner.sameSignIn()) {
+                        const token = await this.tokenCredential.getToken(options);
+                        if (owner.sameSignIn()) return token;
+                    }
+                    frozen ??= new AzureCommunicationTokenCredential(owner.token().token);
+                    return frozen.getToken(options);
+                },
+                dispose: () => frozen?.dispose()
+            };
+            const options = recovery && this.tokenCredential instanceof ChatTokenUnauthorizedRecoveryCredential
+                ? { additionalPolicies: [createChatTokenUnauthorizedRecoveryPolicy(recovery, this.tokenCredential, owner.sameSignIn)] } : undefined;
+            const thread = new ChatThreadClient(this.config.environmentUrl, this.sessionInfo.threadId, credential, options);
+            return await upload(owner, thread);
+        } finally {
+            if (frozen) void releaseResources(frozen, null, this.logger);
+            this.pendingUploads--;
+            if (this.disconnected && !this.pendingUploads) {
+                void releaseResources(this.tokenCredential, null, this.logger);
+            }
+        }
+    }
+
     public async disconnect(): Promise<void> {
+        if (this.disconnected) return;
         this.logger?.startScenario(ACSClientEvent.Disconnect);
         this.disconnected = true;
+        // Stop signaling now. An accepted upload still needs its original credential for the final ACS message.
+        if (this.tokenCredential instanceof ChatTokenUnauthorizedRecoveryCredential) this.tokenCredential.stopRecovery();
+        void releaseResources(this.pendingUploads ? null : this.tokenCredential, this.chatClient, this.logger);
 
         try {
             for (const [event, listeners] of Object.entries(this.eventListeners)) {
@@ -817,8 +874,9 @@ export class ACSConversation {
 }
 
 class ACSClient {
+    private config?: ACSClientConfig;
     private logger: ACSClientLogger | null = null;
-    private tokenCredential: AzureCommunicationTokenCredential | null = null;
+    private tokenCredential: CommunicationTokenCredential | null = null;
     private chatClient: ChatClient | null = null;
     private resetFailedRealtimeStart = false;
 
@@ -827,14 +885,23 @@ class ACSClient {
     }
 
     public async initialize(acsClientConfig: ACSClientConfig): Promise<void> {
+        this.config = acsClientConfig;
         this.logger?.startScenario(ACSClientEvent.InitializeACSClient);
 
+        const recovery = acsClientConfig.unauthorizedRecovery;
+        let credential: ChatTokenUnauthorizedRecoveryCredential | undefined;
         const tokenRefresher = async () => {
             if (acsClientConfig.tokenRefresher) {
+                const signIn = recovery?.signIn;
                 try {
                     const token = await acsClientConfig.tokenRefresher();
+                    // A retired conversation can still have accepted uploads. Never republish a prior sign-in's fallback.
+                    if (recovery?.getCurrentToken && (credential?.isRecoveryStopped || signIn !== recovery.signIn)) {
+                        const current = recovery.getCurrentToken();
+                        if (credential?.isRecoveryStopped || token !== current) return current;
+                    }
                     if (token) {
-                        acsClientConfig.unauthorizedRecovery?.observeToken(token);
+                        recovery?.observeToken(token);
                         return token;
                     }
                 } catch {
@@ -866,9 +933,10 @@ class ACSClient {
         }
 
         try {
-            const recovery = acsClientConfig.unauthorizedRecovery;
             this.resetFailedRealtimeStart = !!recovery;
-            const additionalPolicies = recovery ? [createChatTokenUnauthorizedRecoveryPolicy(recovery)] : undefined;
+            credential = recovery ? new ChatTokenUnauthorizedRecoveryCredential(this.tokenCredential, recovery) : undefined;
+            if (credential) this.tokenCredential = credential;
+            const additionalPolicies = recovery ? [createChatTokenUnauthorizedRecoveryPolicy(recovery, credential)] : undefined;
             const recoveryOptions = recovery ? {
                 additionalPolicies,
                 // Internal option in @azure/communication-chat 1.6.0-beta.7, not public ChatClientOptions.
@@ -878,9 +946,10 @@ class ACSClient {
                 }
             } : undefined;
             this.chatClient = recovery
-                ? new ChatClient(acsClientConfig.environmentUrl, new ChatTokenUnauthorizedRecoveryCredential(this.tokenCredential, recovery), recoveryOptions)
+                ? new ChatClient(acsClientConfig.environmentUrl, this.tokenCredential, recoveryOptions)
                 : new ChatClient(acsClientConfig.environmentUrl, this.tokenCredential);
         } catch (error) {
+            void releaseResources(this.tokenCredential, null, this.logger);
             const exceptionDetails = {
                 response: 'CreateChatClientFailure',
                 errorObject: `${error}`
@@ -897,13 +966,19 @@ class ACSClient {
     }
 
     public async joinConversation(sessionInfo: ACSSessionInfo): Promise<ACSConversation> {
-        const conversation = new ACSConversation(this.tokenCredential as AzureCommunicationTokenCredential, this.chatClient as ChatClient, this.logger, this.resetFailedRealtimeStart);
+        const conversation = new ACSConversation(this.tokenCredential as CommunicationTokenCredential, this.chatClient as ChatClient, this.logger, this.resetFailedRealtimeStart, this.config);
         await conversation.initialize(sessionInfo);
         return conversation;
     }
 
     public getChatClient(): ChatClient | null {
         return this.chatClient;
+    }
+
+    /** Release the resources of an unsuccessful join that the SDK will not retry. */
+    public discardFailedJoin(): void {
+        // Recovery already stops notifications when signaling fails to start.
+        void releaseResources(this.tokenCredential, this.resetFailedRealtimeStart ? null : this.chatClient, this.logger);
     }
 }
 

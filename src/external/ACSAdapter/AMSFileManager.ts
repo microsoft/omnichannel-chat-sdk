@@ -90,13 +90,13 @@ class AMSFileManager {
         return this.amsClient;
     }
 
-    public async uploadFiles(files: IFileUploadRequest[]): Promise<IUploadedFile[]> {
-        return Promise.all(files.map(file => this.operations.run(() => this.uploadFileToAMS(file)))) as Promise<IUploadedFile[]>;
+    public async uploadFiles(files: IFileUploadRequest[], token?: () => OmnichannelChatToken): Promise<IUploadedFile[]> {
+        return Promise.all(files.map(file => this.operations.run(() => this.uploadFileToAMS(file, token)))) as Promise<IUploadedFile[]>;
     }
 
     public async downloadFiles(files: IUploadedFile[]): Promise<File[]> {
         if (this.operations.isRetired) {
-            this.logger?.failScenario(AMSFileManagerEvent.AMSDownload, { ExceptionDetails: ChatSDKErrorName.AttachmentClientNotLoaded });
+            this.logger?.recordRejectedOperation(AMSFileManagerEvent.AMSDownload, ChatSDKErrorName.AttachmentClientNotLoaded);
             return [];
         }
         return Promise.all(files.map(file => this.operations.run(() => this.downloadFileFromAMS(file)))) as Promise<File[]>;
@@ -251,7 +251,7 @@ class AMSFileManager {
         return null;
     }
 
-    private async uploadFileToAMS(fileToUpload: IFileUploadRequest): Promise<IUploadedFile | undefined> {
+    private async uploadFileToAMS(fileToUpload: IFileUploadRequest, token?: () => OmnichannelChatToken): Promise<IUploadedFile | undefined> {
         this.logger?.startScenario(AMSFileManagerEvent.AMSUpload);
 
         if (fileToUpload.contentUrl && fileToUpload.name) {
@@ -278,7 +278,8 @@ class AMSFileManager {
 
             let response: any;  // eslint-disable-line @typescript-eslint/no-explicit-any
             try {
-                response = await client.createObject((client as any).chatToken.chatId, file, this.omnichannelChatToken, this.supportedImagesMimeTypes);  // eslint-disable-line @typescript-eslint/no-explicit-any
+                const credential = token?.() ?? this.omnichannelChatToken;
+                response = await client.createObject(credential?.chatId ?? (client as any).chatToken.chatId, file, credential, this.supportedImagesMimeTypes);  // eslint-disable-line @typescript-eslint/no-explicit-any
             } catch (error) {
                 const exceptionDetails = {
                     response: 'AMSCreateObjectFailure',
@@ -293,7 +294,7 @@ class AMSFileManager {
             }
 
             try {
-                await client.uploadDocument(response.id, file, this.omnichannelChatToken, this.supportedImagesMimeTypes);
+                await client.uploadDocument(response.id, file, token?.() ?? this.omnichannelChatToken, this.supportedImagesMimeTypes);
             } catch (error) {
                 const exceptionDetails = {
                     response: 'AMSUploadDocumentFailure',

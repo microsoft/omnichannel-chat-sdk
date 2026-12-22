@@ -37,6 +37,11 @@ export interface ChatTokenUnauthorizedRecoveryParams {
 }
 
 export interface ChatTokenUnauthorizedRecovery {
+    readonly signIn?: number;
+    /** Last token for this conversation, even after recovery stops. */
+    getCurrentToken?: () => string;
+    /** An explicit sign-in starts a new recovery lifetime on the same ACS client. */
+    resetForSignIn?: (token: string) => void;
     /** Returns the latest usable backend-issued token, falling back to the given token when none is usable. */
     selectToken: (token: string) => string;
     /** Records a backend refresher result, such as a proactive renewal, not a cached credential read. */
@@ -56,11 +61,27 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
     const now = params.now ?? (() => Date.now());
 
     let latestToken = params.initialToken;
+    let signIn = 0;
     let lastRenewalTime: number | null = null;
     let activeRenewal: Promise<string | undefined> | null = null;
+    let pendingSource: UnauthorizedRecoverySource | undefined;
     let rejectedRenewals = 0;
     // Renewed token whose first ACS response has not been reported yet
     let unverifiedRenewal: { token: string; source: UnauthorizedRecoverySource } | null = null;
+
+    const resetForSignIn = (token: string) => {
+        if (pendingSource !== undefined) {
+            const source = pendingSource;
+            safeInvoke(() => params.onFailure?.(source, UnauthorizedRecoveryFailureReason.NoNewToken));
+            pendingSource = undefined;
+        }
+        signIn++;
+        latestToken = token;
+        lastRenewalTime = null;
+        activeRenewal = null;
+        rejectedRenewals = 0;
+        unverifiedRenewal = null;
+    };
 
     const safeInvoke = (callback: () => void) => {
         try {
@@ -93,7 +114,9 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
     };
 
     const renew = async (failedToken: string | undefined, source: UnauthorizedRecoverySource): Promise<string | undefined> => {
+        const owner = signIn;
         lastRenewalTime = now();
+        pendingSource = source;
         safeInvoke(() => params.onStart?.(source));
 
         let token: string | undefined;
@@ -103,7 +126,9 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
             token = undefined;
         }
 
+        if (owner !== signIn) return undefined;
         if (!token || token === failedToken || !isChatTokenUsable(token, now())) {
+            pendingSource = undefined;
             safeInvoke(() => params.onFailure?.(source, UnauthorizedRecoveryFailureReason.NoNewToken));
             return undefined;
         }
@@ -121,6 +146,7 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
 
             const { source } = unverifiedRenewal;
             unverifiedRenewal = null;
+            pendingSource = undefined;
             if (accepted) {
                 rejectedRenewals = 0;
                 safeInvoke(() => params.onSuccess?.(source, false));
@@ -149,11 +175,12 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
                 return undefined;
             }
 
+            const owner = signIn;
             activeRenewal = (async () => {
                 try {
                     return await renew(failedToken, source);
                 } finally {
-                    activeRenewal = null;
+                    if (owner === signIn) activeRenewal = null;
                 }
             })();
 
@@ -163,7 +190,7 @@ export const createChatTokenUnauthorizedRecovery = (params: ChatTokenUnauthorize
         }
     };
 
-    return { selectToken, observeToken, recover, reportTokenResult };
+    return { get signIn() { return signIn; }, getCurrentToken: () => latestToken, selectToken, observeToken, recover, reportTokenResult, resetForSignIn };
 };
 
 type ChatAdditionalPolicy = NonNullable<ChatClientOptions["additionalPolicies"]>[number];
@@ -190,10 +217,14 @@ const isReplayableBody = (request: ChatPipelineRequest): boolean => {
  * Pipeline policy for ACS chat requests. Runs after the authentication policy on every attempt, sends the latest
  * usable backend-issued token, and resends a request that failed with 401 once with a different usable token.
  */
-export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUnauthorizedRecovery): ChatAdditionalPolicy => {
+export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUnauthorizedRecovery, credential?: ChatTokenUnauthorizedRecoveryCredential, sameSignIn?: () => boolean): ChatAdditionalPolicy => {
     const policy: ChatPipelinePolicy = {
         name: chatTokenUnauthorizedRecoveryPolicyName,
         sendRequest: async (request, next) => {
+            if (credential?.isDisposed) throw new Error("Chat credential disposed");
+            if (sameSignIn && !sameSignIn()) return next(request);
+            const signIn = recovery.signIn;
+            const stopped = () => credential?.isRecoveryStopped || signIn !== recovery.signIn;
             let sentToken = getBearerToken(request);
             if (sentToken) {
                 const selectedToken = recovery.selectToken(sentToken);
@@ -204,6 +235,7 @@ export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUna
             }
 
             const response = await next(request);
+            if (stopped()) return response;
             if (sentToken) {
                 recovery.reportTokenResult(sentToken, response.status !== 401);
             }
@@ -213,13 +245,13 @@ export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUna
             }
 
             const token = await recovery.recover(sentToken, UnauthorizedRecoverySource.ChatRequest);
-            if (!token || token === sentToken) {
+            if (stopped() || !token || token === sentToken) {
                 return response;
             }
 
             request.headers.set(authorizationHeaderName, `${bearerPrefix}${token}`);
             const retryResponse = await next(request);
-            recovery.reportTokenResult(token, retryResponse.status !== 401);
+            if (!stopped()) recovery.reportTokenResult(token, retryResponse.status !== 401);
             return retryResponse;
         }
     };
@@ -236,6 +268,7 @@ export class ChatTokenUnauthorizedRecoveryCredential implements CommunicationTok
     private credential: CommunicationTokenCredential;
     private recovery: ChatTokenUnauthorizedRecovery;
     private disposed = false;
+    private recoveryStopped = false;
 
     public constructor(credential: CommunicationTokenCredential, recovery: ChatTokenUnauthorizedRecovery) {
         this.credential = credential;
@@ -250,24 +283,38 @@ export class ChatTokenUnauthorizedRecoveryCredential implements CommunicationTok
             // The Azure credential rejects an expired fallback before an HTTP request can return 401.
             if (!(error instanceof Error)
                 || error.message !== "The token returned from the tokenRefresher is expired."
-                || this.disposed
+                || this.isRecoveryStopped
                 || options?.abortSignal?.aborted) {
                 throw error;
             }
             const token = await this.recovery.recover(undefined, UnauthorizedRecoverySource.TokenExpired);
             const expiresOnTimestamp = token ? getChatTokenExpiresOnInMs(token) : undefined;
             if (!token || expiresOnTimestamp === undefined || !isChatTokenUsable(token)
-                || this.disposed || options?.abortSignal?.aborted) {
+                || this.isRecoveryStopped || options?.abortSignal?.aborted) {
                 throw error;
             }
             return { token, expiresOnTimestamp };
         }
+        if (this.disposed) throw new Error("Chat credential disposed");
         const token = this.recovery.selectToken(accessToken.token);
         const expiresOnTimestamp = token !== accessToken.token ? getChatTokenExpiresOnInMs(token) : undefined;
         return expiresOnTimestamp !== undefined ? { token, expiresOnTimestamp } : accessToken;
     }
 
+    public get isDisposed(): boolean {
+        return this.disposed;
+    }
+
+    public stopRecovery(): void {
+        this.recoveryStopped = true;
+    }
+
+    public get isRecoveryStopped(): boolean {
+        return this.recoveryStopped || this.disposed;
+    }
+
     public dispose(): void {
+        if (this.disposed) return;
         this.disposed = true;
         this.credential.dispose();
     }

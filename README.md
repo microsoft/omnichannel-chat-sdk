@@ -118,6 +118,7 @@ _**Known issue:**_ Versions earlier than 1.11.6 can start duplicate conversation
 
 | Version | Docs | Release Date | End of Support | Deprecated |
 | -- | -- | -- | -- | -- |
+| 2.2.0 | [Release Notes](https://github.com/microsoft/omnichannel-chat-sdk/releases/tag/v2.2.0) | Dec 23rd 2026 | Dec 23rd 2027 | |
 | 2.1.0 | [Release Notes](https://github.com/microsoft/omnichannel-chat-sdk/releases/tag/v2.1.0) | Nov 17th 2026 | Nov 17th 2027 | |
 | 2.0.2 | [Release Notes](https://github.com/microsoft/omnichannel-chat-sdk/releases/tag/v2.0.2) | Oct 20th 2026 | Oct 20th 2027 | |
 | 2.0.1 | [Release Notes](https://github.com/microsoft/omnichannel-chat-sdk/releases/tag/v2.0.1) | Oct 1st 2026 | Oct 1st 2027 | |
@@ -601,6 +602,10 @@ const body = {
 await chatSDK.emailLiveChatTranscript(body);
 ```
 
+If `authenticateChat` changes the sign-in before dispatch, the SDK rejects the call with `AuthenticationFailure` and sends no email request.
+After dispatch, the Chat SDK does not replay the email request after an authentication failure. The underlying OCSDK transport can retry a POST after an HTTP 503.
+The promise can resolve even after an HTTP error. Resolution does not confirm delivery.
+
 ### Get Live Chat Transcript
 
 It fetches the current conversation transcript data in JSON.
@@ -626,6 +631,8 @@ const fileInfo = {
 };
 await chatSDK.uploadFileAttachment(fileInfo);
 ```
+
+In V2, an accepted upload stays with its original chat and sign-in through the final message. A new sign-in cannot retry that upload with the new credentials.
 
 ### Download File Attachment
 

@@ -59,8 +59,8 @@ jobs:
         with:
           node-version-file: .nvmrc
 
-      - name: Install packages
-        run: npm ci --ignore-scripts
+      - name: Install locked packages from public npm with an empty cache
+        run: npm ci --ignore-scripts --registry=https://registry.npmjs.org --cache "$(mktemp -d)"
 
       - name: Build
         run: npm run build:tsc
@@ -71,6 +71,59 @@ jobs:
           if [ -n "$changed" ]; then
             node .github/scripts/check-ams-cdn.cjs
           fi
+
+      - name: Install and check the original package before the prerelease rewrite
+        run: |
+          set -eo pipefail
+          if git diff --quiet HEAD^1 HEAD -- src scripts package.json package-lock.json tsconfig.json .nvmrc .github; then
+            exit 0
+          fi
+          unset NODE_PATH
+          version=$(node -p 'require("./package.json").version')
+          consumer=$(mktemp -d)
+          tarball=$(npm pack --ignore-scripts --json --pack-destination "$consumer" | jq -er '.[0].filename')
+          cp .github/scripts/packed-types.ts "$consumer/"
+          tsc="$PWD/node_modules/typescript/bin/tsc"
+          cd "$consumer"
+          sha256sum "$tarball"
+          node --version
+          npm --version
+          python3 - "$tarball" <<'PY'
+          import hashlib, json, sys, tarfile
+
+          manifest = []
+          with tarfile.open(sys.argv[1], "r|gz") as archive:
+              for entry in archive:
+                  if not entry.isfile():
+                      continue
+                  path = entry.name.removeprefix("package/")
+                  if path.endswith(".d.ts"):
+                      role = "declaration"
+                  elif path.endswith((".tsbuildinfo", ".map")):
+                      role = "build-metadata"
+                  elif path.startswith("lib/"):
+                      role = "runtime"
+                  else:
+                      role = "package"
+                  with archive.extractfile(entry) as stream:
+                      digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                  manifest.append({"path": path, "role": role, "bytes": entry.size, "sha256": digest})
+          for item in sorted(manifest, key=lambda item: item["path"]):
+              print(json.dumps(item))
+          PY
+          echo '{"private":true}' > package.json
+          npm install --ignore-scripts --registry=https://registry.npmjs.org --cache "$(mktemp -d)" "./$tarball"
+          node --no-global-search-paths - "$version" <<'NODE'
+          const assert = require("node:assert/strict");
+          const name = "@microsoft/omnichannel-chat-sdk";
+          assert.equal(require(`./node_modules/${name}/package.json`).version, process.argv[2]);
+          globalThis.self = globalThis; // Web Chat adapter expects the browser global.
+          const sdk = require(name);
+          assert.equal(typeof sdk.OmnichannelChatSDK, "function");
+          assert.equal(typeof sdk.ChatSDKError, "function");
+          NODE
+          node --no-global-search-paths "$tsc" --strict --noEmit --skipLibCheck false --target es2020 \
+            --module commonjs --esModuleInterop --types node --typeRoots "$PWD/node_modules/@types" packed-types.ts
 
       - name: Prepare main release metadata
         id: release
