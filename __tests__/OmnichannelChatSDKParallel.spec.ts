@@ -2199,7 +2199,7 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
             }
 
             jest.spyOn(chatSDK.ACSClient, 'initialize').mockResolvedValue(Promise.resolve());
-            jest.spyOn(chatSDK.ACSClient, 'joinConversation').mockResolvedValue(Promise.resolve());
+            jest.spyOn(chatSDK.ACSClient, 'joinConversation').mockResolvedValue({ disconnect: jest.fn() });
 
             await chatSDK.startChat();
 

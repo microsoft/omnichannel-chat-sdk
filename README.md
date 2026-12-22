@@ -631,6 +631,8 @@ await chatSDK.uploadFileAttachment(fileInfo);
 
 It downloads the file attachment of the incoming message as a Blob response.
 
+In V2, you can still download attachments from the last joined chat after `endChat()`. Access ends when the existing chat token expires or the next `startChat()` attempt begins, even if that attempt fails. The SDK checks the token's expiry when it can read it. AMS enforces access for each request. The SDK does not renew the ended token or use it for uploads.
+
 ```ts
 const blobResponse = await chatsdk.downloadFileAttachment(message.fileMetadata);
 

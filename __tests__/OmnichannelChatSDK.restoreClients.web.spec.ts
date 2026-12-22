@@ -485,6 +485,8 @@ it.each(["during success", "during error", "after success", "after error", "fail
         expect(sdk.OCClient.sessionClose).toHaveBeenCalledTimes(outcome === "failed join" ? 1 : 0);
         if (outcome === "failed join") {
             expect(await sdk.getCurrentLiveChatContext()).toEqual({});
+            await expect(sdk.downloadFileAttachment({ id: "file", type: "text/plain" })).rejects.toThrow("DownloadFileAttachmentFailed");
+            expect(createAMSClient).toHaveBeenCalledTimes(2);
             return;
         }
         const expected = reconnect ? renewed : "token-B";
@@ -493,6 +495,30 @@ it.each(["during success", "during error", "after success", "after error", "fail
         expect(uploads).toEqual([["chat-A", expected]]);
         expect(first.dispose).toHaveBeenCalledTimes(reconnect ? 0 : 1);
     });
+
+it("keeps the renewed AMS credential, not a later prefetch, for downloads after end", async () => {
+    const download = attachmentClient([]);
+    const blob = new Blob(["file"]);
+    download.getViewStatus = jest.fn().mockResolvedValue({ view_location: "view" });
+    download.getView = jest.fn().mockResolvedValue(blob);
+    jest.mocked(createAMSClient).mockResolvedValueOnce(attachmentClient([])).mockResolvedValueOnce(download);
+    const sdk = await setupAttachmentRestore(false, jest.fn());
+    sdk["liveChatConfig"] = { LcwFcbConfiguration: { lcwChatTokenRenewalEnabled: "true" } };
+    const renewed = `test.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }))}.signature`;
+    jest.spyOn(OCSDK.prototype, "renewChatToken").mockImplementation(jest.fn().mockResolvedValue({ ChatId: "chat-A", Token: renewed }));
+    await sdk.startChat({ liveChatContext: savedChat("A") });
+    await refreshFirstCredential();
+    sdk.OCClient.getChatToken = jest.fn().mockResolvedValue({ ChatId: "chat-B", Token: "token-B", RegionGtms: "{}" });
+    await sdk.getChatToken(false);
+    await sdk.endChat({ isSessionEnded: true });
+    const file = { id: "file", type: "text/plain" };
+    await expect(sdk.downloadFileAttachment(file)).resolves.toBe(blob);
+    const expected = expect.objectContaining({ chatId: "chat-A", token: renewed });
+    expect(download.getViewStatus).toHaveBeenCalledWith(file, expected);
+    expect(download.getView).toHaveBeenCalledWith(file, "view", expected);
+    expect(download.dispose).toHaveBeenCalledTimes(1);
+    expect(OCSDK.prototype.renewChatToken).toHaveBeenCalledTimes(1);
+});
 
 it.each(["failed restore", "restore", "end then start", "fresh start"])("settles framed transfers once on the original chat (%s)", async transition => {
     const failJoin = transition === "failed restore";

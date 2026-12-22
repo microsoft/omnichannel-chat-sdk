@@ -115,7 +115,7 @@ import { isCoreServicesOrgUrlDNSError } from "./utils/internalUtils";
 import loggerUtils from "./utils/loggerUtils";
 import { parseLowerCaseString } from "./utils/parsers";
 import { ChatTokenUnauthorizedRecovery, createChatTokenUnauthorizedRecovery, UnauthorizedRecoveryFailureReason, UnauthorizedRecoverySource } from "./utils/chatTokenUnauthorizedRecovery";
-import { authenticatedNonRetriableStatusCodes, ChatTokenRenewalStoppedDetails, createChatTokenRefresher, defaultNonRetriableStatusCodes, RenewedChatToken } from "./utils/chatTokenRenewal";
+import { authenticatedNonRetriableStatusCodes, ChatTokenRenewalStoppedDetails, createChatTokenRefresher, defaultNonRetriableStatusCodes, getChatTokenExpiresOnInMs, RenewedChatToken } from "./utils/chatTokenRenewal";
 import type { ChatTokenRefresher, ChatTokenRenewalStopReason } from "./utils/chatTokenRenewal";
 import { authTokenRefreshExpired, defaultAuthTokenRefreshMarginInMs, defaultAuthTokenRefreshTimeoutInMs, getAuthTokenRefreshFailureReason, getHttpStatusForTelemetry, getReturnedAuthTokenTelemetry, getSecondsToExpiryBucket, isAuthTokenNearExpiry, isRetryableCloseError, isUnauthorizedError, positiveOrDefault, withTimeout } from "./utils/authTokenPreflight";
 import { getSendErrorDiagnostics } from "./utils/sendErrorDiagnostics";
@@ -199,6 +199,7 @@ class OmnichannelChatSDK {
     private reconnectId: null | string = null;
     // Session key of the most recently ended chat. MRT validates it on transcript calls made after endChat.
     private endedChatSessionKey: { chatId: string; requestId: string; token: string; sessionId: string } | null = null;
+    private joinedDownloadToken?: OmnichannelChatToken;
     private attachmentOperations = new AttachmentOperations();
     private refreshTokenTimer: NodeJS.Timeout | string | number | null = null;
     private ocConfiguration!: ISDKConfiguration;
@@ -449,6 +450,11 @@ class OmnichannelChatSDK {
         return !this.isEndingChat && generation === this.chatSessionGeneration && chatId === this.chatToken.chatId;
     }
 
+    // A prefetched token or a failed join must not change the last joined chat's AMS credential.
+    private rememberDownloadToken({ chatId, token, amsEndpoint, regionGTMS }: IChatToken): void {
+        this.joinedDownloadToken = chatId && token ? { chatId, token, amsEndpoint: amsEndpoint || regionGTMS?.ams } : undefined;
+    }
+
     private createConfiguredAMSClient() {
         const framedMode = shouldUseFramedMode(this.chatSDKConfig?.internalConfig?.disableAMSWhitelistedUrls !== false);
         const regional = this.chatSDKConfig?.internalConfig?.disableAMSRegionBasedUrl !== true;
@@ -490,6 +496,9 @@ class OmnichannelChatSDK {
                         throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
                     }
                     this.AMSClient = client;
+                    if (recoveringForChat && this.conversation && this.joinedDownloadToken?.chatId === chatId) {
+                        this.rememberDownloadToken(this.chatToken);
+                    }
                     this.debug && console.timeEnd("ams_creation");
                     this.AMSClientLoadCurrentState = AMSClientLoadStates.LOADED;
                 }
@@ -778,6 +787,7 @@ class OmnichannelChatSDK {
     }
 
     private async internalStartChat(optionalParams: StartChatOptionalParams = {}): Promise<void> {
+        if (!this.conversation) this.joinedDownloadToken = undefined;
         this.isEndingChat = false;
 
         this.scenarioMarker.startScenario(TelemetryEvent.StartChat, {
@@ -1189,6 +1199,9 @@ class OmnichannelChatSDK {
         }
         this.ACSClient = acsClient;
         this.conversation = conversation;
+        if (this.liveChatVersion === LiveChatVersion.V2 && this.isAMSClientAllowed) {
+            this.rememberDownloadToken(initializedToken);
+        }
         this.chatTokenUnauthorizedRecovery = recovery;
         if (previousOperations !== this.attachmentOperations) previousOperations.retire(previousAttachment);
         if (restore) {
@@ -1442,6 +1455,7 @@ class OmnichannelChatSDK {
                 this.isEndingChat = false;
                 this.deliverDeferredAgentEndSession();
             } else {
+                if (alwaysRelease) this.joinedDownloadToken = undefined;
                 this.releaseEndedChat(requestIdBeforeClose);
             }
         }
@@ -2070,6 +2084,7 @@ class OmnichannelChatSDK {
             };
 
             this.scenarioMarker.startScenario(TelemetryEvent.RefreshAttachmentClientToken, telemetryData);
+            if (this.conversation && this.joinedDownloadToken?.chatId === chatId) this.rememberDownloadToken(chatToken);
             Promise.resolve()
                 .then(() => amsClient.initialize({ chatToken: chatToken as OmnichannelChatToken }))
                 .then(() => {
@@ -3155,6 +3170,9 @@ class OmnichannelChatSDK {
                 exceptionThrowers.throwFeatureDisabled(this.scenarioMarker, TelemetryEvent.UploadFileAttachment, "Enable support for attachment upload and receive in the widget configuration.");
             }
             const { conversation, requestId } = this;
+            if (!conversation) {
+                throwAMSLoadFailure(this.scenarioMarker, TelemetryEvent.UploadFileAttachment, "An active chat is required to upload attachments.");
+            }
             const chatId = this.chatToken.chatId as string;
             const amsClient = await this.getAMSClient();
 
@@ -3269,6 +3287,10 @@ class OmnichannelChatSDK {
         }
     }
 
+    /**
+     * V2 also permits downloads after endChat until the next start attempt or token expiry.
+     * This path does not renew the token or reopen the chat.
+     */
     public async downloadFileAttachment(fileMetadata: FileMetadata | IFileMetadata, options: DownloadFileAttachmentOptions = {}): Promise<Blob> {
         return this.attachmentOperations.run(() => this.downloadAttachment(fileMetadata, options));
     }
@@ -3286,6 +3308,7 @@ class OmnichannelChatSDK {
 
         if (this.liveChatVersion === LiveChatVersion.V2) {
             let scanFailureReason: FileScanFailureReasonValue | undefined;
+            let downloadClient: AmsClient = null;
             try {
                 if (this.isAMSClientAllowed === false) {
                     scenarioMarker.failScenario(TelemetryEvent.DownloadFileAttachment, {
@@ -3295,13 +3318,29 @@ class OmnichannelChatSDK {
                     });
                     exceptionThrowers.throwFeatureDisabled(scenarioMarker, TelemetryEvent.DownloadFileAttachment, "Enable support for attachment upload and receive in the widget configuration.");
                 }
-                const amsClient = await this.getAMSClient();
+                // Keep the ended token off the shared client, even if a new chat joins between requests.
+                const endedToken = this.conversation ? undefined : this.joinedDownloadToken;
+                if (!this.conversation && !endedToken) throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
+                // ExpiresIn is the original lifetime, not the time remaining at restore or end.
+                const expiresOn = endedToken && getChatTokenExpiresOnInMs(endedToken.token);
+                const rejectExpiredDownload = (): void => {
+                    if (expiresOn !== undefined && Date.now() >= expiresOn) {
+                        if (this.joinedDownloadToken === endedToken) this.joinedDownloadToken = undefined;
+                        throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
+                    }
+                };
+                if (endedToken) {
+                    rejectExpiredDownload();
+                    downloadClient = await this.createConfiguredAMSClient();
+                }
+                const amsClient = endedToken ? downloadClient : await this.getAMSClient();
 
                 if (amsClient === null || amsClient === undefined) {
                     throwAMSLoadFailure(scenarioMarker, TelemetryEvent.DownloadFileAttachment, "Attachment handler is null, no action can be performed");
                 }
 
-                const response: any = await amsClient?.getViewStatus(fileMetadata);  // eslint-disable-line @typescript-eslint/no-explicit-any
+                rejectExpiredDownload();
+                const response: any = await amsClient?.getViewStatus(fileMetadata, endedToken);  // eslint-disable-line @typescript-eslint/no-explicit-any
                 const { view_location } = response;
                 if (options.requireScanVerdict && response.scan?.status !== AMSViewScanStatus.PASSED) {
                     switch (response.scan?.status) {
@@ -3318,7 +3357,8 @@ class OmnichannelChatSDK {
                     cause.name = scanFailureReason;
                     throw cause;
                 }
-                const viewResponse: any = await amsClient?.getView(fileMetadata, view_location);  // eslint-disable-line @typescript-eslint/no-explicit-any
+                rejectExpiredDownload();
+                const viewResponse: any = await amsClient?.getView(fileMetadata, view_location, endedToken);  // eslint-disable-line @typescript-eslint/no-explicit-any
                 scenarioMarker.completeScenario(TelemetryEvent.DownloadFileAttachment, {
                     RequestId: this.requestId,
                     ChatId: this.chatToken.chatId as string
@@ -3339,6 +3379,8 @@ class OmnichannelChatSDK {
                     }
                 }
                 throw error;
+            } finally {
+                if (downloadClient && "dispose" in downloadClient) downloadClient.dispose();
             }
         } else {
             if (options.requireScanVerdict) {

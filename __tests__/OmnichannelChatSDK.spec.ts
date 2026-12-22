@@ -3775,7 +3775,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             }
 
             jest.spyOn(chatSDK.ACSClient, 'initialize').mockResolvedValue(Promise.resolve());
-            jest.spyOn(chatSDK.ACSClient, 'joinConversation').mockResolvedValue(Promise.resolve());
+            jest.spyOn(chatSDK.ACSClient, 'joinConversation').mockResolvedValue({ disconnect: jest.fn() });
 
             await chatSDK.startChat();
 
@@ -3806,6 +3806,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 sdk.isInitialized = true;
                 sdk.liveChatVersion = LiveChatVersion.V2;
                 sdk.chatToken = { chatId: 'fixture-chat' };
+                sdk.conversation = { disconnect: jest.fn() };
                 sdk.isAMSClientAllowed = true;
                 sdk.getAMSClient = jest.fn().mockResolvedValue(amsClient);
                 sdk.scenarioMarker = {
@@ -3826,7 +3827,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
                 expect(blob.type).toBe('image/png');
                 expect(amsClient.getViewStatus).toHaveBeenCalledTimes(1);
-                expect(amsClient.getView).toHaveBeenCalledWith(metadata, 'passed-view');
+                expect(amsClient.getView).toHaveBeenCalledWith(metadata, 'passed-view', undefined);
                 expect(sdk.scenarioMarker.completeScenario).toHaveBeenCalledTimes(1);
                 expect(sdk.scenarioMarker.failScenario).not.toHaveBeenCalled();
             });
@@ -3842,6 +3843,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 const parent = {
                     location: new URL(origin),
                     addEventListener: jest.fn(),
+                    removeEventListener: jest.fn(),
                     postMessage(data: unknown) {
                         const event = new MessageEvent('message', { data, origin });
                         return client.handleEvent(Object.defineProperty(event, 'source', { value: frame }));
@@ -3856,6 +3858,135 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 Object.assign(global, { window: parent });
                 return client;
             }
+
+            describe.each(['frameless', 'framed'])('%s V2 downloads after endChat', transport => {
+                const originalWindow = global.window;
+                const ams = 'https://ams.example';
+                const expiry = 1700000000000;
+                const token = `test.${btoa(JSON.stringify({ exp: expiry / 1000 }))}.signature`;
+                const file = { ...metadata, id: 'file-A' };
+                const requests: string[] = [];
+
+                beforeEach(() => {
+                    jest.spyOn(Date, 'now').mockReturnValue(expiry - 1);
+                    requests.length = 0;
+                    jest.spyOn(global, 'fetch').mockImplementation(async (input, init) => {
+                        const url = String(input);
+                        const auth = new Headers(init?.headers).get('authorization');
+                        const owner = auth === `skype_token ${token}` ? 'A' : auth === 'skype_token token-B' ? 'B' : 'unknown';
+                        if (url.endsWith('/skypetokenauth')) return new Response();
+                        const status = url.endsWith('/status');
+                        requests.push(`${owner}:${status ? 'status' : 'bytes'}`);
+                        if (!url.startsWith(`${ams}/v1/objects/file-${owner}/`)) return new Response(null, { status: 403 });
+                        return status ? Response.json({ view_location: url.replace('/status', '/bytes'), scan: { status: 'passed' } })
+                            : new Response(`file-${owner}`);
+                    });
+                });
+
+                afterEach(() => {
+                    global.window = originalWindow;
+                    jest.restoreAllMocks();
+                });
+
+                async function endedChat(isSessionEnded = false) {
+                    const sdk = new OmnichannelChatSDK(omnichannelConfig, { telemetry: { disable: true } });
+                    sdk.getChatConfig = jest.fn();
+                    sdk.isAMSClientAllowed = true;
+                    sdk.createConfiguredAMSClient = jest.fn(async () => transport === 'framed' ? framedDownloadClient() : new FramedlessClient());
+                    await sdk.initialize();
+                    sdk.ACSClient.initialize = jest.fn();
+                    sdk.ACSClient.joinConversation = jest.fn().mockResolvedValue({ disconnect: jest.fn() });
+                    sdk.OCClient.sessionClose = jest.fn();
+                    sdk.OCClient.getLWIDetails = jest.fn().mockResolvedValue({ State: 'Active' });
+                    sdk.OCClient.createConversation = jest.fn().mockResolvedValue({
+                        ChatId: 'chat-B', Token: 'token-B', RegionGtms: JSON.stringify({ ams })
+                    });
+                    await sdk.startChat({ liveChatContext: {
+                        requestId: 'request-A', chatToken: { chatId: 'chat-A', token, expiresIn: '86400', regionGTMS: { ams } }
+                    } });
+                    await sdk.endChat({ isSessionEnded });
+                    return sdk;
+                }
+
+                it.each([false, true])('allows only downloads until the next start (already ended: %p)', async alreadyEnded => {
+                    const sdk = await endedChat(alreadyEnded);
+                    await expect(sdk.getCurrentLiveChatContext()).resolves.toEqual({});
+                    const blob = await sdk.downloadFileAttachment(file, { requireScanVerdict: true });
+                    expect(await blob.text()).toBe('file-A');
+                    await expect(sdk.uploadFileAttachment(new File(['data'], 'denied.txt'))).rejects.toMatchObject({
+                        message: ChatSDKErrorName.AttachmentClientNotLoaded
+                    });
+                    expect(sdk.AMSClient).toBeNull();
+                    expect(requests).toEqual(['A:status', 'A:bytes']);
+                    await sdk.startChat();
+                    await expect(sdk.downloadFileAttachment(file)).rejects.toThrow('DownloadFileAttachmentFailed');
+                    const next = await sdk.downloadFileAttachment({ ...file, id: 'file-B' });
+                    expect(await next.text()).toBe('file-B');
+                    expect(requests).toEqual(['A:status', 'A:bytes', 'B:status', 'B:status', 'B:bytes']);
+                });
+
+                it('uses the absolute expiry, not the saved lifetime, without renewal', async () => {
+                    const sdk = await endedChat();
+                    sdk.OCClient.renewChatToken = jest.fn();
+                    sdk.OCClient.getChatToken = jest.fn();
+                    jest.mocked(Date.now).mockReturnValue(expiry);
+                    await expect(sdk.downloadFileAttachment(file)).rejects.toThrow('DownloadFileAttachmentFailed');
+                    expect(requests).toEqual([]);
+                    expect(sdk.createConfiguredAMSClient).toHaveBeenCalledTimes(1);
+                    expect(sdk.OCClient.renewChatToken).not.toHaveBeenCalled();
+                    expect(sdk.OCClient.getChatToken).not.toHaveBeenCalled();
+                });
+
+                it.each(['expiry', 'next start'])('keeps a pending status request isolated across %s', async transition => {
+                    const sdk = await endedChat();
+                    let finishStatus!: (response: Response) => void;
+                    const status = new Promise<Response>(resolve => { finishStatus = resolve; });
+                    let signal!: () => void;
+                    const started = new Promise<void>(resolve => { signal = resolve; });
+                    jest.mocked(global.fetch).mockImplementationOnce(async (_, init) => {
+                        expect(new Headers(init?.headers).get('authorization')).toBe(`skype_token ${token}`);
+                        signal();
+                        return status;
+                    });
+                    const transfer = sdk.downloadFileAttachment(file, { requireScanVerdict: true });
+                    await started;
+                    if (transition === 'expiry') jest.mocked(Date.now).mockReturnValue(expiry);
+                    else await sdk.startChat();
+                    finishStatus(Response.json({ view_location: `${ams}/v1/objects/file-A/bytes`, scan: { status: 'passed' } }));
+                    if (transition === 'expiry') {
+                        await expect(transfer).rejects.toThrow('DownloadFileAttachmentFailed');
+                        expect(requests).toEqual([]);
+                    } else {
+                        expect(await (await transfer).text()).toBe('file-A');
+                        expect(requests).toEqual(['A:bytes']);
+                        await expect(sdk.downloadFileAttachment(file)).rejects.toThrow('DownloadFileAttachmentFailed');
+                        expect(requests).toEqual(['A:bytes', 'B:status']);
+                    }
+                });
+
+                it('does not grant access to a failed join or restore the ended credential', async () => {
+                    const sdk = await endedChat();
+                    sdk.ACSClient.joinConversation.mockRejectedValueOnce(new Error('join failed'));
+                    await expect(sdk.startChat()).rejects.toMatchObject({ message: ChatSDKErrorName.MessagingClientConversationJoinFailure });
+                    await expect(sdk.downloadFileAttachment(file)).rejects.toThrow('DownloadFileAttachmentFailed');
+                    await expect(sdk.downloadFileAttachment({ ...file, id: 'file-B' })).rejects.toThrow('DownloadFileAttachmentFailed');
+                    expect(requests).toEqual([]);
+                });
+
+                it('revokes access before validation even if the next start fails', async () => {
+                    const sdk = await endedChat();
+                    let rejectLookup!: (error: Error) => void;
+                    const lookup = new Promise((_, reject) => { rejectLookup = reject; });
+                    sdk.OCClient.getLWIDetails.mockReturnValue(lookup);
+                    const start = sdk.startChat({ liveChatContext: { requestId: 'request-B', chatToken: { chatId: 'chat-B', token: 'token-B' } } });
+                    await expect(sdk.downloadFileAttachment(file)).rejects.toThrow('DownloadFileAttachmentFailed');
+                    rejectLookup(new Error('lookup failed'));
+                    await expect(start).rejects.toMatchObject({ message: ChatSDKErrorName.ConversationDetailsRetrievalFailure });
+                    await expect(sdk.downloadFileAttachment(file)).rejects.toThrow('DownloadFileAttachmentFailed');
+                    expect(requests).toEqual([]);
+                    expect(sdk.createConfiguredAMSClient).toHaveBeenCalledTimes(1);
+                });
+            });
 
             describe.each(['frameless', 'framed'])(`%s AMS ${amsVersion} after a passed scan`, (transport) => {
                 it.each([404, 500])('rejects HTTP %i without reading the error Blob', async (status) => {
