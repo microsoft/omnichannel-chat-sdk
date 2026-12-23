@@ -396,6 +396,21 @@ return <ReactWebChat
 
 ## Using Custom Chat Control
 
+### Message roles
+
+Use `message.role` to style messages from `getMessages()` and ACS `onNewMessage()`, including
+`{ rehydrate: true }` after a reload. The SDK recognizes the customer (`"user"`) by sender identity
+or the `FromCustomer` tag. For other messages, the `system` tag takes precedence over `public`
+(`"agent"`). These are whole tags: `notpublic` and `subsystem` do not match.
+
+Untagged ACS messages with a sender name retain the `"bot"` convention. If tags are malformed or
+both the name and tags are missing, the role is `"unknown"` unless the SDK can identify the customer.
+Use a neutral style for `"unknown"` rather than inferring an agent from a display name or arbitrary tags.
+
+Use `isCustomerMessage(message)` to check for customer messages, including those identified only by
+their role or tag. For streaming replies, `onStreamingMessage` exposes the `final` marker in
+`streamingMetadata`. `onNewMessage` receives the complete message and role without streaming metadata.
+
 ### Customer Message Updates (Unreleased)
 
 This change targets the **2.1.0 minor release**.

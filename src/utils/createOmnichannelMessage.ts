@@ -6,9 +6,11 @@ import IRawMessage from "@microsoft/omnichannel-ic3core/lib/model/IRawMessage";
 import LiveChatVersion from '../core/LiveChatVersion';
 import { getMessageRole } from './utilities';
 import { isMessageEdited, retainMessageVersion } from './messageUpdates';
+import { parseMessageTags } from '../core/messaging/MessageTags';
 
 interface CreateOmnichannelMessageOptionalParams {
     liveChatVersion: LiveChatVersion;
+    customerId?: string;
     debug?: boolean;
 }
 
@@ -47,8 +49,9 @@ const createOmnichannelMessage = (message: IRawMessage | ChatMessageReceivedEven
                 : '';
 
         omnichannelMessage.content = '';
-        omnichannelMessage.properties.tags = metadata && metadata.tags ? metadata.tags : [];
-        omnichannelMessage.tags = metadata && metadata.tags ? metadata.tags.replace(/\"/g, "").split(",").filter((tag: string) => tag.length > 0) : []; // eslint-disable-line no-useless-escape
+        omnichannelMessage.tags = parseMessageTags(metadata?.tags);
+        omnichannelMessage.properties.tags = typeof metadata?.tags === "string" && metadata.tags
+            ? metadata.tags : omnichannelMessage.tags ?? [];
         omnichannelMessage.timestamp = editedOn ?? createdOn;
         if (isMessageEdited(message)) {
             omnichannelMessage.resourceType = ResourceType.MessageUpdate;
@@ -127,15 +130,17 @@ const createOmnichannelMessage = (message: IRawMessage | ChatMessageReceivedEven
             };
         }
 
-        omnichannelMessage.role = getMessageRole(omnichannelMessage);
         retainMessageVersion(omnichannelMessage, message);
     } else {
-        const { clientmessageid } = message as IRawMessage;
-        omnichannelMessage.id = clientmessageid as string;
         omnichannelMessage = { ...message } as OmnichannelMessage;
     }
 
-    return omnichannelMessage as OmnichannelMessage;
+    omnichannelMessage.role ??= getMessageRole(omnichannelMessage, optionalParams.customerId);
+    // Keep the public V2 array contract after distinguishing malformed tags from an empty list.
+    if (optionalParams.liveChatVersion === LiveChatVersion.V2) {
+        omnichannelMessage.tags ??= [];
+    }
+    return omnichannelMessage;
 }
 
 export default createOmnichannelMessage;

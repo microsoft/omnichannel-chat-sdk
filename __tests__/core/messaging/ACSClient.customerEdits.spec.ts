@@ -221,6 +221,42 @@ describe("ACSConversation customer edits", () => {
         await conversation.disconnect();
     });
 
+    it("delivers newer edits after a tag-only customer echo across successive polls", async () => {
+        const { conversation, messages, logger } = await createConversation();
+        const callback = jest.fn();
+        const sender = { kind: "communicationUser" as const, communicationUserId: "other" };
+        const first = { ...snapshot(original()), sender, senderDisplayName: undefined };
+        const correction = { ...snapshot(edited()), sender, senderDisplayName: undefined };
+        messages.mockResolvedValueOnce([first]).mockResolvedValue([correction]);
+        await conversation.registerOnNewMessage(callback, { disablePolling: false });
+        await jest.advanceTimersByTimeAsync(2000);
+
+        expect(callback.mock.calls).toEqual([[correction]]);
+        expect(JSON.stringify(jest.mocked(logger.recordIndividualEvent).mock.calls)).not.toContain("Corrected customer content");
+        await conversation.disconnect();
+    });
+
+    it("does not replay a polled version as a realtime final or suppress a later edit", async () => {
+        const { conversation, messages } = await createConversation();
+        const callback = jest.fn();
+        const streaming = jest.fn();
+        const final = {
+            ...edited("Complete"), sender: { kind: "communicationUser" as const, communicationUserId: "other" },
+            senderDisplayName: "Agent", metadata: { tags: "public" },
+            streamingMetadata: { streamingMessageType: "final" as const, streamingSequenceNumber: 2 }
+        };
+        messages.mockResolvedValueOnce([snapshot(final)]);
+        await conversation.registerOnNewMessage(callback);
+        await conversation.registerOnStreamingMessage(streaming);
+        conversation["eventListeners"].chatMessageReceived[0](final);
+        expect(streaming).toHaveBeenCalledTimes(1);
+        expect(callback).toHaveBeenCalledTimes(1);
+        conversation["eventListeners"].chatMessageEdited[0]({ ...final, version: "1720000000002", message: "Correction" });
+        expect(callback).toHaveBeenCalledTimes(2);
+        expect(callback.mock.calls[1][0].message).toBe("Correction");
+        await conversation.disconnect();
+    });
+
     it("captures a realtime edit during the initial poll and rejects its older response", async () => {
         const { conversation, messages } = await createConversation();
         const callback = jest.fn();
@@ -318,6 +354,7 @@ describe("ACSConversation customer edits", () => {
         const event: ChatMessageEditedEvent = {
             ...edited("Buffered edit", "1720000000002"),
             senderDisplayName,
+            metadata: { tags: senderDisplayName === "Agent" ? "public" : "ChannelId-lcw,FromCustomer" },
             sender: { kind: "communicationUser", communicationUserId: senderDisplayName.toLowerCase() }
         };
         let finishPoll!: (messages: ChatMessage[]) => void;
@@ -575,6 +612,28 @@ describe("ACSConversation customer edits", () => {
         expect(callback).not.toHaveBeenCalled();
         expect(Object.values(conversation["eventListeners"]).flat()).toHaveLength(0);
         expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("keeps polling and realtime delivery working across non-string tags", async () => {
+        const { conversation, messages } = await createConversation();
+        const agent: ChatMessageReceivedEvent = {
+            ...original(), senderDisplayName: "Agent", sender: { kind: "communicationUser", communicationUserId: "other" }
+        };
+        const events = [["public"], 42, "system"].map((tags, index) => {
+            const event = { ...agent, id: `message-${index}`, metadata: {} };
+            Reflect.set(event.metadata, "tags", tags);
+            return event;
+        });
+        messages.mockResolvedValue(events.map(snapshot).reverse());
+        const callback = jest.fn();
+        await conversation.registerOnNewMessage(callback, { disablePolling: false });
+        const receive = conversation["eventListeners"].chatMessageReceived[0];
+        events.forEach(event => receive({ ...event, id: `live-${event.id}` }));
+
+        expect(callback.mock.calls.map(([message]) => message.id)).toEqual([
+            "message-0", "message-1", "message-2", "live-message-0", "live-message-1", "live-message-2"
+        ]);
+        await conversation.disconnect();
     });
 
     it("preserves agent, system and queue-position delivery and same-ID agent edits", async () => {

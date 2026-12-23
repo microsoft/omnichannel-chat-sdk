@@ -4,6 +4,7 @@ import {
 } from "@azure/communication-signaling";
 
 import { PrintableMessage } from "./types/PrintableMessageType";
+import { parseMessageTags } from "../../core/messaging/MessageTags";
 
 export class StreamingMessagePrinter {
     static printify(
@@ -14,8 +15,8 @@ export class StreamingMessagePrinter {
             return result;
         }
         result.id = event.id;
-        result.tags = event?.metadata?.tags ? event.metadata.tags.replace(/"/g, "").split(",").filter((tag: string) => tag.length > 0) : [];
-        result.bot = event?.metadata?.tags?.includes("public") ? false : true;
+        result.tags = parseMessageTags(event.metadata?.tags) ?? [];
+        result.bot = !result.tags.includes("public");
         result.card = false;
         // Privacy: never log raw streaming content. Stamp the byte length only.
         result.content = event?.message ? `${event.message.length} chars` : "";

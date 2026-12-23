@@ -1,205 +1,28 @@
-# Single Sign-On For Bots
+# Single sign-on for bots
 
-> ❗If you're using Azure Bot Service, please ensure that you've met the following prerequisites:
-> ### Using .NET
-> - Microsoft.Bot.Builder.Dialogs **v4.17.2** at minimum
-> - Microsoft.Bot.Builder.Integration.AspNet.Core **v4.17.2** at minimum
+**If the bot sends an OAuth card with `tokenPostResource: {}`, show the original card and let the customer select Sign In.** There is no token-post URL for silent sign-in. `tokenExchangeResource.uri` identifies a resource, not a substitute endpoint. Don't post a token to it, to the sign-in button URL, or as a chat message.
+
+## Which authentication setting applies?
+
+| Integration | What it does |
+| --- | --- |
+| [Authenticated chat](../../README.md#authenticated-chat) | `chatSDKConfig.getAuthToken` authenticates the customer to an Omnichannel workstream configured for authenticated chat. Enabling authentication only on the bot doesn't cause the SDK to call this provider. |
+| Live Chat Widget | [`setBotAuthTokenProvider`](https://learn.microsoft.com/en-us/dynamics365/customer-service/develop/reference/methods/setBotAuthTokenProvider) is a widget API, not a Chat SDK method. |
+| Custom Chat SDK client | The bot (agent) requests sign-in with a card. The SDK doesn't automatically exchange a token. Your UI can use interactive sign-in or implement SSO if the bot supports it. |
 
 ## Using Bot Framework Web Chat Control
 
-```js
-const shareObservable = (observable) => {
-    let observers = [];
-    let subscription;
+Use the [standard Web Chat setup](../../README.md#using-botframework-webchat) for interactive sign-in. Pass the adapter returned by `await chatSDK.createChatAdapter()` directly to Web Chat as `directLine`. No bot token provider or custom sign-in middleware is needed.
 
-    return new Observable(observer => {
-        if (!subscription) {
-            subscription = observable.subscribe({
-                complete() {
-                    observers.forEach(observer => observer.complete());
-                },
-                error(err) {
-                    observers.forEach(observer => observer.error(err));
-                },
-                next(value) {
-                    observers.forEach(observer => observer.next(value));
-                }
-            });
-        }
+If you customize attachment rendering, [pass OAuth and sign-in cards to Web Chat](../DEVELOPMENT_GUIDE.md#render-adaptive-cards-using-attachment-middleware). Keep the entire activity, including any text, buttons and suggested actions. The customer can then follow the bot's sign-in instructions.
 
-        observers.push(observer);
+## Prerequisites for optional bot SSO
 
-        return () => {
-            observers = observers.filter(o => o !== observer);
-            if (!observers.length) {
-                subscription.unsubscribe();
-                subscription = null;
-            }
-        };
-    });
-};
+For the token-post flow, check the bot's OAuth connection and token-post support with the bot owner. For Azure Bot Service on .NET, use `Microsoft.Bot.Builder.Dialogs` and `Microsoft.Bot.Builder.Integration.AspNet.Core` version **4.17.2 or later**.
 
-class DefaultSubscriber {
-    applicable(activity) {
-        return true;
-    }
+Your application needs both a trusted `attachment.content.tokenPostResource.sasUrl` and a token for the signed-in customer that the bot's connection accepts. Don't assume the workstream JWT is valid for the bot.
 
-    async next(activity) {
-        this.observer.next(activity);
-        return false;
-    }
-}
-
-const supportedSignInCardContentTypes = ["application/vnd.microsoft.card.signin", "application/vnd.microsoft.card.oauth"];
-const botOauthUrlRegex = /[\S]+.botframework.com\/api\/oauth\/signin\?signin=([\S]+)/;
-const signInIds = [];
-class BotAuthSubscriber {
-    applicable(activity) {
-        return activity && activity.attachments && activity.attachments.length && activity.attachments[0] && supportedSignInCardContentTypes.indexOf(activity.attachments[0].contentType) >= 0;
-    }
-
-    async apply(activity) {
-        this.observer.next(false); // Initially hides sign-in card
-
-        const attachment = activity.attachments[0];
-        const signInUrl = attachment.content.buttons[0].value;
-
-        // Extracts Sign In Id
-        const result = botOauthUrlRegex.exec(signInUrl);
-        const signInId = result[1];
-
-        if (!signInId) {
-            return;
-        }
-
-        // Ignore authenticated sign-in cards
-        if (signInIds.includes(signInId)) {
-            return;
-        }
-
-        // Extracts Bot Token URL
-        let botTokenUrl = undefined;
-        if (attachment && attachment.content && attachment.content.tokenPostResource && attachment.content.tokenPostResource.sasUrl) {
-            botTokenUrl = attachment.content.tokenPostResource.sasUrl;
-        }
-
-        if (!botTokenUrl) {
-            return;
-        }
-
-        const data = {
-            token: this.authToken
-        };
-
-        // Posts Auth Token to Bot directly
-        const payload = {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify(data);
-        }
-
-        try {
-            const botAuthResponse = await fetch(botTokenUrl, payload);
-
-            // Sign in through Bot is successful
-            if (botAuthResponse.status === 200) {
-                signInIds.push(signInId); // Track authenticated sign-in cards
-                return;
-            }
-
-            // User already signed in
-            if (botAuthResponse.status === 404 || botAuthResponse.status === 202) {
-                return;
-            }
-        } catch {
-
-        }
-
-        return activity; // Returns sign-in card by default
-    }
-
-    async next(activity) {
-        if (this.applicable(activity)) {
-            return await this.apply(activity);
-        }
-
-        return activity;
-    }
-}
-
-const createChatAdapterShim = (chatAdapter, subscribers = []) => {
-    const internalSubscribers = [];
-    const defaultSubscribers = [new DefaultSubscriber()];
-    const chatAdapterShim = {
-        ...chatAdapter,
-        activity$: shareObservable(
-          new Observable((observer) => {
-            const abortController = new AbortController();
-            (async () => {
-              try {
-                for await (let activity of chatAdapter.activities({ signal: abortController.signal })) {
-                  for (const subscriber of [...internalSubscribers, ...subscribers, ...defaultSubscribers]) {
-                    subscriber.observer = observer;
-                    activity = await subscriber.next(activity);
-                    if (!activity) {
-                        break;
-                    }
-                  }
-                }
-                observer.complete();
-              } catch (error) {
-                observer.error(error);
-              }
-            })();
-
-            return () => {
-                abortController.abort();
-            }
-          })
-        )
-    }
-
-    return chatAdapterShim;
-};
-
-// ...
-
-const getAuthToken = async () => {
-    const response = await fetch("http://contosohelp.com/token");
-    if (response.ok) {
-        return await response.text();
-    } else {
-        return null
-    }
-};
-
-// Extract authToken
-const authToken = await getAuthToken();
-
-const chatSDKConfig = {
-    getAuthToken: async () => authToken // Using Authenticated Chat
-};
-
-const chatSDK = new OmnichannelChatSDK.OmnichannelChatSDK(omnichannelConfig, chatSDKConfig);
-await chatSDK.initialize();
-
-await chatSDK.startChat();
-
-let chatAdapter = await chatSDK.createChatAdapter();
-
-// Create BotAuthSubscriber
-const botAuthSubscriber = new BotAuthSubscriber();
-botAuthSubscriber.authToken = authToken;
-
-// Create ChatAdapterShim
-chatAdapter = createChatAdapterShim(chatAdapter, [botAuthSubscriber]); // Modify default adapter
-
-// ...
-
-return <ReactWebChat
-    {...props}
-    directLine={chatAdapter}
-/>
-```
+- Verify the bot, connection, prompt and signed HTTPS endpoint against trusted configuration before obtaining or posting a token. The sign-in button can use a [regional OAuth origin](https://learn.microsoft.com/en-us/azure/bot-service/ref-oauth-redirect-urls?view=azure-bot-service-4.0). That origin does not authorize a token post.
+- Bind the token request to the original account and conversation. Cancel pending work on sign-out, conversation changes or disposal, and recheck the session before posting. Don't repeat a token post for a replayed or restored prompt.
+- Send the token only to the verified `sasUrl` as a JSON `POST` with a `token` field. Don't follow redirects or log tokens, signed URLs or card payloads.
+- Keep interactive sign-in available if the URL or token is missing, the card is unsupported or malformed, or the token post fails. Don't hide the card while deciding whether SSO is possible.

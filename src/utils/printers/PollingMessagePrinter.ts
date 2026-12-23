@@ -2,13 +2,14 @@ import { ChatMessage } from "@azure/communication-chat";
 import { PrintableMessage } from "./types/PrintableMessageType";
 import { SupportedAdaptiveCards } from "./interfaces/SupportedAdaptiveCards";
 import { messageContentMetadata } from "../utilities";
+import { parseMessageTags } from "../../core/messaging/MessageTags";
 
 export class PollingMessagePrinter {
     static printify(message: ChatMessage): PrintableMessage {
         const result: PrintableMessage = {} as PrintableMessage;
         if (message) {
             result.id = message.id;
-            result.tags = message && message.metadata?.tags ? message.metadata.tags.replace(/"/g, "").split(",").filter((tag: string) => tag.length > 0) : [];
+            result.tags = parseMessageTags(message.metadata?.tags) ?? [];
             result.card = Object.values(SupportedAdaptiveCards).some(type => message?.content?.message?.includes(type));
             result.bot = result.tags?.find((tag: string) => tag === 'public') ? false : true;
             if (!result.card && message?.content?.message) {

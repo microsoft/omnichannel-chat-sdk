@@ -15,7 +15,7 @@ import { createCoreServicesOrgUrl, getCoreServicesGeoName, isCoreServicesOrgUrl,
 import { defaultLocaleId, getLocaleStringFromId, getRegionalLocaleStringFromId } from "./utils/locale";
 import exceptionThrowers, { throwAMSLoadFailure } from "./utils/exceptionThrowers";
 import { classifyNetworkError } from "./utils/errorClassifier";
-import { getRuntimeId, isClientIdNotFoundErrorMessage, isCustomerMessage } from "./utils/utilities";
+import { getMessageRole, getRuntimeId, isClientIdNotFoundErrorMessage, isCustomerMessage } from "./utils/utilities";
 import { getMessageVersion, isMessageEdited, MessageUpdateTracker } from "./utils/messageUpdates";
 import { loadScript, removeElementById } from "./utils/WebUtils";
 import { retrieveRegionBasedUrl, shouldUseFramedMode } from "./utils/AMSClientUtils";
@@ -1036,11 +1036,28 @@ class OmnichannelChatSDK {
 
         const staged = replacement && this.createTokenClient(undefined, replacement);
         const client = staged?.client ?? this.OCClient;
+        const paramsForAttempt = (authenticatedUserToken: string | null): ISessionInitOptionalParams => {
+            // OCSDK redacts answers and custom context values in place when logging. Never reuse those objects on a retry.
+            const initContext = { ...sessionInitOptionalParams.initContext };
+            const { preChatResponse, customContextData } = initContext;
+            if (preChatResponse && typeof preChatResponse === "object") {
+                initContext.preChatResponse = Array.isArray(preChatResponse) ? [...preChatResponse] : { ...preChatResponse };
+            }
+            if (customContextData) {
+                initContext.customContextData = { ...customContextData };
+                for (const [key, entry] of Object.entries(customContextData)) {
+                    if (entry && typeof entry === "object") {
+                        initContext.customContextData[key] = { ...entry };
+                    }
+                }
+            }
+            return this.withAuthenticatedUserToken({ ...sessionInitOptionalParams, initContext }, authenticatedUserToken);
+        };
         const sessionInitPromise = async () => {
             // Skip session init when there's a valid live chat context
             if (!optionalParams.liveChatContext) {
                 try {
-                    await this.withAuthTokenRetry("SessionInit", (authenticatedUserToken: string | null) => client.sessionInit(this.requestId, this.withAuthenticatedUserToken(sessionInitOptionalParams, authenticatedUserToken)), sameSignIn);
+                    await this.withAuthTokenRetry("SessionInit", token => client.sessionInit(this.requestId, paramsForAttempt(token)), sameSignIn);
                 } catch (error) {
                     const telemetryData = {
                         RequestId: this.requestId,
@@ -1061,7 +1078,7 @@ class OmnichannelChatSDK {
             // Skip session init when there's a valid live chat context
             if (!optionalParams.liveChatContext) {
                 try {
-                    const chatToken = await this.withAuthTokenRetry("CreateConversation", (authenticatedUserToken: string | null) => client.createConversation(this.requestId, this.withAuthenticatedUserToken(sessionInitOptionalParams, authenticatedUserToken)), sameSignIn);
+                    const chatToken = await this.withAuthTokenRetry("CreateConversation", token => client.createConversation(this.requestId, paramsForAttempt(token)), sameSignIn);
                     if (chatToken && replacement) {
                         replacement.chatToken = this.toChatToken(chatToken);
                     } else if (chatToken) {
@@ -2577,7 +2594,10 @@ class OmnichannelChatSDK {
         }
 
         try {
-            const messages = await (this.conversation as (IConversation | ACSConversation))?.getMessages();
+            const messages = this.liveChatVersion === LiveChatVersion.V1
+                ? (await (this.conversation as IConversation)?.getMessages())?.map(message =>
+                    createOmnichannelMessage(message, { liveChatVersion: LiveChatVersion.V1 }))
+                : await (this.conversation as ACSConversation)?.getMessages();
             this.recordMessages(messages);
 
             this.scenarioMarker.completeScenario(TelemetryEvent.GetMessages, {
@@ -2706,6 +2726,7 @@ class OmnichannelChatSDK {
 
         if (this.liveChatVersion === LiveChatVersion.V2) {
             const postedMessages = new Set();
+            const customerId = this.chatToken.visitorId || 'teamsvisitor';
             const customerMessageUpdates = new MessageUpdateTracker();
             const getNewCustomerVersion = (message: { id: string }): string | undefined => {
                 const version = getMessageVersion(message);
@@ -2729,11 +2750,8 @@ class OmnichannelChatSDK {
                     if (postedMessages.has(id)) {
                         continue;
                     }
-                    const customerMessage = isCustomerMessage(message);
-                    const customerVersion = customerMessage ? getMessageVersion(message) : undefined;
-                    if (customerMessage) {
-                        message.role = Role.User;
-                    }
+                    message.role ??= getMessageRole(message, customerId);
+                    const customerVersion = message.role === Role.User ? getMessageVersion(message) : undefined;
 
                     postedMessages.add(id);
                     onNewMessageCallback(message);
@@ -2778,6 +2796,7 @@ class OmnichannelChatSDK {
                     try {
                         omnichannelMessage = createOmnichannelMessage(event, {
                             liveChatVersion: this.liveChatVersion,
+                            customerId,
                             debug: (this.detailedDebugEnabled ? this.debugACS : this.debug),
                         });
                     } catch (error) {
@@ -2789,7 +2808,7 @@ class OmnichannelChatSDK {
                         return;
                     }
 
-                    const customerMessage = isCustomerMessage(omnichannelMessage);
+                    const customerMessage = omnichannelMessage.role === Role.User;
                     if (customerMessage && !isMessageEdited(event)) {
                         return;
                     }
@@ -2797,10 +2816,6 @@ class OmnichannelChatSDK {
                     if (customerMessage && customerVersion === undefined) {
                         return;
                     }
-                    if (customerMessage) {
-                        omnichannelMessage.role = Role.User;
-                    }
-
                     // send callback for new messages or edited existent messages
                     if (customerMessage || !postedMessages.has(id) || isChatMessageEditedEvent) {
                         onNewMessageCallback(omnichannelMessage);
@@ -4146,16 +4161,13 @@ class OmnichannelChatSDK {
 
     private populateInitChatOptionalParam = (requestOptionalParams: ISessionInitOptionalParams | IGetQueueAvailabilityOptionalParams, optionalParams: StartChatOptionalParams | GetAgentAvailabilityOptionalParams, telemetryEvent: TelemetryEvent) => {
         if (optionalParams?.customContext) {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const context: any = optionalParams?.customContext;
-            if (typeof context === "object") {
-                for (const key in context) {
-                    if (context[key].value === null || context[key].value === undefined || context[key].value === "") {
-                        delete context[key];
-                    }
+            const context: Record<string, { value?: unknown }> = { ...optionalParams.customContext };
+            for (const [key, entry] of Object.entries(context)) {
+                if (entry.value === null || entry.value === undefined || entry.value === "") {
+                    delete context[key];
                 }
             }
-            (requestOptionalParams.initContext! as any).customContextData = optionalParams?.customContext; // eslint-disable-line @typescript-eslint/no-explicit-any
+            requestOptionalParams.initContext!.customContextData = context;
         }
 
         if (optionalParams.browser) {
@@ -4196,9 +4208,12 @@ class OmnichannelChatSDK {
             requestOptionalParams.getContext = true;
         }
 
-        // Override initContext completely
+        // Only carry survey answers into a start override. An explicit field (even undefined) wins.
         if (optionalParams.initContext) {
-            requestOptionalParams.initContext = optionalParams.initContext;
+            const { preChatResponse } = requestOptionalParams.initContext!;
+            requestOptionalParams.initContext = telemetryEvent === TelemetryEvent.StartChat && preChatResponse
+                ? { preChatResponse, ...optionalParams.initContext }
+                : { ...optionalParams.initContext };
         }
 
         // Forward the widget's streaming-capability signal to the server via customContextData
@@ -4210,13 +4225,13 @@ class OmnichannelChatSDK {
         // the consumer provides their own initContext.
         const supportsLcwStreaming = (optionalParams as StartChatOptionalParams)?.supportsLcwStreaming;
         if (supportsLcwStreaming !== undefined) {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const ctx = ((requestOptionalParams.initContext! as any).customContextData ?? {}) as any;
-            ctx.supportsLcwStreaming = {
-                value: supportsLcwStreaming ? "true" : "false",
-                isDisplayable: false
+            requestOptionalParams.initContext!.customContextData = {
+                ...requestOptionalParams.initContext!.customContextData,
+                supportsLcwStreaming: {
+                    value: supportsLcwStreaming ? "true" : "false",
+                    isDisplayable: false
+                }
             };
-            (requestOptionalParams.initContext! as any).customContextData = ctx; // eslint-disable-line @typescript-eslint/no-explicit-any
         }
 
         if (this.authenticatedUserToken) {
