@@ -89,6 +89,18 @@ describe('Utilities', () => {
         expect(isCustomerMessage(message)).toBe(false);
     });
 
+    it("normalizes direct IC3 tags before applying system precedence", () => {
+        const message = { tags: ["public", ' "system" '] };
+        expect(isSystemMessage(message)).toBe(true);
+        expect(getMessageRole(message)).toBe(Role.System);
+    });
+
+    it("recognizes customers from whole tags or an already resolved role", () => {
+        expect(isCustomerMessage({ tags: ["ChannelId-lcw", " FromCustomer "] })).toBe(true);
+        expect(isCustomerMessage({ role: Role.User })).toBe(true);
+        expect(isCustomerMessage({ tags: ["NotFromCustomer"] })).toBe(false);
+    });
+
     it('utilities.isClientIdNotFoundErrorMessage() should return true if error has UserId Not Found error', () => {
         const error = {
             response: {

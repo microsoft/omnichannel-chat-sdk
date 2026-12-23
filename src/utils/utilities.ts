@@ -8,13 +8,14 @@ import { uuidv4 } from "@microsoft/ocsdk";
 interface MessageRoleSource {
     liveChatVersion?: LiveChatVersion;
     messageType?: MessageType;
+    role?: string;
     properties?: Record<string, unknown>;
     tags?: string[] | string;
     sender?: { id?: string; displayName?: string };
 }
 
 const roleTags = ({ liveChatVersion, messageType, properties, tags }: MessageRoleSource): string[] => {
-    const direct = Array.isArray(tags) ? tags : parseMessageTags(tags) ?? [];
+    const direct = parseMessageTags(tags) ?? [];
     // Converted ACS messages already carry the normalized metadata. IC3 may supply either field.
     if (liveChatVersion === LiveChatVersion.V2 && direct.length) return direct;
     if (messageType !== MessageType.UserMessage || !properties?.tags) return direct;
@@ -23,20 +24,16 @@ const roleTags = ({ liveChatVersion, messageType, properties, tags }: MessageRol
 
 export const isSystemMessage = (message: any): boolean => roleTags(message).includes("system"); // eslint-disable-line @typescript-eslint/no-explicit-any
 
-export const isCustomerMessage = (message: any): boolean => { // eslint-disable-line @typescript-eslint/no-explicit-any
-    const {sender} = message;
+const hasCustomerIdentity = ({ role, sender }: MessageRoleSource, tags: string[], customerId?: string): boolean =>
+    role === Role.User || sender?.displayName === ACSParticipantDisplayName.Customer ||
+    (typeof sender?.id === "string" && (sender.id.includes("contacts/8:") || (Boolean(customerId) && sender.id === customerId))) ||
+    tags.includes(customerMessageTag);
 
-    const conditionV1 = typeof sender?.id === "string" && sender.id.includes('contacts/8:');
-    const conditionV2 = sender && sender.displayName && sender.displayName === ACSParticipantDisplayName.Customer;
-
-    return conditionV1 || conditionV2 || false;
-}
+export const isCustomerMessage = (message: any): boolean => hasCustomerIdentity(message, roleTags(message)); // eslint-disable-line @typescript-eslint/no-explicit-any
 
 export const getMessageRole = (message: MessageRoleSource, customerId?: string): Role => {
     const tags = roleTags(message);
-    if (isCustomerMessage(message) || (customerId && message.sender?.id === customerId) || tags.includes(customerMessageTag)) {
-        return Role.User;
-    }
+    if (hasCustomerIdentity(message, tags, customerId)) return Role.User;
     if (tags.includes("system")) return Role.System;
     if (tags.includes("public")) return Role.Agent;
     // ACS also creates an empty tag list for history with no sender name or role evidence.

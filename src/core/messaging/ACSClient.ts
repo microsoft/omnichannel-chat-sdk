@@ -18,13 +18,14 @@ import DeliveryMode from "@microsoft/omnichannel-ic3core/lib/model/DeliveryMode"
 import LiveChatVersion from "../LiveChatVersion";
 import LogLevel from "../../telemetry/LogLevel";
 import { MessageSource } from "../../telemetry/MessageSource";
-import OmnichannelMessage from "./OmnichannelMessage";
+import OmnichannelMessage, { Role } from "./OmnichannelMessage";
 import OmnichannelStreamingMessage from "./OmnichannelStreamingMessage";
 import OnStreamingMessageOptionalParams from "./OnStreamingMessageOptionalParams";
 import TelemetryEvent from "../../telemetry/TelemetryEvent";
 import createOmnichannelMessage from "../../utils/createOmnichannelMessage";
 import createOmnichannelStreamingMessage from "../../utils/createOmnichannelStreamingMessage";
 import { defaultMessageTags } from "./MessageTags";
+import { getMessageRole } from "../../utils/utilities";
 import { getMessageVersion, isMessageEdited, isNewerMessageVersion, MessageUpdateTracker } from "../../utils/messageUpdates";
 import { getSendErrorDiagnostics } from "../../utils/sendErrorDiagnostics";
 
@@ -230,7 +231,7 @@ export class ACSConversation {
 
     public async registerOnNewMessage(onNewMessageCallback: CallableFunction, optionalParams: ACSRegisterOnNewMessageOptionalParams = { disablePolling: false }): Promise<void> {
         this.logger?.startScenario(ACSClientEvent.RegisterOnNewMessage);
-        const postedMessageIds = new Set();
+        const postedMessages = new Map<string, "message" | "final">();
         const customerMessageUpdates = new MessageUpdateTracker();
         let initialPollPending = optionalParams.disablePolling === false;
         const pendingRealtimeMessages: {
@@ -238,6 +239,10 @@ export class ACSConversation {
             isEditEvent: boolean;
         }[] = [];
         const initialPollMessageVersions = new Map<string, string>();
+        const isCustomer = ({ sender, senderDisplayName, metadata }: ChatMessage | ChatMessageReceivedEvent | ChatMessageEditedEvent): boolean => {
+            const id = (sender as CommunicationUserIdentifier | undefined)?.communicationUserId;
+            return getMessageRole({ sender: { id, displayName: senderDisplayName }, tags: metadata?.tags }, this.sessionInfo?.id) === Role.User;
+        };
         const getNewCustomerVersion = (message: ChatMessage | ChatMessageReceivedEvent | ChatMessageEditedEvent): string | undefined => {
             const version = getMessageVersion(message);
             if (!isMessageEdited(message) || version === undefined) {
@@ -265,10 +270,8 @@ export class ACSConversation {
                                 break;
                             }
                             try {
-                                const { id, sender, senderDisplayName, editedOn, createdOn } = message as ChatMessage;
-                                const senderId = (sender as CommunicationUserIdentifier | undefined)?.communicationUserId;
-                                const customerMessageCondition = senderDisplayName === ACSParticipantDisplayName.Customer
-                                    || (this.sessionInfo?.id !== undefined && senderId === this.sessionInfo.id);
+                                const { id, editedOn, createdOn } = message as ChatMessage;
+                                const customerMessageCondition = isCustomer(message as ChatMessage);
                                 let customerVersion: string | undefined;
                                 if (customerMessageCondition) {
                                     if (editedOn == null) {
@@ -281,7 +284,7 @@ export class ACSConversation {
                                 }
 
                                 // Filter out duplicate messages
-                                if (customerMessageCondition || !postedMessageIds.has(id)) {
+                                if (customerMessageCondition || !postedMessages.has(id)) {
                                     const printableMessage = customerMessageCondition
                                         ? { id, bot: false, card: false, content: "", created: createdOn }
                                         : MessagePrinterFactory.printifyMessage(message, PrinterType.Polling);
@@ -290,7 +293,7 @@ export class ACSConversation {
                                     if (customerVersion !== undefined) {
                                         customerMessageUpdates.markDelivered(id, customerVersion);
                                     }
-                                    postedMessageIds.add(id);
+                                    postedMessages.set(id, "message");
                                     if (initialPollPending) {
                                         const version = getMessageVersion(message);
                                         if (version !== undefined) {
@@ -349,9 +352,8 @@ export class ACSConversation {
                 if (this.disconnected) {
                     return;
                 }
-                const { id, sender } = event;
-
-                const customerMessageCondition = ((sender as CommunicationUserIdentifier | undefined)?.communicationUserId === (this.sessionInfo?.id as string));
+                const { id } = event;
+                const customerMessageCondition = isCustomer(event);
                 const isChatMessageEditedEvent = Object.keys(event).includes("editedOn");
 
                 let customerVersion: string | undefined;
@@ -411,8 +413,10 @@ export class ACSConversation {
                     );
                 }
 
-                // Filter out duplicate messages
-                if (!customerMessageCondition && postedMessageIds.has(id) && !isChatMessageEditedEvent) {
+                // ACS can repeat a chunk final as a received message carrying editedOn, not an edit.
+                const receivedFinal = streamingType === "final" && !isEditEvent;
+                const previous = postedMessages.get(id);
+                if (!customerMessageCondition && previous && (!isChatMessageEditedEvent || (receivedFinal && previous === "final"))) {
                     return;
                 }
                 // Always deliver to onNewMessage for backward compatibility
@@ -420,7 +424,7 @@ export class ACSConversation {
                 if (customerVersion !== undefined) {
                     customerMessageUpdates.markDelivered(id, customerVersion);
                 }
-                postedMessageIds.add(id);
+                postedMessages.set(id, receivedFinal ? "final" : previous ?? "message");
                 const printableMessage = customerMessageCondition
                     ? { id, bot: false, card: false, content: "", created: event.createdOn }
                     : MessagePrinterFactory.printifyMessage(event, PrinterType.WebSocket);

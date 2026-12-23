@@ -4913,7 +4913,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(chatSDK.conversation.registerOnNewMessage).toHaveBeenCalledTimes(1);
         });
 
-        it("keeps V2 message roles consistent across getMessages, rehydration and realtime", async () => {
+        it.each(["customer", undefined])("keeps V2 message roles consistent across history and realtime for visitorId %p", async visitorId => {
             const chatSDK = new OmnichannelChatSDK(omnichannelConfig, { telemetry: { disable: true } });
             chatSDK.getChatConfig = jest.fn();
             await chatSDK.initialize();
@@ -4932,7 +4932,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 { tags: '["public"', senderDisplayName: "Other", role: "unknown" },
                 { tags: "public", role: "agent" },
                 { tags: "ChannelId-lcw,FromCustomer", role: "user", editedOn: new Date() },
-                { senderId: "customer", role: "user", editedOn: new Date() },
+                { senderId: visitorId ?? "teamsvisitor", role: "user", editedOn: new Date() },
                 { senderDisplayName: "Bot", role: "bot" },
                 { role: "unknown" }
             ];
@@ -4950,8 +4950,8 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 getChatThreadClient: () => ({ listMessages: () => history.values() }),
                 startRealtimeNotifications: jest.fn(), on
             };
-            chatSDK.chatToken.visitorId = "customer";
-            chatSDK.conversation = await chatSDK.ACSClient.joinConversation({ id: "customer", threadId: "thread" });
+            chatSDK.chatToken.visitorId = visitorId;
+            chatSDK.conversation = await chatSDK.ACSClient.joinConversation({ id: visitorId ?? "teamsvisitor", threadId: "thread" });
             const received: OmnichannelMessage[] = [];
             await chatSDK.onNewMessage((message: OmnichannelMessage) => received.push(message), {
                 rehydrate: true, disablePolling: true
@@ -4965,6 +4965,79 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(received.every(message => message.tags?.every(tag => typeof tag === "string" && tag.length))).toBe(true);
             const messages: OmnichannelMessage[] = await chatSDK.getMessages();
             expect(messages.map(message => message.role)).toEqual(expected.reverse());
+        });
+
+        it("delivers a tag-only customer edit to the public callback after polling its original", async () => {
+            const chatSDK = new OmnichannelChatSDK(omnichannelConfig, { telemetry: { disable: true } });
+            chatSDK.getChatConfig = jest.fn();
+            await chatSDK.initialize();
+            const original = {
+                id: "same", type: "text", content: { message: "Original" }, version: "1",
+                sender: { kind: "communicationUser", communicationUserId: "other" },
+                metadata: { tags: "ChannelId-lcw,FromCustomer" }, createdOn: new Date()
+            };
+            const edit = { ...original, editedOn: new Date(), content: { message: "Correction" }, version: "2" };
+            const listMessages = jest.fn().mockImplementationOnce(() => [original].values())
+                .mockImplementation(() => [edit].values());
+            chatSDK.ACSClient.chatClient = {
+                getChatThreadClient: () => ({ listMessages }), startRealtimeNotifications: jest.fn(), on: jest.fn()
+            };
+            chatSDK.conversation = await chatSDK.ACSClient.joinConversation({ id: "teamsvisitor", threadId: "thread" });
+            const incoming = jest.fn();
+            jest.useFakeTimers();
+            try {
+                await chatSDK.onNewMessage(incoming);
+                await jest.advanceTimersByTimeAsync(2000);
+                expect(listMessages).toHaveBeenCalledTimes(3);
+                expect(incoming).toHaveBeenCalledTimes(1);
+                expect(incoming).toHaveBeenCalledWith(expect.objectContaining({
+                    role: "user", content: "Correction", resourceType: "MessageUpdate"
+                }));
+            } finally {
+                jest.useRealTimers();
+            }
+        });
+
+        it.each(["chunk", "received"])("delivers a tagged final once per public subscription with %s first", async first => {
+            const chatSDK = new OmnichannelChatSDK(omnichannelConfig, { telemetry: { disable: true } });
+            chatSDK.getChatConfig = jest.fn();
+            await chatSDK.initialize();
+            const on = jest.fn();
+            chatSDK.ACSClient.chatClient = {
+                getChatThreadClient: jest.fn(), startRealtimeNotifications: jest.fn(), on
+            };
+            chatSDK.conversation = await chatSDK.ACSClient.joinConversation({ id: "customer", threadId: "thread" });
+            const incoming = jest.fn();
+            const streaming = jest.fn();
+            await chatSDK.onNewMessage(incoming, { disablePolling: true });
+            await chatSDK.onStreamingMessage(streaming);
+            const chunk = on.mock.calls.find(([name]) => name === "streamingChatMessageChunkReceived")![1];
+            const receive = on.mock.calls.find(([name]) => name === "chatMessageReceived")![1];
+            const event = {
+                id: "final", threadId: "thread", type: "Text", message: "Complete", editedOn: new Date(),
+                sender: { kind: "communicationUser", communicationUserId: "other" },
+                metadata: { tags: ["public"] },
+                streamingMetadata: { streamingMessageType: "final", streamingSequenceNumber: 3, streamEndReason: "completed" }
+            };
+            if (first === "chunk") {
+                chunk(event);
+                receive(event);
+            } else {
+                receive(event);
+                chunk(event);
+            }
+
+            expect(streaming).toHaveBeenCalledTimes(1);
+            expect(streaming).toHaveBeenCalledWith(expect.objectContaining({
+                role: "agent", content: "Complete", streamingMetadata: event.streamingMetadata
+            }));
+            expect(incoming).toHaveBeenCalledTimes(1);
+            expect(incoming).toHaveBeenCalledWith(expect.objectContaining({ id: "final", role: "agent", content: "Complete" }));
+            expect(incoming.mock.calls[0][0]).not.toHaveProperty("streamingMetadata");
+            const edit = on.mock.calls.find(([name]) => name === "chatMessageEdited")![1];
+            edit({ ...event, message: "Corrected" });
+            expect(incoming).toHaveBeenCalledTimes(2);
+            expect(incoming.mock.calls[1][0]).toMatchObject({ content: "Corrected", resourceType: "MessageUpdate" });
         });
 
         it('ChatSDK.onNewMessage() records a transformation error and keeps the WebSocket callback active', async () => {

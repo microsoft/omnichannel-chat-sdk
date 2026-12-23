@@ -221,6 +221,21 @@ describe("ACSConversation customer edits", () => {
         await conversation.disconnect();
     });
 
+    it("delivers newer edits after a tag-only customer echo across successive polls", async () => {
+        const { conversation, messages, logger } = await createConversation();
+        const callback = jest.fn();
+        const sender = { kind: "communicationUser" as const, communicationUserId: "other" };
+        const first = { ...snapshot(original()), sender, senderDisplayName: undefined };
+        const correction = { ...snapshot(edited()), sender, senderDisplayName: undefined };
+        messages.mockResolvedValueOnce([first]).mockResolvedValue([correction]);
+        await conversation.registerOnNewMessage(callback, { disablePolling: false });
+        await jest.advanceTimersByTimeAsync(2000);
+
+        expect(callback.mock.calls).toEqual([[correction]]);
+        expect(JSON.stringify(jest.mocked(logger.recordIndividualEvent).mock.calls)).not.toContain("Corrected customer content");
+        await conversation.disconnect();
+    });
+
     it("captures a realtime edit during the initial poll and rejects its older response", async () => {
         const { conversation, messages } = await createConversation();
         const callback = jest.fn();
@@ -318,6 +333,7 @@ describe("ACSConversation customer edits", () => {
         const event: ChatMessageEditedEvent = {
             ...edited("Buffered edit", "1720000000002"),
             senderDisplayName,
+            metadata: { tags: senderDisplayName === "Agent" ? "public" : "ChannelId-lcw,FromCustomer" },
             sender: { kind: "communicationUser", communicationUserId: senderDisplayName.toLowerCase() }
         };
         let finishPoll!: (messages: ChatMessage[]) => void;

@@ -2708,7 +2708,7 @@ class OmnichannelChatSDK {
 
         if (this.liveChatVersion === LiveChatVersion.V2) {
             const postedMessages = new Set();
-            const customerId = this.chatToken.visitorId;
+            const customerId = this.chatToken.visitorId || 'teamsvisitor';
             const customerMessageUpdates = new MessageUpdateTracker();
             const getNewCustomerVersion = (message: { id: string }): string | undefined => {
                 const version = getMessageVersion(message);

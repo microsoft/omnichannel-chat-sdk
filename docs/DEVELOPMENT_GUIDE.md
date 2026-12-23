@@ -407,6 +407,10 @@ Untagged ACS messages with a sender name retain the `"bot"` convention. If tags 
 both the name and tags are missing, the role is `"unknown"` unless the SDK can identify the customer.
 Use a neutral style for `"unknown"` rather than inferring an agent from a display name or arbitrary tags.
 
+Use `isCustomerMessage(message)` to check for customer messages, including those identified only by
+their role or tag. For streaming replies, `onStreamingMessage` exposes the `final` marker in
+`streamingMetadata`. `onNewMessage` receives the complete message and role without streaming metadata.
+
 ### Customer Message Updates (Unreleased)
 
 This change targets the **2.1.0 minor release**.

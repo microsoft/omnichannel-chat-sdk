@@ -173,6 +173,18 @@ describe('ACSClient - Streaming', () => {
             expect(newMessageCallback).toHaveBeenCalledWith(fakeFinalEvent);
         });
 
+        it('does not mistake a previous non-final arrival for an already delivered final', async () => {
+            const { conversation } = await createConversation();
+            const incoming = jest.fn();
+            await conversation.registerOnNewMessage(incoming, { disablePolling: true });
+            await conversation.registerOnStreamingMessage(jest.fn());
+            const receive = conversation.eventListeners.chatMessageReceived[0];
+            const message = { id: "progress", sender: { communicationUserId: "bot" }, editedOn: new Date() };
+            receive({ ...message, message: "Partial", streamingMetadata: { streamingMessageType: "streaming" } });
+            receive({ ...message, message: "Complete", streamingMetadata: { streamingMessageType: "final" } });
+            expect(incoming.mock.calls.map(([event]) => event.message)).toEqual(["Partial", "Complete"]);
+        });
+
         it('should not crash when callback throws synchronously', async () => {
             const { client, conversation } = await createConversation();
             const throwingCallback = jest.fn(() => { throw new Error('consumer error'); });
