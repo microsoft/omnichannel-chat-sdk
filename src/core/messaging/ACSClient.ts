@@ -777,18 +777,21 @@ export class ACSConversation {
         return undefined;
     }
 
-    public async withUploadCredential<T>(upload: (owner?: UploadOwner, thread?: ChatThreadClient) => Promise<T>): Promise<T> {
+    public async withUploadCredential<T>(upload: (owner?: UploadOwner, thread?: ChatThreadClient) => Promise<T>,
+        { disableTransportRetries = false } = {}): Promise<T> {
         if (this.disconnected) throw new Error("Chat credential disposed");
         this.pendingUploads++;
         let frozen: AzureCommunicationTokenCredential | undefined;
         try {
             const owner = this.config?.captureUpload?.();
             const recovery = this.config?.unauthorizedRecovery;
-            if (!owner || !this.config || !this.sessionInfo || (!this.config.tokenRefresher && !owner.hasExplicitSignIn)) return await upload(owner);
+            if (!owner || !this.config || !this.sessionInfo) return await upload(owner);
+            const isolateCredential = this.config.tokenRefresher || owner.hasExplicitSignIn;
+            if (!isolateCredential && !disableTransportRetries) return await upload(owner);
 
             // Give each upload its own bearer cache. A later sign-in must not replace the
             // credential between AMS acceptance and the final ACS request (including retries).
-            const credential: CommunicationTokenCredential = {
+            const credential: CommunicationTokenCredential = !isolateCredential ? this.tokenCredential : {
                 getToken: async options => {
                     if (recovery && owner.sameSignIn()) {
                         const token = await this.tokenCredential.getToken(options);
@@ -799,9 +802,13 @@ export class ACSConversation {
                 },
                 dispose: () => frozen?.dispose()
             };
-            const options = recovery && this.tokenCredential instanceof ChatTokenUnauthorizedRecoveryCredential
-                ? { additionalPolicies: [createChatTokenUnauthorizedRecoveryPolicy(recovery, this.tokenCredential, owner.sameSignIn)] } : undefined;
-            const thread = new ChatThreadClient(this.config.environmentUrl, this.sessionInfo.threadId, credential, options);
+            // A lost response can follow a committed POST. Keep explicit 401 recovery separate
+            // from transport retries without changing the shared thread or Web Chat behavior.
+            const additionalPolicies = recovery && this.tokenCredential instanceof ChatTokenUnauthorizedRecoveryCredential
+                ? [createChatTokenUnauthorizedRecoveryPolicy(recovery, this.tokenCredential, owner.sameSignIn)] : undefined;
+            const thread = new ChatThreadClient(this.config.environmentUrl, this.sessionInfo.threadId, credential, {
+                additionalPolicies, retryOptions: disableTransportRetries ? { maxRetries: 0 } : undefined
+            });
             return await upload(owner, thread);
         } finally {
             if (frozen) void releaseResources(frozen, null, this.logger);

@@ -3323,7 +3323,7 @@ class OmnichannelChatSDK {
     public async uploadFileAttachment(fileInfo: IFileInfo | File): Promise<UploadFileAttachmentResponse> {
         const conversation = this.conversation;
         return this.attachmentOperations.run(() => conversation && "withUploadCredential" in conversation
-            ? conversation.withUploadCredential((owner, thread) => this.uploadAttachment(fileInfo, owner?.token, thread))
+            ? conversation.withUploadCredential((owner, thread) => this.uploadAttachment(fileInfo, owner?.token, thread), { disableTransportRetries: true })
             : this.uploadAttachment(fileInfo));
     }
 

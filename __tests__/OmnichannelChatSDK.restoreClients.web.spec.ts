@@ -73,7 +73,7 @@ async function startChatA(useParallelLoad = false) {
 }
 
 async function setupAttachmentRestore(parallel: boolean, onJoin: () => Promise<void>) {
-    // Uploads with renewal enabled use their own thread rather than the chat client's shared one.
+    // Direct uploads use a separate thread with transport retries disabled.
     jest.mocked(Thread).mockImplementation(function (this: Thread) {
         this.sendMessage = jest.fn().mockResolvedValue({ id: "123" });
         return this;
@@ -437,6 +437,10 @@ it.each([true, false])("can upload after a failed same-chat restore (recovery fi
     const join = gate();
     const recovery = gate();
     const sendMessage = jest.fn().mockResolvedValue({ id: "123" });
+    jest.mocked(Thread).mockImplementation(function (this: Thread) {
+        this.sendMessage = sendMessage;
+        return this;
+    });
     let joins = 0;
     jest.mocked(ChatClient).mockImplementation(function (this: ChatClient) {
         this.getChatThreadClient = jest.fn().mockReturnValue({ sendMessage });
@@ -483,6 +487,10 @@ it("does not dispatch an upload through a replacement while the original AMS cli
     const oldClient = attachmentClient(uploads);
     const newClient = attachmentClient(uploads);
     const sent: string[] = [];
+    jest.mocked(Thread).mockImplementation(function (this: Thread, _endpoint, thread) {
+        this.sendMessage = async () => { sent.push(thread); return { id: "123" }; };
+        return this;
+    });
     jest.mocked(ChatClient).mockImplementation(function (this: ChatClient) {
         this.getChatThreadClient = jest.fn().mockImplementation((thread: string) => ({ sendMessage: async () => { sent.push(thread); return { id: "123" }; } }));
         this.startRealtimeNotifications = jest.fn();
@@ -508,6 +516,10 @@ it("discards the old recovery when a new session reuses the chat ID", async () =
     const uploads: string[][] = [];
     const oldClient = attachmentClient(uploads);
     const newClient = attachmentClient(uploads);
+    jest.mocked(Thread).mockImplementation(function (this: Thread) {
+        this.sendMessage = jest.fn().mockResolvedValue({ id: "123" });
+        return this;
+    });
     jest.mocked(ChatClient).mockImplementation(function (this: ChatClient) {
         this.getChatThreadClient = jest.fn().mockReturnValue({ sendMessage: jest.fn().mockResolvedValue({ id: "123" }) });
         this.startRealtimeNotifications = jest.fn();
@@ -852,6 +864,10 @@ describe("direct attachments after the AMS handshake", () => {
     async function setup() {
         jest.useFakeTimers();
         const send = jest.fn().mockResolvedValue({ id: "123" });
+        jest.mocked(Thread).mockImplementation(function (this: Thread) {
+            this.sendMessage = send;
+            return this;
+        });
         jest.mocked(ChatClient).mockImplementation(function (this: ChatClient) {
             this.getChatThreadClient = jest.fn().mockReturnValue({ sendMessage: send });
             this.startRealtimeNotifications = jest.fn();
@@ -1011,6 +1027,44 @@ describe("direct attachments after the AMS handshake", () => {
         expect(send).toHaveBeenCalledTimes(1);
         expect(failure.mock.calls.filter(([data]) => data?.Event === failEvent(TelemetryEvent.UploadFileAttachment))).toHaveLength(1);
         expect(completion.mock.calls.some(([data]) => data?.Event === completeEvent(TelemetryEvent.UploadFileAttachment))).toBe(false);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it.each(["ECONNRESET", "HTTP 503"])("does not replay the attachment POST on %s in the ACS pipeline", async fault => {
+        jest.spyOn(window, "crypto", "get").mockReturnValue({ ...window.crypto, randomUUID });
+        const { ChatThreadClient } = jest.requireActual<typeof import("@azure/communication-chat")>("@azure/communication-chat");
+        const { createHttpHeaders, RestError } = jest.requireActual<typeof import("@azure/core-rest-pipeline")>("@azure/core-rest-pipeline");
+        const { sdk, upload, replies } = await setup();
+        const attempts = { attachment: [] as string[], ordinary: [] as string[] };
+        const makeThread = (options?: ConstructorParameters<typeof ChatThreadClient>[3]) => new ChatThreadClient("https://acs.test", "chat-A", {
+            getToken: async () => ({ token: "synthetic", expiresOnTimestamp: Date.now() + 3600000 }),
+            dispose: jest.fn()
+        }, {
+            ...options,
+            httpClient: { sendRequest: async request => {
+                const body = JSON.parse(String(request.body));
+                const kind = body.metadata.amsReferences ? "attachment" : "ordinary";
+                attempts[kind].push(request.method);
+                if (fault === "ECONNRESET") throw new RestError("connection lost", { code: fault, request });
+                return { request, status: 503, headers: createHttpHeaders(), bodyAsText: "{}" };
+            } }
+        });
+        Object.assign(sdk["conversation"]!, { chatThreadClient: makeThread() });
+        jest.mocked(Thread).mockImplementation((_endpoint, _thread, _credential, options) => makeThread(options));
+        const rejected = jest.fn();
+        const result = upload().catch(rejected);
+        const control = expect(sdk.sendMessage({ content: "control" })).rejects.toMatchObject({ message: "ChatSDKSendMessageFailed" });
+        await jest.advanceTimersByTimeAsync(0);
+        replies[0]();
+        await jest.advanceTimersByTimeAsync(0);
+        replies[1]();
+        await jest.advanceTimersByTimeAsync(120000);
+        await Promise.all([result, control]);
+        expect(attempts.attachment).toEqual(["POST"]);
+        expect(attempts.ordinary).toEqual(["POST", "POST", "POST", "POST"]);
+        expect(rejected).toHaveBeenCalledWith(expect.objectContaining({
+            message: "ChatSDKSendMessageFailed", exceptionDetails: expect.objectContaining({ deliveryUnknown: true })
+        }));
         await sdk.endChat({ isSessionEnded: true });
     });
 
@@ -1441,14 +1495,16 @@ it.each(["failed restore", "restore", "end then start", "fresh start", "send fai
     const sent: string[][] = [];
     const { AzureCommunicationTokenCredential: Credential } = jest.requireActual<typeof import("@azure/communication-common")>("@azure/communication-common");
     jest.mocked(AzureCommunicationTokenCredential).mockImplementation(options => new Credential(options));
+    jest.mocked(Thread).mockImplementation(function (this: Thread, _endpoint, thread, credential) {
+        this.sendMessage = async () => {
+            sent.push([thread, (await credential.getToken()).token]);
+            if (transition === "send fails" && thread === "chat-A") throw new Error("Send failed");
+            return { id: "123" };
+        };
+        return this;
+    });
     jest.mocked(ChatClient).mockImplementation(function (this: ChatClient, endpoint, credential) {
-        this.getChatThreadClient = jest.fn().mockImplementation((thread: string) => ({
-            sendMessage: async () => {
-                sent.push([thread, (await credential.getToken()).token]);
-                if (transition === "send fails" && thread === "chat-A") throw new Error("Send failed");
-                return { id: "123" };
-            }
-        }));
+        this.getChatThreadClient = jest.fn().mockImplementation((thread: string) => new Thread(endpoint, thread, credential));
         this.stopRealtimeNotifications = jest.fn();
         this.startRealtimeNotifications = async () => {
             if (endpoint === "https://b.test" && failJoin) throw new Error("Join failed");
@@ -1556,6 +1612,10 @@ it.each([
     const uploads: string[][] = [];
     const sent: string[] = [];
     const clients: FramedClient[] = [];
+    jest.mocked(Thread).mockImplementation(function (this: Thread, _endpoint, thread) {
+        this.sendMessage = async () => { sent.push(thread); return { id: "123" }; };
+        return this;
+    });
     jest.mocked(ChatClient).mockImplementation(function (this: ChatClient, endpoint) {
         this.getChatThreadClient = jest.fn().mockImplementation((thread: string) => ({ sendMessage: async () => { sent.push(thread); return { id: "123" }; } }));
         this.startRealtimeNotifications = async () => {

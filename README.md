@@ -638,7 +638,7 @@ In a browser using the V2 AMS iframe, the SDK waits up to **2 minutes** to creat
 
 If the final V2 message send fails, `uploadFileAttachment()` rejects with `ChatSDKSendMessageFailed` instead of resolving with an empty object. **Check `exceptionDetails.deliveryUnknown` before retrying.** When true, check the original conversation first to avoid duplicates. This includes a lost connection, HTTP 408, 499 or 5xx, a missing reply after **2 minutes** (`AttachmentSendTimeout`), and a response without a usable message ID (`AttachmentSendUnconfirmed`). A network error may have a transport `code` or no code at all. Aborting a request cannot recall a message already accepted by the service.
 
-For a refusal such as HTTP 400, `deliveryUnknown` is false. The SDK preserves `httpResponseStatusCode`, `code` and `retryAfterMs` when available. Without `AbortController`, the SDK rejects with code `AttachmentSendUnavailable` before sending the final chat message. The file may already have uploaded to AMS.
+For a refusal such as HTTP 400, `deliveryUnknown` is false. The SDK preserves `httpResponseStatusCode`, `code` and `retryAfterMs` when available. It disables automatic transport retries for the final direct attachment message, without changing the existing credential recovery after a confirmed 401. Without `AbortController`, the SDK rejects with code `AttachmentSendUnavailable` before sending the final chat message. The file may already have uploaded to AMS.
 
 ### Download File Attachment
 
