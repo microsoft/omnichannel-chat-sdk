@@ -1,11 +1,18 @@
 import { ChatSDKError, ChatSDKErrorName } from "../core/ChatSDKError";
 import type { AmsClient } from "../types/config";
+import { withTimeout } from "./authTokenPreflight";
+
+// Allow a minute for credential renewal plus a minute for a control request. Byte
+// transfers have no progress events; allow 10 MiB at 20 KiB/s with some headroom.
+export const attachmentRequestTimeoutMs = 120000;
+const attachmentTransferTimeoutMs = 600000;
+type FramedRequest = "AMSCreateObject" | "AMSUploadDocument" | "AMSGetViewStatus" | "AMSGetView";
 
 // FramedClient.dispose clears response callbacks. Keep the frame until its last transfer settles.
 export default class AttachmentOperations {
     private pending = 0;
     private retired = false;
-    private client: AmsClient = null;
+    private disposeWhenIdle: AmsClient = null;
 
     public async run<T>(operation: () => Promise<T>): Promise<T> {
         if (this.retired) throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
@@ -18,9 +25,24 @@ export default class AttachmentOperations {
         }
     }
 
+    // FramedClient declares Promise<void> for the same payloads returned by FramedlessClient.
+    public waitForResponse<T>(client: NonNullable<AmsClient>, stage: FramedRequest, response: Promise<T> | Promise<void>, shared = true): Promise<T | void> {
+        if (!("dispose" in client)) return response;
+        const bytes = stage === "AMSUploadDocument" || stage === "AMSGetView";
+        const timeout = new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded, undefined, {
+            response: stage, cancellationReason: "timeout"
+        });
+        return withTimeout<T | void>(response, bytes ? attachmentTransferTimeoutMs : attachmentRequestTimeoutMs, timeout).catch(error => {
+            // AMS 1.0.0 has no per-request cancellation. Once idle, dispose clears
+            // lost callbacks; the same client handshakes again on its next request.
+            if (error === timeout && shared && !this.retired) this.disposeWhenIdle = client;
+            throw error;
+        });
+    }
+
     public retire(client: AmsClient): void {
         this.retired = true;
-        this.client = client;
+        this.disposeWhenIdle = client;
         this.disposeIfIdle();
     }
 
@@ -29,8 +51,8 @@ export default class AttachmentOperations {
     }
 
     private disposeIfIdle(): void {
-        if (this.pending || !this.client) return;
-        if ("dispose" in this.client) this.client.dispose();
-        this.client = null;
+        if (this.pending || !this.disposeWhenIdle) return;
+        if ("dispose" in this.disposeWhenIdle) this.disposeWhenIdle.dispose();
+        this.disposeWhenIdle = null;
     }
 }

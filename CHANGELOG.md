@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- **Fixed:** V2 attachment uploads and downloads now reject on missing AMS iframe responses, and uploads reject on a failed or unanswered final send instead of reporting success or hanging.
+
 ## [2.2.0] - 2026-12-23
 
 This release uses 2.2.0 because it retains existing entry points and error names and corrects how the SDK classifies saved-chat lookup failures. A transient failure does not invalidate a saved chat. Review the error mappings and the download limits after `endChat()` before upgrading.

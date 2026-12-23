@@ -27,6 +27,7 @@ import createOmnichannelStreamingMessage from "../../utils/createOmnichannelStre
 import { defaultMessageTags } from "./MessageTags";
 import { getMessageVersion, isMessageEdited, isNewerMessageVersion, MessageUpdateTracker } from "../../utils/messageUpdates";
 import { getSendErrorDiagnostics } from "../../utils/sendErrorDiagnostics";
+import { withTimeout } from "../../utils/authTokenPreflight";
 
 enum ACSClientEvent {
     InitializeACSClient = 'InitializeACSClient',
@@ -648,7 +649,7 @@ export class ACSConversation {
         }
     }
 
-    public async sendMessage(message: ChatSDKMessage, thread = this.chatThreadClient): Promise<OmnichannelMessage> {
+    public async sendMessage(message: ChatSDKMessage, thread = this.chatThreadClient, timeoutMs?: number): Promise<OmnichannelMessage> {
         this.logger?.startScenario(ACSClientEvent.SendMessage);
 
         if (!message.metadata) {
@@ -668,8 +669,12 @@ export class ACSConversation {
             }
         }
 
+        const timeout = { code: "AttachmentSendTimeout" };
+        const controller = timeoutMs && typeof AbortController !== "undefined" ? new AbortController() : undefined;
         try {
-            const response = await thread?.sendMessage(sendMessageRequest, sendMessageOptions);
+            if (timeoutMs && !thread) throw new Error("Missing attachment thread");
+            const send = thread?.sendMessage(sendMessageRequest, controller ? { ...sendMessageOptions, abortSignal: controller.signal } : sendMessageOptions);
+            const response = timeoutMs && send ? await withTimeout(send, timeoutMs, timeout) : await send;
             this.logger?.completeScenario(ACSClientEvent.SendMessage);
 
             if (response?.id) {
@@ -689,6 +694,8 @@ export class ACSConversation {
                 });
             }
         } catch (error) {
+            // Abort only after the timeout wins, so a synchronous AbortError cannot mask ambiguous delivery.
+            if (error === timeout) controller?.abort();
             const diagnostics = getSendErrorDiagnostics(error);
             const exceptionDetails = {
                 response: 'SendMessageFailed'

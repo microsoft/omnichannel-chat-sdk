@@ -514,15 +514,22 @@ fileSelector.setAttribute('multiple', 'true'); // Allow multiple file inputs (op
 fileSelector.click();
 
 fileSelector.onchange = async (event) => {
-    [...event.target.files].forEach((file) => {
+    await Promise.all([...event.target.files].map(async (file) => {
         const fileExtension = extractFileExtension(file.name);
         const supportedFileExtensions = allowedFileExtensions.toLowerCase().split(',');
         const isFileEmpty = parseInt(file.size) === 0;
         const validFileSize = isValidAttachmentFileSize(maxUploadFileSize, file.size);
         const validFileExtension = isValidAttachmentFileExtension(supportedFileExtensions, fileExtension);
 
-        if (!isFileEmpty && validFileSize && validFileExtension) {
-            chatSDK?.uploadFileAttachment(file);
+        if (isFileEmpty || !validFileSize || !validFileExtension) return;
+
+        try {
+            await chatSDK.uploadFileAttachment(file);
+        } catch (error) {
+            console.error(error?.code === 'AttachmentSendTimeout'
+                ? 'Delivery unknown. Check the conversation before trying again.'
+                : 'Attachment upload failed.');
+            return;
         }
 
         const fileReader = new FileReader();
@@ -530,7 +537,7 @@ fileSelector.onchange = async (event) => {
         fileReader.onloadend = () => {
             // Display Attachment
         }
-    });
+    }));
 }
 ```
 

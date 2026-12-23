@@ -634,9 +634,17 @@ await chatSDK.uploadFileAttachment(fileInfo);
 
 In V2, an accepted upload stays with its original chat and sign-in through the final message. A new sign-in cannot retry that upload with the new credentials.
 
+In a browser using the V2 AMS iframe, the SDK waits up to **2 minutes** to create the file reference and **10 minutes** to upload the bytes. These are separate deadlines, not inactivity timers. AMS does not report progress. A missing reply rejects with `AttachmentClientNotLoaded` and `exceptionDetails.cancellationReason` set to `timeout`. The SDK does not send the attachment message after that timeout. The iframe resets once other transfers finish and reloads on demand.
+
+If the final V2 message send fails, `uploadFileAttachment()` rejects with `ChatSDKSendMessageFailed` instead of resolving with an empty object. Check `httpResponseStatusCode` for a service refusal. If the send has not settled after **2 minutes**, `code` is `AttachmentSendTimeout`. **Delivery is unknown**: check the original conversation before retrying. Aborting the request cannot recall a message already accepted by the service.
+
 ### Download File Attachment
 
 It downloads the file attachment of the incoming message as a Blob response.
+
+With the V2 AMS iframe, the SDK waits up to **2 minutes** for view status and **10 minutes** for file bytes. A missing reply rejects with `DownloadFileAttachmentFailed` and no scan failure `reason`. A late status reply cannot start a download. Retry the download explicitly if the chat still has access.
+
+These deadlines apply to `uploadFileAttachment()` and `downloadFileAttachment()`, not to Web Chat adapter transfers or scan polling. A direct timeout leaves other operations on the shared iframe running. If an adapter request never receives a reply, it can remain pending and delay iframe cleanup.
 
 In V2, you can download attachments from the last joined chat after `endChat()` only if the SDK knows the token's absolute expiry. The SDK uses the numeric JWT `exp` and the renewal response's `ExpiresOn`, whichever comes first. It does not restart `ExpiresIn`. If the expiry is unknown, the SDK now discards the download credential at chat end. Download these files before you end the chat.
 

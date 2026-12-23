@@ -21,6 +21,9 @@ import platform from "../src/utils/platform";
 import AMSFileScanner from "../src/external/ACSAdapter/AMSFileScanner";
 import AttachmentOperations from "../src/utils/AttachmentOperations";
 import { ACSConversation } from "../src/core/messaging/ACSClient";
+import AriaTelemetry from "../src/telemetry/AriaTelemetry";
+import { completeEvent, failEvent } from "../src/telemetry/EventMarker";
+import TelemetryEvent from "../src/telemetry/TelemetryEvent";
 import { randomUUID } from "node:crypto";
 
 jest.mock("@azure/communication-chat", () => ({ ChatClient: jest.fn(), ChatThreadClient: jest.fn() }));
@@ -70,6 +73,11 @@ async function startChatA(useParallelLoad = false) {
 }
 
 async function setupAttachmentRestore(parallel: boolean, onJoin: () => Promise<void>) {
+    // Uploads with renewal enabled use their own thread rather than the chat client's shared one.
+    jest.mocked(Thread).mockImplementation(function (this: Thread) {
+        this.sendMessage = jest.fn().mockResolvedValue({ id: "123" });
+        return this;
+    });
     jest.mocked(ChatClient).mockImplementation(function (this: ChatClient) {
         this.getChatThreadClient = jest.fn().mockReturnValue({ sendMessage: jest.fn() });
         this.startRealtimeNotifications = onJoin;
@@ -832,6 +840,197 @@ it("waits for a new AMS iframe handshake before downloading from an ended chat",
     expect(iframe.isConnected).toBe(false);
 });
 
+describe("direct attachments after the AMS handshake", () => {
+    const file = new File(["data"], "private.txt");
+    const metadata = { id: "file", type: "text/plain" };
+    const blob = new Blob(["download"]);
+    const { CreateObject, UploadDocument, GetViewStatus, GetView } = PostMessageEventName;
+    let client: FramedClient;
+
+    afterEach(() => client?.dispose());
+
+    async function setup() {
+        jest.useFakeTimers();
+        const send = jest.fn().mockResolvedValue({ id: "123" });
+        jest.mocked(ChatClient).mockImplementation(function (this: ChatClient) {
+            this.getChatThreadClient = jest.fn().mockReturnValue({ sendMessage: send });
+            this.startRealtimeNotifications = jest.fn();
+            this.stopRealtimeNotifications = jest.fn();
+            return this;
+        });
+        jest.mocked(createAMSClient).mockImplementation(
+            jest.requireActual<typeof import("@microsoft/omnichannel-amsclient")>("@microsoft/omnichannel-amsclient").default
+        );
+        const requests: PostMessageEventName[] = [];
+        const replies: Array<(success?: boolean) => void> = [];
+        const handshake = () => {
+            const iframe = document.head.querySelector("iframe");
+            if (!iframe?.contentWindow) throw new Error("Missing AMS iframe");
+            const source = iframe.contentWindow;
+            const url = new URL(iframe.src);
+            const respond = (data: object, success = true) => window.dispatchEvent(new MessageEvent("message", {
+                source, origin: url.origin, data: { ...data, eventType: PostMessageEventType.Response,
+                    eventStatus: success ? PostMessageEventStatus.Success : PostMessageEventStatus.Failure }
+            }));
+            jest.spyOn(source, "postMessage").mockImplementation(data => {
+                if (data.eventName === PostMessageEventName.SkypeTokenAuth) return void respond(data);
+                requests.push(data.eventName);
+                const response = data.eventName === GetView ? blob : data.eventName === GetViewStatus
+                    ? { view_location: "view", scan: { status: "passed" } } : metadata;
+                replies.push((success = true) => { respond({ ...data, response, error: { status: 403 } }, success); });
+            });
+            respond({ clientId: url.searchParams.get("clientId"), eventName: PostMessageEventName.IframeLoaded });
+            return iframe;
+        };
+        const starting = startChatA();
+        await jest.advanceTimersByTimeAsync(0);
+        const frame = handshake();
+        const sdk = await starting;
+        client = sdk.AMSClient as FramedClient;
+        const failure = jest.spyOn(AriaTelemetry, "error");
+        const completion = jest.spyOn(AriaTelemetry, "info");
+        const upload = () => sdk.uploadFileAttachment(file);
+        const download = () => sdk.downloadFileAttachment(metadata, { requireScanVerdict: true });
+        return { sdk, upload, download, frame, handshake, requests, replies, send, failure, completion };
+    }
+
+    it.each([CreateObject, UploadDocument, GetViewStatus, GetView])("bounds a lost %s response and recovers on the next request", async stage => {
+        const { sdk, upload, download, frame, handshake, requests, replies, send, failure, completion } = await setup();
+        const uploading = stage === CreateObject || stage === UploadDocument;
+        const bytes = stage === UploadDocument || stage === GetView;
+        const event = uploading ? TelemetryEvent.UploadFileAttachment : TelemetryEvent.DownloadFileAttachment;
+        const timers = jest.getTimerCount();
+        const rejected = jest.fn();
+        const transfer = uploading ? upload : download;
+        const pending = transfer().catch(rejected);
+        await jest.advanceTimersByTimeAsync(0);
+        if (bytes) replies[0]();
+        await jest.advanceTimersByTimeAsync((bytes ? 600000 : 120000) - 1);
+        expect(requests[requests.length - 1]).toBe(stage);
+        expect(rejected).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        if (uploading) {
+            expect(rejected).toHaveBeenCalledWith(expect.objectContaining({
+                message: "AttachmentClientNotLoaded", exceptionDetails: { response: stage, cancellationReason: "timeout" }
+            }));
+        } else {
+            expect(rejected).toHaveBeenCalledWith(new Error("DownloadFileAttachmentFailed"));
+            expect(rejected.mock.calls[0][0]).not.toHaveProperty("reason");
+        }
+        await pending;
+        expect(frame.isConnected).toBe(false);
+        expect(sdk["conversation"]).toHaveProperty("pendingUploads", 0);
+        expect(failure.mock.calls.filter(([data]) => data?.Event === failEvent(event))).toEqual([
+            expect.arrayContaining([expect.objectContaining({ ExceptionDetails: expect.stringContaining(stage) })])
+        ]);
+        expect(completion.mock.calls.some(([data]) => data?.Event === completeEvent(event))).toBe(false);
+        const late = replies[replies.length - 1];
+        const retry = transfer();
+        await jest.advanceTimersByTimeAsync(0);
+        handshake();
+        await jest.advanceTimersByTimeAsync(0);
+        late();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(send).not.toHaveBeenCalled();
+        expect(requests).toHaveLength(bytes ? 3 : 2);
+        replies[replies.length - 1]();
+        await jest.advanceTimersByTimeAsync(0);
+        replies[replies.length - 1]();
+        if (uploading) await expect(retry).resolves.toMatchObject({ fileMetadata: metadata });
+        else await expect(retry).resolves.toBe(blob);
+        expect(send).toHaveBeenCalledTimes(uploading ? 1 : 0);
+        expect(jest.getTimerCount()).toBe(timers);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it.each([CreateObject, UploadDocument])("ignores late %s without interrupting a slow upload on the same retired frame", async stage => {
+        const { sdk, upload, frame, requests, replies, send, failure, completion } = await setup();
+        const first = expect(upload()).rejects.toMatchObject({ message: "AttachmentClientNotLoaded" });
+        await jest.advanceTimersByTimeAsync(0);
+        if (stage === UploadDocument) {
+            replies[0]();
+            await jest.advanceTimersByTimeAsync(480000);
+        }
+        const late = replies[replies.length - 1];
+        const second = upload();
+        await jest.advanceTimersByTimeAsync(110000);
+        replies[replies.length - 1]();
+        await jest.advanceTimersByTimeAsync(0);
+        const finish = replies[replies.length - 1];
+        const beforeTimeout = requests.slice();
+        await sdk.endChat({ isSessionEnded: true });
+        await jest.advanceTimersByTimeAsync(10000);
+        await first;
+        expect(frame.isConnected).toBe(true);
+        late();
+        await jest.advanceTimersByTimeAsync(580000);
+        expect(requests).toEqual(beforeTimeout);
+        expect(send).not.toHaveBeenCalled();
+        finish();
+        await expect(second).resolves.toMatchObject({ fileMetadata: metadata });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(frame.isConnected).toBe(false);
+        expect(failure.mock.calls.filter(([data]) => data?.Event === failEvent(TelemetryEvent.UploadFileAttachment))).toHaveLength(1);
+        expect(completion.mock.calls.filter(([data]) => data?.Event === completeEvent(TelemetryEvent.UploadFileAttachment))).toHaveLength(1);
+    });
+
+    it("keeps the adapter's download alive when a direct status request times out", async () => {
+        const { sdk, frame, requests, replies, download } = await setup();
+        jest.spyOn(platform, "isNode").mockReturnValue(false);
+        jest.mocked(createACSAdapter).mockReturnValueOnce({ end: jest.fn() });
+        await sdk.createChatAdapter();
+        const manager = jest.mocked(createACSAdapter).mock.calls[0][4];
+        const direct = expect(download()).rejects.toThrow("DownloadFileAttachmentFailed");
+        await jest.advanceTimersByTimeAsync(0);
+        const files = manager.downloadFiles([{ fileId: "other", metadata: { fileName: "other.txt", contentType: "text/plain" } }]);
+        await jest.advanceTimersByTimeAsync(0);
+        replies[1]();
+        await jest.advanceTimersByTimeAsync(120000);
+        await direct;
+        expect(frame.isConnected).toBe(true);
+        replies[0]();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(requests).toEqual([GetViewStatus, GetViewStatus, GetView]);
+        replies[2]();
+        await expect(files).resolves.toMatchObject([{ name: "other.txt", size: blob.size }]);
+        expect(frame.isConnected).toBe(false);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it.each(["AMS failure", "ACS 400", "ACS timeout", "ACS abort"])("rejects %s once without retrying a send", async outcome => {
+        const { sdk, upload, frame, replies, send, failure, completion } = await setup();
+        const late = gate();
+        const timeout = outcome === "ACS timeout" || outcome === "ACS abort";
+        if (outcome === "ACS 400") send.mockRejectedValueOnce({ statusCode: 400, message: "private.txt" });
+        if (outcome === "ACS timeout") send.mockReturnValueOnce(late.promise);
+        if (outcome === "ACS abort") send.mockImplementationOnce((_, { abortSignal }) => new Promise((_, reject) => {
+            abortSignal.addEventListener("abort", () => reject(new Error("AbortError")));
+        }));
+        const rejected = jest.fn();
+        const pending = upload().catch(rejected);
+        await jest.advanceTimersByTimeAsync(0);
+        replies[0]();
+        await jest.advanceTimersByTimeAsync(0);
+        replies[1](outcome !== "AMS failure");
+        await jest.advanceTimersByTimeAsync(timeout ? 120000 : 0);
+        const expected = outcome === "AMS failure" ? { message: "uploadDocument", status: 403 }
+            : { message: "ChatSDKSendMessageFailed", ...(outcome === "ACS 400" ? { httpResponseStatusCode: 400 } : { code: "AttachmentSendTimeout" }) };
+        expect(rejected).toHaveBeenCalledWith(expect.objectContaining(expected));
+        await pending;
+        if (timeout) expect(send.mock.calls[0][1].abortSignal.aborted).toBe(true);
+        late.release();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(send).toHaveBeenCalledTimes(outcome === "AMS failure" ? 0 : 1);
+        expect(frame.isConnected).toBe(true);
+        expect(sdk["conversation"]).toHaveProperty("pendingUploads", 0);
+        const errors = failure.mock.calls.filter(([data]) => data?.Event === failEvent(TelemetryEvent.UploadFileAttachment));
+        expect(errors).toHaveLength(1);
+        expect(JSON.stringify(errors)).not.toContain(file.name);
+        expect(completion.mock.calls.some(([data]) => data?.Event === completeEvent(TelemetryEvent.UploadFileAttachment))).toBe(false);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+});
+
 it.each(["replace", "failed restore", "end then start", "adapter ended", "send fails", "upload fails", "text after failure",
     "sign-in adapter create", "sign-in adapter upload", "sign-in adapter 401", "sign-in direct create", "sign-in direct upload", "sign-in direct 401",
     "renew adapter create", "renew direct create", "sign-in adapter without recovery",
@@ -1090,7 +1289,9 @@ it.each(["replace", "failed restore", "end then start", "adapter ended", "send f
         const beforeSend = reads.length;
         expect(sdk["conversation"]).toHaveProperty("pendingUploads", 1);
         finish.release();
-        const result = await pending;
+        if (direct && transition.endsWith("401")) {
+            await expect(pending).rejects.toMatchObject({ message: "ChatSDKSendMessageFailed", httpResponseStatusCode: 401 });
+        } else await pending;
         await new Promise(resolve => setTimeout(resolve, 0));
         const expected = renew ? "B" : "A";
         expect(reads.slice(beforeSend)).toEqual([`chat-A:${expected}`]);
@@ -1099,8 +1300,7 @@ it.each(["replace", "failed restore", "end then start", "adapter ended", "send f
         expect(sdk["conversation"]).toHaveProperty("pendingUploads", 0);
         expect(OCSDK.prototype.renewChatToken).toHaveBeenCalledTimes(renew ? 1 : 0);
         if (transition.endsWith("401")) {
-            if (direct) expect(result).toEqual({});
-            else expect(errors).toHaveBeenCalledWith(expect.objectContaining({ ErrorType: "EGRESS_SEND_MESSAGE_FAILED", StatusCode: 401 }));
+            if (!direct) expect(errors).toHaveBeenCalledWith(expect.objectContaining({ ErrorType: "EGRESS_SEND_MESSAGE_FAILED", StatusCode: 401 }));
         } else expect(errors).not.toHaveBeenCalled();
         expect(dispose).not.toHaveBeenCalled();
         a.end();
@@ -1264,7 +1464,7 @@ it.each(["failed restore", "restore", "end then start", "fresh start", "send fai
     const finishUpload = replies.get(PostMessageEventName.UploadDocument)!;
     await finishUpload();
     await finishUpload();
-    if (transition === "send fails") await expect(upload).resolves.toEqual({});
+    if (transition === "send fails") await expect(upload).rejects.toMatchObject({ message: "ChatSDKSendMessageFailed" });
     else await expect(upload).resolves.toMatchObject({ fileMetadata: { id: "file" } });
     expect(sent).toEqual([["chat-A", "token-A"]]);
     expect(disposeCredential).toHaveBeenCalledTimes(failJoin ? 0 : 1);
