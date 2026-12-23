@@ -16,17 +16,23 @@ If you need SSO but the URL is missing, check the bot's OAuth connection and tok
 
 For interactive sign-in, use the [standard Web Chat setup](../../README.md#using-botframework-webchat) without intercepting the card. If you customize attachment rendering, [pass OAuth and sign-in cards to Web Chat](../DEVELOPMENT_GUIDE.md#render-adaptive-cards-using-attachment-middleware) so their buttons still work.
 
-For optional SSO, add the following browser middleware to that setup. It handles only a single bot card with one Bot Framework sign-in button. It forwards other actions unchanged and suppresses the prompt only on HTTP 200. A replay of the same sign-in ID shares the first attempt's outcome: one post at most, and one original card on failure.
+For optional SSO, add the following browser middleware to that setup. It intercepts a standalone bot sign-in card **before** Web Chat queues it. On failure, the original queue action reaches Web Chat so it can update both the transcript and suggested actions. Messages with other content pass through unchanged.
 
-Supply two **application functions**, not SDK options:
+Supply these **application functions**, not SDK options:
 
-- `isTrustedPrompt(activity, signInId, sasUrl)` must return `true` synchronously only after verifying the sender, connection and signed URL belong to this bot, customer and prompt. Use trusted configuration to check the exact HTTPS origin and allowed path. Card fields alone aren't proof of trust. If you can't verify them, use interactive sign-in.
-- `getBotToken(signal)` obtains a token for the configured bot connection from your trusted identity provider, or returns `null` if interaction is required. Honor the abort signal. Don't assume the workstream JWT is valid for the bot. Never log tokens, signed URLs, card payloads or raw errors.
+- `getCurrentSession()` returns the same immutable object for the current conversation and signed-in account. Include the account and conversation identifiers, `signal` from a fresh `AbortController`, `oauthOrigin` and `isNewConversation`. **Abort the controller before sign-out, account or conversation changes, or store disposal.** Never reuse the object, even if the same customer returns.
+- `isTrustedPrompt(session, activity, signInId, sasUrl)` must return `true` synchronously only after verifying the sender, connection and signed URL belong to this bot, customer, conversation and prompt. Use trusted configuration to check the exact HTTPS origin and allowed path. Card fields alone aren't proof of trust. If you can't verify them, use interactive sign-in.
+- `getBotToken(session, signal)` obtains a token for the **captured account** and configured bot connection from your trusted identity provider, or returns `null` if interaction is required. Honor the abort signal. Don't use a mutable default account or assume the workstream JWT is valid for the bot. Never log tokens, signed URLs, card payloads or raw errors.
+
+Set `oauthOrigin` from the bot's trusted configuration, for example `https://token.botframework.com` or `https://europe.token.botframework.com` for a [regional endpoint](https://learn.microsoft.com/en-us/azure/bot-service/ref-oauth-redirect-urls?view=azure-bot-service-4.0). This is the sign-in button origin, not authorization to post a token.
+
+Set `isNewConversation` to `true` only for the first store of a new chat. On [reconnect or restore](../../README.md#reconnect-to-existing-chat), including a reload or store replacement, set it to `false` to use interactive sign-in. The in-memory set prevents duplicate posts for a sign-in ID within one store, not across reloads.
 
 ```js
-function readPrompt(activity, isTrustedPrompt) {
+function readPrompt(session, activity, isTrustedPrompt) {
     const cards = activity?.attachments;
     if (activity?.type !== "message" || activity.from?.role !== "bot" ||
+        activity.text || activity.speak || activity.summary || activity.suggestedActions ||
         !Array.isArray(cards) || cards.length !== 1) {
         return null;
     }
@@ -44,12 +50,13 @@ function readPrompt(activity, isTrustedPrompt) {
         const signIn = new URL(buttons[0].value);
         const post = new URL(sasUrl);
         const ids = signIn.searchParams.getAll("signin");
-        if (signIn.origin !== "https://token.botframework.com" || signIn.pathname !== "/api/oauth/signin" ||
+        if (signIn.protocol !== "https:" || signIn.origin !== session.oauthOrigin ||
+            signIn.pathname !== "/api/oauth/signin" ||
             signIn.username || signIn.password || signIn.hash || ids.length !== 1 || !ids[0].trim() ||
             post.protocol !== "https:" || post.username || post.password || post.hash || !post.search) {
             return null;
         }
-        return isTrustedPrompt(activity, ids[0], post.href) === true
+        return isTrustedPrompt(session, activity, ids[0], post.href) === true
             ? { signInId: ids[0], sasUrl: post.href }
             : null;
     } catch {
@@ -58,7 +65,9 @@ function readPrompt(activity, isTrustedPrompt) {
     }
 }
 
-function botSignInMiddleware(isTrustedPrompt, getBotToken) {
+function botSignInMiddleware(getCurrentSession, isTrustedPrompt, getBotToken) {
+    const session = getCurrentSession();
+    const isCurrent = () => session?.signal?.aborted === false && getCurrentSession() === session;
     const handled = new Set();
 
     async function handlePrompt({ signInId, sasUrl }, action, next) {
@@ -68,9 +77,9 @@ function botSignInMiddleware(isTrustedPrompt, getBotToken) {
         handled.add(signInId); // Reserve before awaiting the token or a replay could post twice.
 
         try {
-            const signal = AbortSignal.timeout(10000);
-            const token = await getBotToken(signal);
-            if (typeof token === "string" && token.trim() && !signal.aborted) {
+            const signal = AbortSignal.any([session.signal, AbortSignal.timeout(10000)]);
+            const token = await getBotToken(session, signal);
+            if (typeof token === "string" && token.trim() && !signal.aborted && isCurrent()) {
                 const response = await fetch(sasUrl, {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
@@ -85,27 +94,32 @@ function botSignInMiddleware(isTrustedPrompt, getBotToken) {
                 }
             }
         } catch {
-            console.warn("Bot SSO failed. Using interactive sign-in.");
+            if (isCurrent()) {
+                console.warn("Bot SSO failed. Using interactive sign-in.");
+            }
         }
-        return next(action);
+        if (isCurrent()) {
+            return next(action);
+        }
     }
 
     return () => next => action => {
-        const prompt = action.type === "DIRECT_LINE/INCOMING_ACTIVITY" &&
-            readPrompt(action.payload?.activity, isTrustedPrompt);
+        const prompt = action.type === "DIRECT_LINE/QUEUE_INCOMING_ACTIVITY" &&
+            session?.isNewConversation === true && isCurrent() &&
+            readPrompt(session, action.payload?.activity, isTrustedPrompt);
         return prompt ? handlePrompt(prompt, action, next) : next(action);
     };
 }
 ```
 
-Create the store **once per conversation**, not on every render. Keep the [required message tags middleware](../DEVELOPMENT_GUIDE.md#send-default-channel-message-tags-using-store-middleware). Pass `store` and the unmodified adapter from `await chatSDK.createChatAdapter()` as the `store` and `directLine` props of `ReactWebChat`.
+Create the store once for that session, not on every render. Keep the [required message tags middleware](../DEVELOPMENT_GUIDE.md#send-default-channel-message-tags-using-store-middleware). Pass `store` and the unmodified adapter from `await chatSDK.createChatAdapter()` as the `store` and `directLine` props of `ReactWebChat`.
 
 ```js
 const store = createStore(
     {},
     sendDefaultMessagingTagsMiddleware,
-    botSignInMiddleware(isTrustedPrompt, getBotToken)
+    botSignInMiddleware(getCurrentSession, isTrustedPrompt, getBotToken)
 );
 ```
 
-To check the fallback, try a card with an empty `tokenPostResource`, then simulate a rejected token request or a non-200 response. In each case the original Sign In button should remain usable. A successful post should leave no sign-in prompt.
+To check the fallback, try a card with an empty `tokenPostResource`, then simulate a rejected token request or a non-200 response. In each case the original Sign In button should remain usable. HTTP 200 should leave no sign-in prompt. Switch accounts while a token request is pending: the old attempt must not post or show its card in the new session.
