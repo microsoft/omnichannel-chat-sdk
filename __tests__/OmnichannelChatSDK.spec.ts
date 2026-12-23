@@ -632,9 +632,9 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(chatSDK.localeId).toBe(defaultLocaleId)
         });
 
-        describe('Regional request locales', () => {
+        describe('Regional request locales and pre-chat surveys', () => {
             const originalAdapter = axios.defaults.adapter;
-            const requests: { url: string; body: { locale?: string; OCLocaleCode?: string } }[] = [];
+            const requests: { url: string; body: { locale?: string; OCLocaleCode?: string; preChatResponse?: object } }[] = [];
             const regionalCases = [
                 { localeId: '3084', expected: 'fr-fr' },
                 { localeId: 3084, expected: 'fr-fr' },
@@ -677,14 +677,17 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             });
 
             type RequestConfig = {
-                flag?: boolean | string, surveyFlag?: boolean | string, method?: string, localeId?: string | number, provider?: string | null
+                flag?: boolean | string, surveyFlag?: boolean | string, method?: string, localeId?: string | number, provider?: string | null,
+                preChatSurvey?: object, retryStart?: boolean
             };
-            const createSDK = async ({ flag, surveyFlag, method, localeId = '3084', provider = '600990000' }: RequestConfig) => {
+            const createSDK = async ({ flag, surveyFlag, method, localeId = '3084', provider = '600990000', preChatSurvey, retryStart }: RequestConfig) => {
                 const chatSDK = new OmnichannelChatSDK(omnichannelConfig, {
                     telemetry: { disable: true },
+                    getAuthToken: retryStart ? jest.fn().mockResolvedValueOnce('first-token').mockResolvedValue('fresh-token') : undefined,
                     useCreateConversation: { disable: method === 'sessionInit' }
                 });
                 const config = {
+                    LiveChatConfigAuthSettings: retryStart ? {} : undefined,
                     ChatWidgetLanguage: { msdyn_localeid: localeId },
                     DataMaskingInfo: { setting: { msdyn_maskforcustomer: false } },
                     LcwFcbConfiguration: flag === undefined && surveyFlag === undefined ? undefined : {
@@ -692,6 +695,8 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                         liveChatSurveyRegionalLocaleFallbackEnabled: surveyFlag
                     },
                     LiveWSAndLiveChatEngJoin: {
+                        msdyn_prechatenabled: String(Boolean(preChatSurvey)),
+                        PreChatSurvey: JSON.stringify(preChatSurvey),
                         msdyn_postconversationsurveyenable: 'true',
                         msdyn_surveyprovider: provider,
                         msfp_sourcesurveyidentifier: 'agent-form',
@@ -714,12 +719,84 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                     }
                     if (request.method === 'post') {
                         requests.push({ url, body: JSON.parse(request.data) });
+                        if (retryStart && requests.length === 1) {
+                            throw new axios.AxiosError('Unauthorized', 'ERR_BAD_REQUEST', request, undefined, {
+                                data: {}, status: 401, statusText: 'Unauthorized', headers: {}, config: request
+                            });
+                        }
                     }
                     return { data, status: 200, statusText: 'OK', headers: {}, config: request };
                 };
                 await chatSDK.initialize();
                 return chatSDK;
             };
+
+            describe.each(['createConversation', 'sessionInit'])('pre-chat answers via %s', method => {
+                const submitData = {
+                    Type: 'InputSubmit',
+                    Survey: JSON.stringify({ Name: 'Topic', IsOption: false, Order: 1, IsRequired: true, QuestionText: 'Topic' })
+                };
+                const preChatSurvey = {
+                    type: 'AdaptiveCard', version: '1.3',
+                    body: [{ type: 'Input.Text', id: 'Topic', label: 'Topic', isRequired: true }],
+                    actions: [{ type: 'Action.Submit', title: 'Start chat', data: submitData }]
+                };
+
+                const startWithSurvey = async (retryStart = false) => {
+                    const chatSDK = await createSDK({ method, preChatSurvey, retryStart });
+                    jest.spyOn(chatSDK.OCClient, 'getChatToken').mockResolvedValue({ ChatId: 'chat', Token: 'token', RegionGtms: '{}' });
+                    chatSDK.ACSClient.initialize = jest.fn();
+                    chatSDK.ACSClient.joinConversation = jest.fn();
+                    const card = await chatSDK.getPreChatSurvey();
+                    // Adaptive Cards 3.0.2 Action.Submit merges input values by ID into the action data.
+                    const preChatResponse = { ...card.actions[0].data, [card.body[0].id]: 'Support & returns' };
+                    return { chatSDK, preChatResponse };
+                };
+
+                it.each([
+                    { name: 'submit data alone', initContext: undefined, expected: 'Support & returns' },
+                    { name: 'a locale-only override', initContext: { locale: 'fr-fr' }, expected: 'Support & returns' },
+                    { name: 'an explicit response', initContext: { locale: 'fr-fr', preChatResponse: { ...submitData, Topic: 'Billing' } }, expected: 'Billing' },
+                    { name: 'an explicitly omitted response', initContext: { locale: 'fr-fr', preChatResponse: undefined }, expected: undefined }
+                ])('sends the expected payload with $name', async ({ initContext, expected }) => {
+                    const { chatSDK, preChatResponse } = await startWithSurvey();
+                    const options = { preChatResponse, initContext, browser: 'browser' };
+                    const original = structuredClone(options);
+
+                    await chatSDK.startChat(options);
+
+                    expect(requests).toMatchObject([{
+                        url: expect.stringContaining(method === 'sessionInit' ? '/sessioninit/' : '/conversation'),
+                        body: { locale: initContext ? 'fr-fr' : 'en-us' }
+                    }]);
+                    const { body } = requests[0];
+                    if (expected === undefined) {
+                        expect(body).not.toHaveProperty('preChatResponse');
+                    } else {
+                        expect(body.preChatResponse).toEqual({ ...submitData, Topic: expected });
+                    }
+                    if (initContext) expect(body).not.toHaveProperty('browser');
+                    expect(options).toEqual(original);
+                });
+
+                it('retains answers and context across an authenticated retry', async () => {
+                    const { chatSDK, preChatResponse } = await startWithSurvey(true);
+                    const options = { preChatResponse, customContext: { Order: { value: 'ABC' }, Empty: { value: '' } }, supportsLcwStreaming: true };
+                    const original = structuredClone(options);
+
+                    await chatSDK.startChat(options);
+
+                    expect(requests).toHaveLength(2);
+                    for (const { body } of requests) {
+                        expect(body.preChatResponse).toEqual(original.preChatResponse);
+                        expect(body).toHaveProperty('customContextData', {
+                            Order: { value: 'ABC' },
+                            supportsLcwStreaming: { value: 'true', isDisplayable: false }
+                        });
+                    }
+                    expect(options).toEqual(original);
+                });
+            });
 
             it.each<RequestConfig & { expected: string, locale?: string }>([
                 ...regionalCases.map(test => ({ ...test, method: 'createConversation', flag: true })),

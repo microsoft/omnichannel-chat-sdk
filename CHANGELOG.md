@@ -39,6 +39,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 
 ### Fixed
 
+- `startChat` preserves pre-chat answers across authentication retries and when `initContext` omits `preChatResponse`, without modifying caller inputs.
 - Persistent reconnect discovery and pending authentication now preserve the new sign-in's nonce. A late renewal cannot replace an accepted upload's credential after chat end or replacement.
 - A sign-in change now isolates pending authentication, renewal, and authenticated requests. Explicit saved reads can finish after a same-user chat replacement without changing the new session. Direct and Web Chat uploads keep the original sign-in through AMS transfer and the final ACS send. A failed upload cannot retry as the new user.
 - Concurrent `getChatToken(false)` calls in the same chat return the first successful refresh without overwriting its session key or nonce. Overlapping authentication refreshes across sessions report separate telemetry results.
