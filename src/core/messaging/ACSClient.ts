@@ -675,6 +675,9 @@ export class ACSConversation {
             if (timeoutMs && !thread) throw new Error("Missing attachment thread");
             const send = thread?.sendMessage(sendMessageRequest, controller ? { ...sendMessageOptions, abortSignal: controller.signal } : sendMessageOptions);
             const response = timeoutMs && send ? await withTimeout(send, timeoutMs, timeout) : await send;
+            if (timeoutMs && (typeof response?.id !== "string" || !response.id.trim())) {
+                throw Object.assign(new Error("Missing attachment message ID"), { code: "AttachmentSendUnconfirmed" });
+            }
             this.logger?.completeScenario(ACSClientEvent.SendMessage);
 
             if (response?.id) {

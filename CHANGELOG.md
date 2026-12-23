@@ -4,8 +4,6 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- **Fixed:** V2 attachment uploads and downloads now reject on missing AMS iframe responses, and uploads reject on a failed or unanswered final send instead of reporting success or hanging.
-
 ## [2.2.0] - 2026-12-23
 
 This release uses 2.2.0 because it retains existing entry points and error names and corrects how the SDK classifies saved-chat lookup failures. A transient failure does not invalidate a saved chat. Review the error mappings and the download limits after `endChat()` before upgrading.
@@ -21,6 +19,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 
 ### Changed
 
+- **Direct V2 attachments:** Catch `AttachmentClientNotLoaded` on an AMS iframe upload timeout and `DownloadFileAttachmentFailed` on a download timeout. A failed final message send now rejects `uploadFileAttachment()` with `ChatSDKSendMessageFailed` instead of resolving with `{}`. If `code` is `AttachmentSendTimeout` or `AttachmentSendUnconfirmed` (no usable message ID), delivery is unknown. The SDK does not replay these sends. Check the original conversation before retrying to avoid duplicates.
 - If an explicit sign-in change cancels `emailLiveChatTranscript` before dispatch, the promise rejects with `AuthenticationFailure`. The SDK sends no request. After dispatch, an HTTP error can still resolve the promise. OCSDK can retry transport failures such as HTTP 503.
 - **Breaking change for hosts with a restrictive Content Security Policy (CSP):** AMS Client 1.0.0 loads `livechatwidget/amsclient/1.0.0/iframe.html` from the supported regional widget snippet origin. Standard Live Chat Widget hosts that already allow that origin in `frame-src` need no change for this iframe. Permission in `script-src` alone does not permit the iframe. Before upgrading, allow that origin in `frame-src`. For missing or unsupported snippets or `disableAMSRegionBasedUrl: true`, allow `https://oc-cdn-ocprod.azureedge.net` instead. The old `comms.omnichannelengagementhub.com` origin alone no longer works. A blocked iframe can cause sequential SDK initialization to fail. Parallel initialization continues and records the attachment client failure.
 - **Saved chat recovery:** If `startChat({ liveChatContext })` reports `ConversationDetailsRetrievalFailure` after a transient non-404 lookup failure, keep the nonempty saved context. On reload, retry the same chat with that context. Clear it only for a confirmed invalid chat (including HTTP 404) or a closed chat.
