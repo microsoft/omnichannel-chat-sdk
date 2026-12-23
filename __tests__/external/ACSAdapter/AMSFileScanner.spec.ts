@@ -242,7 +242,7 @@ describe("AMSFileScanner", () => {
         client.getView = jest.fn().mockRejectedValueOnce(new Error("bytes unavailable")).mockReturnValue(bytes);
         const sleep = jest.spyOn(WebUtils, "sleep").mockResolvedValue(undefined);
         const scanner = new AMSFileScanner(client);
-        scanner.end();
+        scanner["test"] = true;
         const metadata = { id: "file", name: "scan.txt", type: "text/plain" };
         const next = jest.fn(() => { throw new Error("subscriber failed"); });
         const activity = { attachments: [{ name: metadata.name }], channelData: { fileScan: [{ status: "in progress" }], attachmentSizes: [0] } };

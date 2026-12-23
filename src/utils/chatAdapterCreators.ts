@@ -218,7 +218,8 @@ const createACSAdapter = async (optionalParams: ChatAdapterOptionalParams, chatS
             if (!close) continue;
             adapter[method] = () => {
                 ended = true;
-                if (method === "end" && scanFiles) adapter.fileManager.fileScanner.end();
+                // The adapter getter is empty until realtime initialization finishes.
+                if (scanFiles) fileManager.fileScanner.end();
                 return close.call(adapter);
             };
         }
