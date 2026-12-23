@@ -224,7 +224,7 @@ export const createChatTokenUnauthorizedRecoveryPolicy = (recovery: ChatTokenUna
             if (credential?.isDisposed) throw new Error("Chat credential disposed");
             if (sameSignIn && !sameSignIn()) return next(request);
             const signIn = recovery.signIn;
-            const stopped = () => credential?.isRecoveryStopped || signIn !== recovery.signIn;
+            const stopped = () => request.abortSignal?.aborted || credential?.isRecoveryStopped || signIn !== recovery.signIn;
             let sentToken = getBearerToken(request);
             if (sentToken) {
                 const selectedToken = recovery.selectToken(sentToken);

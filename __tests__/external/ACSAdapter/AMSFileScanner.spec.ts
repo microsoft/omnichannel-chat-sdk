@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import AMSFileScanner from '../../../src/external/ACSAdapter/AMSFileScanner';
+import FramedlessClient from '@microsoft/omnichannel-amsclient/lib/FramedlessClient';
 import WebUtils from '../../../src/utils/WebUtils';
 import activityUtils from '../../../src/external/ACSAdapter/activityUtils';
 
@@ -231,6 +232,44 @@ describe("AMSFileScanner", () => {
         expect(sampleScanResult.next).toHaveBeenCalledWith(sampleScanResult.activity);
         expect(sampleScanResult.activity.channelData.fileScan).toEqual(fileScan);
         expect(sampleScanResult.activity.channelData.fileScan[0].status).toEqual(sampleViewStatusResponse.scan.status);
+    });
+
+    it("coalesces frameless polls while downloading and does not notify a throwing subscriber twice", async () => {
+        let finish!: (blob: Blob) => void;
+        const bytes = new Promise<Blob>(resolve => { finish = resolve; });
+        const client = new FramedlessClient();
+        client.getViewStatus = jest.fn().mockResolvedValue({ scan: { status: "passed" }, view_location: "view" });
+        client.getView = jest.fn().mockRejectedValueOnce(new Error("bytes unavailable")).mockReturnValue(bytes);
+        const sleep = jest.spyOn(WebUtils, "sleep").mockResolvedValue(undefined);
+        const scanner = new AMSFileScanner(client);
+        scanner.end();
+        const metadata = { id: "file", name: "scan.txt", type: "text/plain" };
+        const next = jest.fn(() => { throw new Error("subscriber failed"); });
+        const activity = { attachments: [{ name: metadata.name }], channelData: { fileScan: [{ status: "in progress" }], attachmentSizes: [0] } };
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        const attachments = jest.spyOn(activityUtils, "getAttachments").mockResolvedValue([{ name: metadata.name }]);
+        try {
+            scanner.addOrUpdateFile(metadata.id, metadata, { status: "in progress" });
+            scanner.addActivity(metadata.id, activity);
+            scanner.addNext(metadata.id, next);
+            const poll = () => scanner.scanFileCallback(scanner.retrieveFileScanResult(metadata.id)!, metadata.id);
+            await poll();
+            expect(next).not.toHaveBeenCalled();
+            const pending = poll();
+            await Promise.resolve();
+            const overlapping = poll();
+            finish(new Blob(["data"]));
+            await Promise.all([pending, overlapping]);
+            await poll();
+            expect(client.getViewStatus).toHaveBeenCalledTimes(2);
+            expect(client.getView).toHaveBeenCalledTimes(2);
+            expect(next).toHaveBeenCalledTimes(1);
+            expect(scanner.retrieveFileScanResult(metadata.id)?.scan.status).toBe("passed");
+        } finally {
+            error.mockRestore();
+            attachments.mockRestore();
+            sleep.mockRestore();
+        }
     });
 
     it("AMSFileScanner.end() should set internal attribute shouldQueueScan to false", () => {

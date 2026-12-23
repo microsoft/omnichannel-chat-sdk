@@ -10,6 +10,8 @@
  */
 interface ChatSDKExceptionDetails {
     response: string;
+    /** A final V2 attachment send may have succeeded. Check the conversation before retrying. */
+    deliveryUnknown?: boolean;
     message?: string;
     errorObject?: string;
     // Tier 1 telemetry fields (ADO 6373382)

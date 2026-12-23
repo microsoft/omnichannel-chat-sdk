@@ -303,6 +303,26 @@ describe("chatTokenUnauthorizedRecovery", () => {
             expect(params.refreshToken).toHaveBeenCalledTimes(1);
         });
 
+        it("does not replay an attachment send that timed out during 401 recovery", async () => {
+            const controller = new AbortController();
+            const recovery = createRecovery({ recover: async () => {
+                controller.abort();
+                return renewedToken;
+            } });
+            const request = createPipelineRequest({
+                url: "https://example.invalid/chat/messages",
+                method: "POST",
+                headers: createHttpHeaders({ Authorization: `Bearer ${initialToken}` }),
+                body: "{}",
+                abortSignal: controller.signal
+            });
+            const next = jest.fn(async () => ({ request, status: 401, headers: createHttpHeaders() }));
+            const response = await createChatTokenUnauthorizedRecoveryPolicy(recovery).policy.sendRequest(request, next);
+
+            expect(response.status).toBe(401);
+            expect(next).toHaveBeenCalledTimes(1);
+        });
+
         it("runs on every attempt", () => {
             const { policy, position } = createChatTokenUnauthorizedRecoveryPolicy(createRecovery());
 

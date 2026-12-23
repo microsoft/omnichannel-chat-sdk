@@ -632,9 +632,21 @@ await chatSDK.uploadFileAttachment(fileInfo);
 
 In V2, an accepted upload stays with its original chat and sign-in through the final message. A new sign-in cannot retry that upload with the new credentials.
 
+In a browser using the V2 AMS iframe, the SDK waits up to **2 minutes** to create the file reference. The byte transfer has a separate, size-based deadline. A missing reply rejects with `AttachmentClientNotLoaded` and `exceptionDetails.cancellationReason` set to `timeout`. The SDK does not send the attachment message after that timeout.
+
+For both uploads and downloads, the byte deadline is **at least 10 minutes**. The SDK allows 2 minutes plus transfer time at 20 KiB/s, capped at **111 minutes 13.6 seconds** for the [128 MB attachment limit](https://learn.microsoft.com/en-us/dynamics365/customer-service/administer/enable-file-attachments). It uses the largest valid byte count from the file and its data buffer for uploads, or the attachment metadata and AMS view and content lengths for downloads. If no positive size is available, the SDK uses the maximum budget. These are deadlines for each response, not inactivity timers: AMS does not report progress.
+
+If the final V2 message send fails, `uploadFileAttachment()` rejects with `ChatSDKSendMessageFailed` instead of resolving with an empty object. **Check `exceptionDetails.deliveryUnknown` before retrying.** When true, check the original conversation first to avoid duplicates. This includes a lost connection, HTTP 408, 499 or 5xx, a missing reply after **2 minutes** (`AttachmentSendTimeout`), and a response without a usable message ID (`AttachmentSendUnconfirmed`). A network error may have a transport `code` or no code at all. Aborting a request cannot recall a message already accepted by the service.
+
+For a refusal such as HTTP 400, `deliveryUnknown` is false. The SDK preserves `httpResponseStatusCode`, `code` and `retryAfterMs` when available. It disables automatic transport retries for the final direct attachment message, without changing the existing credential recovery after a confirmed 401. Without `AbortController`, the SDK rejects with code `AttachmentSendUnavailable` before sending the final chat message. The file may already have uploaded to AMS.
+
 ### Download File Attachment
 
 It downloads the file attachment of the incoming message as a Blob response.
+
+With the V2 AMS iframe, the SDK waits up to **2 minutes** for view status and uses the [size-based deadline](#upload-file-attachment) for file bytes. A missing reply rejects with `DownloadFileAttachmentFailed` and no scan failure `reason`. A late status reply cannot start a download. Retry the download explicitly if the chat still has access.
+
+Web Chat file transfers and scan polling use the same deadlines for replies from the shared AMS iframe. A timeout does not cancel another transfer or count as a passed scan. If Web Chat gets a passed verdict but cannot retrieve the bytes, the next scan poll checks the verdict again before retrying the download. The iframe resets after outstanding work finishes and reloads on demand. These deadlines do not cover frameless HTTP requests, local file preparation, or the adapter's final message send.
 
 In V2, you can download attachments from the last joined chat after `endChat()` only if the SDK knows the token's absolute expiry. The SDK uses the numeric JWT `exp` and the renewal response's `ExpiresOn`, whichever comes first. It does not restart `ExpiresIn`. If the expiry is unknown, the SDK now discards the download credential at chat end. Download these files before you end the chat.
 

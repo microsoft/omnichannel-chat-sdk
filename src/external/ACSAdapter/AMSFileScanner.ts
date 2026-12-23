@@ -1,4 +1,5 @@
 import { AMSViewScanStatus } from "./AMSFileManager";
+import type AMSViewStatusResponse from "@microsoft/omnichannel-amsclient/lib/AMSViewStatusResponse";
 import FileMetadata from "@microsoft/omnichannel-amsclient/lib/FileMetadata";
 import type { AmsClient } from "../../types/config";
 import AttachmentOperations from "../../utils/AttachmentOperations";
@@ -31,6 +32,7 @@ class AMSFileScanner {
     private shouldQueueScan: boolean;
     private test: boolean;
     private options: AMSFileScannerOptions;
+    private readonly pendingScans = new Set<string>();
 
     constructor(amsClient: AmsClient, options: AMSFileScannerOptions = {}, private readonly operations = new AttachmentOperations()) {
         this.amsClient = amsClient;
@@ -86,7 +88,14 @@ class AMSFileScanner {
             this.end();
             return;
         }
-        return this.operations.run(() => this.scanFile(scanResult, id));
+        // Keep one poll per file while its verdict and bytes are still pending.
+        if (this.operations.isResetPending || this.pendingScans.has(id)) return;
+        this.pendingScans.add(id);
+        try {
+            await this.operations.run(() => this.scanFile(scanResult, id));
+        } finally {
+            this.pendingScans.delete(id);
+        }
     }
 
     private async scanFile(scanResult: FileScanResult, id: string): Promise<void> {
@@ -94,17 +103,18 @@ class AMSFileScanner {
 
         if (scan?.status === AMSViewScanStatus.INPROGRESS && this.amsClient) {
             try {
-                const response: any = await this.amsClient.getViewStatus(fileMetadata); // eslint-disable-line @typescript-eslint/no-explicit-any
+                const response = await this.operations.waitForResponse(this.amsClient, "AMSGetViewStatus",
+                    this.amsClient.getViewStatus(fileMetadata)) as AMSViewStatusResponse & { scan: FileScanResponse };
                 const { view_location, scan } = response;
 
-                this.addOrUpdateFile(id, scanResult.fileMetadata, scan);
-
-                if (scan.status === AMSViewScanStatus.PASSED && next && activity) {
-                    await this.renderAttachmentActivity(scanResult, view_location);
-                }
-
-                if (scan.status === AMSViewScanStatus.MALWARE && next && activity) {
-                    await this.renderMalwareActivity(scanResult);
+                if (scan.status === AMSViewScanStatus.PASSED) {
+                    // A failed byte request must leave the entry eligible for a fresh verdict next poll.
+                    if (next && activity) await this.renderAttachmentActivity(scanResult, view_location, response, id);
+                } else {
+                    this.addOrUpdateFile(id, fileMetadata, scan);
+                    if (scan.status === AMSViewScanStatus.MALWARE && next && activity) {
+                        await this.renderMalwareActivity(scanResult);
+                    }
                 }
             } catch (e) {
                 console.error(e);
@@ -126,19 +136,6 @@ class AMSFileScanner {
         this.shouldQueueScan = false;
     }
 
-    private async retrieveFileBlob(fileMetadata: FileMetadata, view_location: any) { // eslint-disable-line @typescript-eslint/no-explicit-any
-        if (!this.amsClient) throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
-        let blob: any; // eslint-disable-line @typescript-eslint/no-explicit-any
-
-        try {
-            blob = await this.amsClient.getView(fileMetadata, view_location);
-        } catch (error) {
-            console.error(error);
-        }
-
-        return blob;
-    }
-
     private async addAttachmentToActivity(activity: any, file: File) { // eslint-disable-line @typescript-eslint/no-explicit-any
         const attachmentData = await activityUtils.getAttachments([file]);
         const attachmentSizes = await activityUtils.getAttachmentSizes([file]);
@@ -147,9 +144,12 @@ class AMSFileScanner {
         activity.channelData.attachmentSizes[index] = attachmentSizes[0];
     }
 
-    public async renderAttachmentActivity(scanResult: FileScanResult, view_location: any): Promise<void> { // eslint-disable-line @typescript-eslint/no-explicit-any
+    public async renderAttachmentActivity(scanResult: FileScanResult, view_location: string,
+        status?: AMSViewStatusResponse & { scan?: FileScanResponse }, id = scanResult.fileMetadata.id): Promise<void> {
         const { fileMetadata, next, activity } = scanResult;
-        const blob = await this.retrieveFileBlob(fileMetadata, view_location);
+        if (!this.amsClient) throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
+        const blob = await this.operations.waitForResponse(this.amsClient, "AMSGetView",
+            this.amsClient.getView(fileMetadata, view_location), { size: fileMetadata.size, status }) as Blob;
         const file = new File([blob], fileMetadata.name as string, { type: fileMetadata.type });
 
         await this.addAttachmentToActivity(activity, file);
@@ -166,6 +166,8 @@ class AMSFileScanner {
             });
         }
 
+        // Commit before notifying Web Chat so a throwing subscriber cannot repeat delivery.
+        if (status?.scan) this.addOrUpdateFile(id, fileMetadata, status.scan);
         next(activity); // Send updated activity to webchat
     }
 

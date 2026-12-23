@@ -120,10 +120,10 @@ export const getAuthTokenRefreshFailureReason = (error: unknown): string => {
 /**
  * Resolves with the result of the promise, or rejects when it does not settle within the timeout.
  */
-export const withTimeout = <T>(promise: Promise<T>, timeoutInMs: number): Promise<T> => {
+export const withTimeout = <T>(promise: Promise<T>, timeoutInMs: number, timeoutError?: unknown): Promise<T> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(authTokenRefreshTimedOut)), timeoutInMs);
+        timer = setTimeout(() => reject(timeoutError ?? new Error(authTokenRefreshTimedOut)), timeoutInMs);
     });
 
     return Promise.race([promise, timeout]).finally(() => {
