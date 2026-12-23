@@ -279,7 +279,8 @@ class AMSFileManager {
             let response: any;  // eslint-disable-line @typescript-eslint/no-explicit-any
             try {
                 const credential = token?.() ?? this.omnichannelChatToken;
-                response = await client.createObject(credential?.chatId ?? (client as any).chatToken.chatId, file, credential, this.supportedImagesMimeTypes);  // eslint-disable-line @typescript-eslint/no-explicit-any
+                response = await this.operations.waitForResponse(client, "AMSCreateObject",
+                    client.createObject(credential?.chatId ?? (client as any).chatToken.chatId, file, credential, this.supportedImagesMimeTypes));  // eslint-disable-line @typescript-eslint/no-explicit-any
             } catch (error) {
                 const exceptionDetails = {
                     response: 'AMSCreateObjectFailure',
@@ -294,7 +295,8 @@ class AMSFileManager {
             }
 
             try {
-                await client.uploadDocument(response.id, file, token?.() ?? this.omnichannelChatToken, this.supportedImagesMimeTypes);
+                await this.operations.waitForResponse(client, "AMSUploadDocument",
+                    client.uploadDocument(response.id, file, token?.() ?? this.omnichannelChatToken, this.supportedImagesMimeTypes), { size: file.size });
             } catch (error) {
                 const exceptionDetails = {
                     response: 'AMSUploadDocumentFailure',
@@ -335,7 +337,8 @@ class AMSFileManager {
 
             try {
                 client = await this.getClient();
-                response = await client.getViewStatus(fileMetadata, this.omnichannelChatToken, this.supportedImagesMimeTypes);
+                response = await this.operations.waitForResponse(client, "AMSGetViewStatus",
+                    client.getViewStatus(fileMetadata, this.omnichannelChatToken, this.supportedImagesMimeTypes));
             } catch (error) {
                 const exceptionDetails = {
                     response: 'AMSGetViewStatusFailure',
@@ -370,7 +373,8 @@ class AMSFileManager {
             }
 
             try {
-                blob = await client.getView(fileMetadata, view_location, this.omnichannelChatToken, this.supportedImagesMimeTypes);
+                blob = await this.operations.waitForResponse(client, "AMSGetView",
+                    client.getView(fileMetadata, view_location, this.omnichannelChatToken, this.supportedImagesMimeTypes), { status: response });
             } catch (error) {
                 const exceptionDetails = {
                     response: 'AMSGetViewFailure',

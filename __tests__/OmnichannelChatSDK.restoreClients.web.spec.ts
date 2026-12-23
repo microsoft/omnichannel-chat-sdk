@@ -861,7 +861,7 @@ describe("direct attachments after the AMS handshake", () => {
 
     afterEach(() => client?.dispose());
 
-    async function setup() {
+    async function setup(lengths: Record<string, number | undefined> = { view_length: blob.size }) {
         jest.useFakeTimers();
         const send = jest.fn().mockResolvedValue({ id: "123" });
         jest.mocked(Thread).mockImplementation(function (this: Thread) {
@@ -892,7 +892,7 @@ describe("direct attachments after the AMS handshake", () => {
                 if (data.eventName === PostMessageEventName.SkypeTokenAuth) return void respond(data);
                 requests.push(data.eventName);
                 const response = data.eventName === GetView ? blob : data.eventName === GetViewStatus
-                    ? { view_location: "view", scan: { status: "passed" } } : metadata;
+                    ? { view_location: "view", scan: { status: "passed" }, ...lengths } : metadata;
                 replies.push((success = true) => { respond({ ...data, response, error: { status: 403 } }, success); });
             });
             respond({ clientId: url.searchParams.get("clientId"), eventName: PostMessageEventName.IframeLoaded });
@@ -959,6 +959,82 @@ describe("direct attachments after the AMS handshake", () => {
         await sdk.endChat({ isSessionEnded: true });
     });
 
+    const maxBytes = 128 * 1024 * 1024;
+    const maxWaitMs = 6673600; // 128 MiB at 20 KiB/s plus two minutes.
+
+    it("lets a 128 MiB upload complete after ten minutes without allocating the payload", async () => {
+        const { sdk, frame, replies, send } = await setup();
+        const large = new File(["data"], "large.bin");
+        Object.defineProperty(large, "size", { value: maxBytes });
+        const result = sdk.uploadFileAttachment(large).catch((error: unknown) => error);
+        await jest.advanceTimersByTimeAsync(0);
+        replies[0]();
+        await jest.advanceTimersByTimeAsync(6553600);
+        expect(frame.isConnected).toBe(true);
+        expect(send).not.toHaveBeenCalled();
+        replies[1]();
+        await expect(result).resolves.toMatchObject({ fileMetadata: metadata });
+        expect(send).toHaveBeenCalledTimes(1);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it("uses the upload buffer length even with a stale size and ignores late success at the cap", async () => {
+        const { sdk, frame, replies, send } = await setup();
+        const data = new ArrayBuffer(1);
+        Object.defineProperty(data, "byteLength", { value: maxBytes });
+        const failed = jest.fn();
+        const pending = sdk.uploadFileAttachment({ name: "data.bin", type: "application/octet-stream", size: 1, data }).catch(failed);
+        await jest.advanceTimersByTimeAsync(0);
+        replies[0]();
+        await jest.advanceTimersByTimeAsync(maxWaitMs - 1);
+        expect(failed).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(failed).toHaveBeenCalledWith(expect.objectContaining({ message: "AttachmentClientNotLoaded" }));
+        await pending;
+        replies[1]();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(send).not.toHaveBeenCalled();
+        expect(frame.isConnected).toBe(false);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it.each([
+        { size: maxBytes, lengths: { view_length: 10 } },
+        { size: 0, lengths: { view_length: maxBytes } },
+        { size: undefined, lengths: { content_full_length: maxBytes, content_length: 1 } },
+        { size: 0, lengths: {} }
+    ])("allows a slow large or unknown download without trusting a zero size (%#)", async ({ size, lengths }) => {
+        const { sdk, frame, replies } = await setup(lengths);
+        const result = sdk.downloadFileAttachment({ ...metadata, size }).catch((error: unknown) => error);
+        await jest.advanceTimersByTimeAsync(0);
+        replies[0]();
+        await jest.advanceTimersByTimeAsync(6553600);
+        expect(frame.isConnected).toBe(true);
+        replies[1]();
+        await expect(result).resolves.toBe(blob);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it.each([
+        { size: 0, lengths: { content_length: 20 * 1024 * 1024 }, deadline: 1144000 },
+        { size: undefined, lengths: {}, deadline: maxWaitMs },
+        { size: -1, lengths: { view_length: Infinity, content_length: NaN }, deadline: maxWaitMs },
+        { size: Number.MAX_VALUE, lengths: {}, deadline: maxWaitMs }
+    ])("keeps lost byte replies bounded even with incomplete or oversized hints (%#)", async ({ size, lengths, deadline }) => {
+        const { sdk, frame, replies } = await setup(lengths);
+        const failed = jest.fn();
+        const pending = sdk.downloadFileAttachment({ ...metadata, size }).catch(failed);
+        await jest.advanceTimersByTimeAsync(0);
+        replies[0]();
+        await jest.advanceTimersByTimeAsync(deadline - 1);
+        expect(failed).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(failed).toHaveBeenCalledWith(new Error("DownloadFileAttachmentFailed"));
+        await pending;
+        expect(frame.isConnected).toBe(false);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
     it.each([CreateObject, UploadDocument])("ignores late %s without interrupting a slow upload on the same retired frame", async stage => {
         const { sdk, upload, frame, requests, replies, send, failure, completion } = await setup();
         const first = expect(upload()).rejects.toMatchObject({ message: "AttachmentClientNotLoaded" });
@@ -1010,6 +1086,84 @@ describe("direct attachments after the AMS handshake", () => {
         replies[2]();
         await expect(files).resolves.toMatchObject([{ name: "other.txt", size: blob.size }]);
         expect(frame.isConnected).toBe(false);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it("recovers after shared adapter and scanner replies are both lost", async () => {
+        const { sdk, frame, requests, replies, download, handshake } = await setup();
+        jest.spyOn(platform, "isNode").mockReturnValue(false);
+        const end = jest.fn();
+        jest.mocked(createACSAdapter).mockReturnValueOnce({ end });
+        await sdk.createChatAdapter({ ACSAdapter: { fileScan: { disabled: false } } });
+        const manager = jest.mocked(createACSAdapter).mock.calls[0][4];
+        const scanner: AMSFileScanner = manager.fileScanner;
+        const render = jest.fn();
+        scanner.addOrUpdateFile("scan", { ...metadata, id: "scan" }, { status: "in progress" });
+        scanner.addNext("scan", render);
+        scanner.addActivity("scan", { attachments: [] });
+        const direct = expect(download()).rejects.toThrow("DownloadFileAttachmentFailed");
+        const files = manager.downloadFiles([{ fileId: "other", metadata: { fileName: "other.txt", contentType: "text/plain" } }]);
+        await jest.advanceTimersByTimeAsync(120000);
+        await direct;
+        expect(frame.isConnected).toBe(true);
+        await jest.advanceTimersByTimeAsync(8000);
+        scanner.end();
+        expect(frame.isConnected).toBe(false);
+        expect(requests).toEqual([GetViewStatus, GetViewStatus, GetViewStatus]);
+        expect(scanner.retrieveFileScanResult("scan")?.scan.status).toBe("in progress");
+        expect(render).not.toHaveBeenCalled();
+        await expect(files).resolves.toEqual([undefined]);
+        const retry = download();
+        await jest.advanceTimersByTimeAsync(0);
+        handshake();
+        await jest.advanceTimersByTimeAsync(0);
+        replies[3]();
+        await jest.advanceTimersByTimeAsync(0);
+        replies[4]();
+        await expect(retry).resolves.toBe(blob);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it("does not render a passed attachment when the scanner never gets file bytes", async () => {
+        const { sdk, requests, frame, replies } = await setup();
+        const scanner = new AMSFileScanner(client, {}, sdk["attachmentOperations"]);
+        scanner.end();
+        const next = jest.fn();
+        const activity = { attachments: [{ name: "scan.txt" }], channelData: { fileScan: [{ status: "in progress" }], attachmentSizes: [0] } };
+        const poll = scanner.scanFileCallback({
+            fileMetadata: { ...metadata, name: "scan.txt" }, scan: { status: "in progress" }, next, activity
+        }, "file");
+        await jest.advanceTimersByTimeAsync(0);
+        replies[0]();
+        await jest.advanceTimersByTimeAsync(601000);
+        expect(requests).toEqual([GetViewStatus, GetView]);
+        expect(frame.isConnected).toBe(false);
+        await poll;
+        replies[1]();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(next).not.toHaveBeenCalled();
+        expect(activity.channelData.fileScan[0].status).toBe("in progress");
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it.each([CreateObject, UploadDocument])("releases a stalled adapter %s without advancing on a late reply", async stage => {
+        const { sdk, frame, requests, replies } = await setup();
+        jest.spyOn(platform, "isNode").mockReturnValue(false);
+        jest.mocked(createACSAdapter).mockReturnValueOnce({ end: jest.fn() });
+        await sdk.createChatAdapter();
+        const manager = jest.mocked(createACSAdapter).mock.calls[0][4];
+        jest.spyOn(client, "fetchBlob").mockResolvedValue(blob);
+        const failed = jest.fn();
+        const pending = manager.uploadFiles([{ name: "file.txt", contentUrl: "blob:test", contentType: "text/plain" }]).catch(failed);
+        await jest.advanceTimersByTimeAsync(0);
+        if (stage === UploadDocument) replies[0]();
+        await jest.advanceTimersByTimeAsync(stage === UploadDocument ? 600000 : 120000);
+        expect(failed).toHaveBeenCalledWith(expect.objectContaining({ message: "AttachmentClientNotLoaded" }));
+        await pending;
+        expect(frame.isConnected).toBe(false);
+        replies[replies.length - 1]();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(requests).toEqual(stage === UploadDocument ? [CreateObject, UploadDocument] : [CreateObject]);
         await sdk.endChat({ isSessionEnded: true });
     });
 

@@ -24,6 +24,7 @@ import validateSDKConfig, { defaultChatSDKConfig } from "./validators/SDKConfigV
 import ACSParticipantDisplayName from "./core/messaging/ACSParticipantDisplayName";
 import ACSRegisterOnNewMessageOptionalParams from "./core/messaging/ACSRegisterOnNewMessageOptionalParams";
 import { AMSClientLoadStates } from "./utils/AMSClientLoadStates";
+import type AMSViewStatusResponse from "@microsoft/omnichannel-amsclient/lib/AMSViewStatusResponse";
 import AttachmentOperations, { attachmentRequestTimeoutMs } from "./utils/AttachmentOperations";
 import AMSFileManager, { AMSViewScanStatus } from "./external/ACSAdapter/AMSFileManager";
 import AriaTelemetry from "./telemetry/AriaTelemetry";
@@ -3359,7 +3360,8 @@ class OmnichannelChatSDK {
                 documentId = created.id;
                 stage = "AMSUploadDocument";
                 uploadDocumentResponse = await attachmentOperations.waitForResponse(amsClient, stage,
-                    amsClient.uploadDocument(documentId, fileInfo, token?.())) as IFileMetadata;
+                    amsClient.uploadDocument(documentId, fileInfo, token?.()),
+                    { size: fileInfo.size, dataBytes: "data" in fileInfo ? fileInfo.data?.byteLength : undefined }) as IFileMetadata;
             } catch (error) {
                 const details: ChatSDKExceptionDetails = {
                     response: stage, cancellationReason: error instanceof ChatSDKError ? error.exceptionDetails?.cancellationReason : undefined
@@ -3516,7 +3518,7 @@ class OmnichannelChatSDK {
 
                 rejectExpiredDownload();
                 const response = await attachmentOperations.waitForResponse(amsClient, "AMSGetViewStatus",
-                    amsClient.getViewStatus(fileMetadata, endedToken), !endedToken) as { view_location: string; scan?: { status?: string } };
+                    amsClient.getViewStatus(fileMetadata, endedToken), { shared: !endedToken }) as AMSViewStatusResponse & { scan?: { status?: string } };
                 const { view_location } = response;
                 if (options.requireScanVerdict && response.scan?.status !== AMSViewScanStatus.PASSED) {
                     switch (response.scan?.status) {
@@ -3535,7 +3537,8 @@ class OmnichannelChatSDK {
                 }
                 rejectExpiredDownload();
                 const viewResponse = await attachmentOperations.waitForResponse(amsClient, "AMSGetView",
-                    amsClient.getView(fileMetadata, view_location, endedToken), !endedToken) as Blob;
+                    amsClient.getView(fileMetadata, view_location, endedToken),
+                    { shared: !endedToken, size: fileMetadata.size, status: response }) as Blob;
                 scenarioMarker.completeScenario(TelemetryEvent.DownloadFileAttachment, telemetryData);
                 return viewResponse;
             } catch (ex) {
