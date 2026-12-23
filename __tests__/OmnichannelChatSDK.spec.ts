@@ -2617,7 +2617,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(chatSDK.OCClient.getLWIDetails.mock.calls[0][0]).not.toBe(chatSDK.requestId);
         });
 
-        it('[LiveChatV1] ChatSDK.getMessages() should call conversation.getMessages()', async () => {
+        it('[LiveChatV1] ChatSDK.getMessages() supplies roles without mutating IC3 history', async () => {
             const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
             chatSDK.getChatConfig = jest.fn();
             chatSDK.getChatToken = jest.fn();
@@ -2638,10 +2638,20 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
             await chatSDK.startChat();
 
-            jest.spyOn(chatSDK.conversation, 'getMessages').mockResolvedValue(Promise.resolve());
+            const history = [
+                { messageType: "UserMessage", properties: { tags: "public,translated" } },
+                { messageType: "UserMessage", properties: { tags: ["system"] }, tags: [] },
+                { messageType: "UserMessage", sender: { id: "/contacts/8:customer" } },
+                { messageType: "UserMessage", tags: [] },
+                { messageType: "UserMessage" },
+                { messageType: "UserMessage", role: "agent" }
+            ];
+            jest.spyOn(chatSDK.conversation, 'getMessages').mockResolvedValue(history);
 
-            await chatSDK.getMessages();
+            const messages: OmnichannelMessage[] = await chatSDK.getMessages();
             expect(chatSDK.conversation.getMessages).toHaveBeenCalledTimes(1);
+            expect(messages.map(message => message.role)).toEqual(["agent", "system", "user", "bot", "unknown", "agent"]);
+            expect(history[0]).not.toHaveProperty("role");
         });
 
         it('ChatSDK.getMessages() should call conversation.getMessages()', async () => {
@@ -4903,7 +4913,61 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(chatSDK.conversation.registerOnNewMessage).toHaveBeenCalledTimes(1);
         });
 
-        it('ChatSDK.onNewMessage() WebSocket callback should log failScenario and not break the chain when createOmnichannelMessage throws', async () => {
+        it("keeps V2 message roles consistent across getMessages, rehydration and realtime", async () => {
+            const chatSDK = new OmnichannelChatSDK(omnichannelConfig, { telemetry: { disable: true } });
+            chatSDK.getChatConfig = jest.fn();
+            await chatSDK.initialize();
+            const cases = [
+                { tags: '"public",translated', role: "agent" },
+                { tags: "system,queueposition", role: "system" },
+                { tags: "public,system", role: "system" },
+                { tags: '["system","queueposition"]', role: "system" },
+                { tags: "unpublished,notpublic,subsystem", role: "unknown" },
+                { tags: "agent", senderDisplayName: "Agent", role: "unknown" },
+                { tags: "agent,live", role: "unknown" },
+                { tags: ["", 7, "system"], role: "system" },
+                { tags: null, senderDisplayName: "Other", role: "unknown" },
+                { tags: 42, senderDisplayName: "Other", role: "unknown" },
+                { tags: [false, null], senderDisplayName: "Other", role: "unknown" },
+                { tags: '["public"', senderDisplayName: "Other", role: "unknown" },
+                { tags: "public", role: "agent" },
+                { tags: "ChannelId-lcw,FromCustomer", role: "user", editedOn: new Date() },
+                { senderId: "customer", role: "user", editedOn: new Date() },
+                { senderDisplayName: "Bot", role: "bot" },
+                { role: "unknown" }
+            ];
+            const events = cases.map(({ tags, senderDisplayName, senderId, editedOn }, index) => ({
+                id: `live-${index}`, type: "Text", message: "hello", createdOn: new Date(), threadId: "thread",
+                sender: { kind: "communicationUser", communicationUserId: senderId ?? "other" },
+                ...(editedOn && { editedOn, version: "1720000000001" }),
+                senderDisplayName, metadata: tags !== undefined ? { tags } : {}
+            }));
+            const history = events.map(({ message, ...event }, index) => ({
+                ...event, id: `history-${index}`, type: "text", content: { message }
+            })).reverse();
+            const on = jest.fn();
+            chatSDK.ACSClient.chatClient = {
+                getChatThreadClient: () => ({ listMessages: () => history.values() }),
+                startRealtimeNotifications: jest.fn(), on
+            };
+            chatSDK.chatToken.visitorId = "customer";
+            chatSDK.conversation = await chatSDK.ACSClient.joinConversation({ id: "customer", threadId: "thread" });
+            const received: OmnichannelMessage[] = [];
+            await chatSDK.onNewMessage((message: OmnichannelMessage) => received.push(message), {
+                rehydrate: true, disablePolling: true
+            });
+            const receive = on.mock.calls.find(([name]) => name === "chatMessageReceived")![1];
+            const edit = on.mock.calls.find(([name]) => name === "chatMessageEdited")![1];
+            events.forEach(event => event.editedOn ? edit(event) : receive(event));
+
+            const expected = cases.map(entry => entry.role);
+            expect(received.map(message => message.role)).toEqual([...expected, ...expected]);
+            expect(received.every(message => message.tags?.every(tag => typeof tag === "string" && tag.length))).toBe(true);
+            const messages: OmnichannelMessage[] = await chatSDK.getMessages();
+            expect(messages.map(message => message.role)).toEqual(expected.reverse());
+        });
+
+        it('ChatSDK.onNewMessage() records a transformation error and keeps the WebSocket callback active', async () => {
             const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
             chatSDK.getChatConfig = jest.fn();
             chatSDK.getChatToken = jest.fn();
@@ -4928,9 +4992,6 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
             await chatSDK.startChat();
 
-            // Force the V2 transformation path; an event whose `metadata.tags` is a
-            // non-string makes createOmnichannelMessage throw (`.replace is not a
-            // function`) during transformation — the documented failure for this bug.
             chatSDK.liveChatVersion = LiveChatVersion.V2;
             // Spy on singleRecord (fire-and-forget): failScenario can't be used here
             // because the OnNewMessage scenario is already completed by the time the
@@ -4943,7 +5004,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
             expect(registeredCallback).toBeDefined();
 
-            const badEvent = { id: 'id', content: 'content', metadata: { tags: 12345 } };
+            const badEvent = { id: 'id', get content() { throw new Error("Unreadable event content"); } };
 
             // The wrapper must swallow the transformation error (no throw out of the callback)
             expect(() => registeredCallback(badEvent)).not.toThrow();
@@ -4953,6 +5014,8 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             const singleRecordCall = chatSDK.scenarioMarker.singleRecord.mock.calls.find((c: any) => c[0] === 'OnNewMessage' && c[1] && c[1].ExceptionDetails);
             expect(singleRecordCall).toBeDefined();
             expect(customerCallback).not.toHaveBeenCalled();
+            registeredCallback({ id: 'next', content: 'hello', metadata: { tags: 'public' } });
+            expect(customerCallback).toHaveBeenCalledWith(expect.objectContaining({ id: 'next', role: 'agent' }));
         });
 
         it('ChatSDK.onNewMessage() with disablePolling flag should pass it to conversation.registerOnNewMessage()', async () => {
@@ -4985,7 +5048,7 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(chatSDK.conversation.registerOnNewMessage).toHaveBeenCalledTimes(1);
         });
 
-        it('ChatSDK.onNewMessage() with rehydrate flag should call ChatSDK.getMessages()', async () => {
+        it('ChatSDK.onNewMessage() fills missing history roles without overwriting known roles or replaying duplicates', async () => {
             const chatSDK = new OmnichannelChatSDK(omnichannelConfig);
             chatSDK.getChatConfig = jest.fn();
             chatSDK.getChatToken = jest.fn();
@@ -5009,9 +5072,9 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             }));
 
             const messages = [
-                {id: 2},
-                {id: 1},
-                {id: 1},
+                {id: 2, role: "agent"},
+                {id: 1, tags: ["system"]},
+                {id: 1, tags: ["system"]},
                 {id: 0}
             ]
 
@@ -5019,8 +5082,10 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
             jest.spyOn(chatSDK, 'getMessages').mockResolvedValue(messages);
 
-            await chatSDK.onNewMessage(() => {}, {rehydrate: true});
+            const callback = jest.fn();
+            await chatSDK.onNewMessage(callback, {rehydrate: true});
 
+            expect(callback.mock.calls.map(([message]) => message.role)).toEqual(["unknown", "system", "agent"]);
             expect(chatSDK.getMessages).toHaveBeenCalledTimes(1);
             expect(chatSDK.conversation.registerOnNewMessage).toHaveBeenCalledTimes(1);
         });
@@ -5098,10 +5163,10 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 expect(callback).toHaveBeenCalledTimes(3);
             });
 
-            it("normalizes customer roles in callbacks without changing shared history conversion", async () => {
+            it("keeps untagged customer history classified as user before and after rehydration", async () => {
                 const callback = jest.fn();
                 const history = createOmnichannelMessage({ ...editEvent(), metadata: {} }, { liveChatVersion: LiveChatVersion.V2 });
-                expect(history.role).toBe("bot");
+                expect(history.role).toBe("user");
 
                 await subscribe(callback, [history]);
 

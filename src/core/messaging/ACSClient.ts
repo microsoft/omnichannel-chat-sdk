@@ -174,7 +174,8 @@ export class ACSConversation {
                     messages.push(chatMessage as ChatMessage)
                 } else {
                     messages.push(createOmnichannelMessage(chatMessage as ChatMessage, {
-                        liveChatVersion: LiveChatVersion.V2
+                        liveChatVersion: LiveChatVersion.V2,
+                        customerId: this.sessionInfo?.id
                     }));
                 }
 

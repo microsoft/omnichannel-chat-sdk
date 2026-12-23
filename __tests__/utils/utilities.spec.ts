@@ -44,6 +44,17 @@ describe('Utilities', () => {
         expect(isSystemMessage(message)).toBe(false);
     });
 
+    it.each([
+        ['"system",queueposition', true],
+        ['subsystem,systematic', false],
+        ['notpublic,private', false]
+    ])("matches only complete IC3 role tags in %s", (tags, system) => {
+        const message = { messageType: MessageType.UserMessage, properties: { tags } };
+        expect(isSystemMessage(message)).toBe(system);
+        expect(getMessageRole(message)).toBe(system ? Role.System : Role.Unknown);
+        expect(isSystemMessage({ tags })).toBe(system);
+    });
+
     it('utilities.isSystemMessage() should not break if `properties.tags` property does not exist', () => {
         const message = {
             content: 'sample',

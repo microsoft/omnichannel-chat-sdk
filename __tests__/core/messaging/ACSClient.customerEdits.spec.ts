@@ -577,6 +577,28 @@ describe("ACSConversation customer edits", () => {
         expect(jest.getTimerCount()).toBe(0);
     });
 
+    it("keeps polling and realtime delivery working across non-string tags", async () => {
+        const { conversation, messages } = await createConversation();
+        const agent: ChatMessageReceivedEvent = {
+            ...original(), senderDisplayName: "Agent", sender: { kind: "communicationUser", communicationUserId: "other" }
+        };
+        const events = [["public"], 42, "system"].map((tags, index) => {
+            const event = { ...agent, id: `message-${index}`, metadata: {} };
+            Reflect.set(event.metadata, "tags", tags);
+            return event;
+        });
+        messages.mockResolvedValue(events.map(snapshot).reverse());
+        const callback = jest.fn();
+        await conversation.registerOnNewMessage(callback, { disablePolling: false });
+        const receive = conversation["eventListeners"].chatMessageReceived[0];
+        events.forEach(event => receive({ ...event, id: `live-${event.id}` }));
+
+        expect(callback.mock.calls.map(([message]) => message.id)).toEqual([
+            "message-0", "message-1", "message-2", "live-message-0", "live-message-1", "live-message-2"
+        ]);
+        await conversation.disconnect();
+    });
+
     it("preserves agent, system and queue-position delivery and same-ID agent edits", async () => {
         const { conversation } = await createConversation();
         const callback = jest.fn();
