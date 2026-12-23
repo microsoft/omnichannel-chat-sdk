@@ -319,7 +319,7 @@ await chatSDK.initialize(optionalParams);
 
 ### Start Chat
 
-It starts an Omnichannel conversation.
+It starts an Omnichannel conversation. For a new chat, omit `liveChatContext`. If you use a [pre-chat survey](#pre-chat-survey), pass the submitted answers as `preChatResponse`.
 
 ```ts
 const customContext = {
@@ -329,8 +329,6 @@ const customContext = {
 };
 
 const optionalParams = {
-    preChatResponse: '', // PreChatSurvey response
-    liveChatContext: {}, // EXISTING chat context data
     customContext, // Custom Context
     sendDefaultInitContext: true // Send default init context ⚠️ Web only
 };
@@ -358,14 +356,14 @@ It gets the Pre-Chat Survey from Live Chat Config. Pre-Chat Survey is in Adaptiv
 `Option 1`
 
 ```ts
-const preChatSurvey = await getPreChatSurvey(); // Adaptive Cards JSON payload data
+const preChatSurvey = await chatSDK.getPreChatSurvey(); // Adaptive Cards JSON payload data
 ```
 
 `Option 2`
 
 ```ts
 const parseToJSON = false;
-const preChatSurvey = await getPreChatSurvey(parseToJSON); // Adaptive Cards payload data as string
+const preChatSurvey = await chatSDK.getPreChatSurvey(parseToJSON); // Adaptive Cards payload data as string
 ```
 
 ### Get Live Chat Config
@@ -782,38 +780,34 @@ Each `ChatSDKError` includes `httpResponseStatusCode` when the service returned 
 
 ### Pre-Chat Survey
 
-> See <https://docs.microsoft.com/en-us/dynamics365/customer-service/configure-pre-chat-survey?tabs=customerserviceadmincenter> on how to set up pre-conversation surveys
+After `chatSDK.initialize()`, render the [configured survey](https://learn.microsoft.com/dynamics365/customer-service/administer/configure-pre-chat-survey) with `adaptivecards`. This browser example uses `<div id="pre-chat"></div>` and starts a new chat when the customer submits the card.
 
 ```ts
-    import * as AdaptiveCards, { Action } from "adaptivecards";
+import { AdaptiveCard, SubmitAction } from "adaptivecards";
 
-    ...
+const host = document.getElementById("pre-chat");
+const survey = await chatSDK.getPreChatSurvey();
+if (!host || !survey) throw new Error("Missing survey or pre-chat container.");
 
-    const preChatSurvey = await chatSDK.getPreChatSurvey();
-
-    ...
-
-    // Web implementation
-    const renderPreChatSurvey = () => {
-        const adaptiveCard = new AdaptiveCards.AdaptiveCard();
-        adaptiveCard.parse(preChatSurvey); // Parses Adaptive Card JSON data
-        adaptiveCard.onExecuteAction = async (action: Action) => { // Adaptive Card event handler
-            const preChatResponse = (action as any).data;
-            const optionalParams: any = {};
-            if (preChatResponse) {
-                optionalParams.preChatResponse = preChatResponse;
-            }
-            await chatSDK.startChat(optionalParams);
-        }
-
-        const renderedCard = adaptiveCard.render(); // Renders as HTML element
-        return <div ref={(n) => { // Returns React element
-            n && n.firstChild && n.removeChild(n.firstChild); // Removes duplicates fix
-            renderedCard && n && n.appendChild(renderedCard);
-        }} />
+const card = new AdaptiveCard();
+card.parse(survey);
+card.onExecuteAction = async action => {
+    if (!(action instanceof SubmitAction) || !action.data) return;
+    try {
+        await chatSDK.startChat({ preChatResponse: action.data });
+        host.replaceChildren();
+    } catch {
+        host.textContent = "Unable to start chat. Please try again later.";
     }
-
+};
+const element = card.render();
+if (!element) throw new Error("Unable to render the pre-chat survey.");
+host.replaceChildren(element);
 ```
+
+Pass the complete `action.data` object, not the card definition or a JSON string. It contains answers keyed by input ID (for example, `Topic: "Support"`) and any submit metadata such as `Type` and `Survey`. Preserve the original keys and values; the `{ value, isDisplayable }` format is for `customContext`, not survey answers.
+
+`startChat` sends `preChatResponse` even when you also specify `initContext: { locale: "fr-fr" }`. An explicit `initContext.preChatResponse` takes precedence, including `undefined` to omit the response. To check what the SDK sent, inspect `preChatResponse` in the new conversation or session initialization request body, not in redacted logs.
 
 ### Post-Chat Survey
 
