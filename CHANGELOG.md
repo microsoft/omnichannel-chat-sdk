@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Corrected the [bot SSO example](docs/scenarios/SINGLE_SIGN_ON_FOR_BOTS.md) to preserve interactive sign-in when the token-post URL is missing or silent sign-in fails.
+
 ## [2.2.0] - 2026-12-23
 
 This release uses 2.2.0 because it retains existing entry points and error names and corrects how the SDK classifies saved-chat lookup failures. A transient failure does not invalidate a saved chat. Review the error mappings and the download limits after `endChat()` before upgrading.
