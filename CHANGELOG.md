@@ -4,10 +4,6 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Fixed
-
-- Fixed missing or incorrect message roles in `getMessages()` and `onNewMessage()` by matching complete role tags and recognizing customer messages even when sender names are missing.
-
 ## [2.2.0] - 2026-12-23
 
 This release uses 2.2.0 because it retains existing entry points and error names and corrects how the SDK classifies saved-chat lookup failures. A transient failure does not invalidate a saved chat. Review the error mappings and the download limits after `endChat()` before upgrading.
@@ -69,6 +65,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 - Conversation-details lookup failures no longer end the chat or stop polling after participant removal, regardless of authentication-preflight configuration. Only HTTP 404 or a confirmed `WrapUp`/`Closed` state ends the chat. Restoring saved context now throws `ConversationDetailsRetrievalFailure` for lookup failures instead of `InvalidConversation`; HTTP 404 still throws `InvalidConversation`. Public `getConversationDetails()` keeps its existing empty-result fallback.
 - Agent-end checks ignore terminal responses from an ending or replaced chat. A retained session gets a fresh check after `endChat` rejects. A replaced session discards the old check.
 - Pending agent-end checks now treat HTTP 404 during token-refresh reconciliation as terminal only for the current chat.
+- Fixed missing or incorrect message roles in `getMessages()` and `onNewMessage()` by matching complete role tags and recognizing customer messages even when sender names are missing.
 - A final lookup failure during `endChat` now preserves a fresh agent-end check if the close failure retains the same session.
 - Bug 6876298: Replace every matched masking span at its own position and evaluate fallback filters against unchanged input for each rule.
 - When `lcwRegionalLocaleFallbackEnabled` is `true`, chat starts and Customer Voice invites use a supported regional fallback. Setting `liveChatSurveyRegionalLocaleFallbackEnabled` to `false` disables it only for surveys.
