@@ -2643,6 +2643,10 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 { messageType: "UserMessage", properties: { tags: ["system"] }, tags: [] },
                 { messageType: "UserMessage", sender: { id: "/contacts/8:customer" } },
                 { messageType: "UserMessage", tags: [] },
+                { messageType: "UserMessage", tags: [], properties: { tags: '["public"' } },
+                { messageType: "UserMessage", tags: [], properties: { tags: 42 } },
+                { messageType: "UserMessage", tags: [], properties: { tags: null } },
+                { messageType: "UserMessage", tags: ["system"], properties: { tags: 42 } },
                 { messageType: "UserMessage" },
                 { messageType: "UserMessage", role: "agent" }
             ];
@@ -2650,7 +2654,9 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
             const messages: OmnichannelMessage[] = await chatSDK.getMessages();
             expect(chatSDK.conversation.getMessages).toHaveBeenCalledTimes(1);
-            expect(messages.map(message => message.role)).toEqual(["agent", "system", "user", "bot", "unknown", "agent"]);
+            expect(messages.map(message => message.role)).toEqual([
+                "agent", "system", "user", "bot", "unknown", "unknown", "unknown", "system", "unknown", "agent"
+            ]);
             expect(history[0]).not.toHaveProperty("role");
         });
 
@@ -4967,14 +4973,14 @@ describe('Omnichannel Chat SDK, Sequential', () => {
             expect(messages.map(message => message.role)).toEqual(expected.reverse());
         });
 
-        it("delivers a tag-only customer edit to the public callback after polling its original", async () => {
+        it.each(["ChannelId-lcw,FromCustomer", '" FromCustomer "'])("delivers a tag-only customer edit after polling its original: %s", async tags => {
             const chatSDK = new OmnichannelChatSDK(omnichannelConfig, { telemetry: { disable: true } });
             chatSDK.getChatConfig = jest.fn();
             await chatSDK.initialize();
             const original = {
                 id: "same", type: "text", content: { message: "Original" }, version: "1",
                 sender: { kind: "communicationUser", communicationUserId: "other" },
-                metadata: { tags: "ChannelId-lcw,FromCustomer" }, createdOn: new Date()
+                metadata: { tags }, createdOn: new Date()
             };
             const edit = { ...original, editedOn: new Date(), content: { message: "Correction" }, version: "2" };
             const listMessages = jest.fn().mockImplementationOnce(() => [original].values())

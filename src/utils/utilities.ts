@@ -14,31 +14,33 @@ interface MessageRoleSource {
     sender?: { id?: string; displayName?: string };
 }
 
-const roleTags = ({ liveChatVersion, messageType, properties, tags }: MessageRoleSource): string[] => {
-    const direct = parseMessageTags(tags) ?? [];
+const roleTags = ({ liveChatVersion, messageType, properties, tags }: MessageRoleSource): string[] | undefined => {
+    const direct = parseMessageTags(tags);
     // Converted ACS messages already carry the normalized metadata. IC3 may supply either field.
-    if (liveChatVersion === LiveChatVersion.V2 && direct.length) return direct;
-    if (messageType !== MessageType.UserMessage || !properties?.tags) return direct;
-    return direct.concat(parseMessageTags(properties.tags) ?? []);
+    if (liveChatVersion === LiveChatVersion.V2 && direct?.length) return direct;
+    if (messageType !== MessageType.UserMessage || properties?.tags === undefined) return direct;
+    const propertyTags = parseMessageTags(properties.tags);
+    if (!direct?.length) return propertyTags;
+    return propertyTags ? direct.concat(propertyTags) : direct;
 };
 
-export const isSystemMessage = (message: any): boolean => roleTags(message).includes("system"); // eslint-disable-line @typescript-eslint/no-explicit-any
+export const isSystemMessage = (message: any): boolean => roleTags(message)?.includes("system") ?? false; // eslint-disable-line @typescript-eslint/no-explicit-any
 
-const hasCustomerIdentity = ({ role, sender }: MessageRoleSource, tags: string[], customerId?: string): boolean =>
+const hasCustomerIdentity = ({ role, sender }: MessageRoleSource, tags: string[] | undefined, customerId?: string): boolean =>
     role === Role.User || sender?.displayName === ACSParticipantDisplayName.Customer ||
     (typeof sender?.id === "string" && (sender.id.includes("contacts/8:") || (Boolean(customerId) && sender.id === customerId))) ||
-    tags.includes(customerMessageTag);
+    tags?.includes(customerMessageTag) === true;
 
 export const isCustomerMessage = (message: any): boolean => hasCustomerIdentity(message, roleTags(message)); // eslint-disable-line @typescript-eslint/no-explicit-any
 
 export const getMessageRole = (message: MessageRoleSource, customerId?: string): Role => {
     const tags = roleTags(message);
     if (hasCustomerIdentity(message, tags, customerId)) return Role.User;
-    if (tags.includes("system")) return Role.System;
-    if (tags.includes("public")) return Role.Agent;
+    if (tags?.includes("system")) return Role.System;
+    if (tags?.includes("public")) return Role.Agent;
     // ACS also creates an empty tag list for history with no sender name or role evidence.
     if (message.liveChatVersion === LiveChatVersion.V2 && !message.sender?.displayName) return Role.Unknown;
-    if (message.messageType === MessageType.UserMessage && message.tags?.length === 0 && !tags.length) {
+    if (message.messageType === MessageType.UserMessage && message.tags?.length === 0 && tags?.length === 0) {
         return Role.Bot;
     }
     return Role.Unknown;

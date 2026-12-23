@@ -20,7 +20,7 @@ export const parseMessageTags = (raw: unknown): string[] | undefined => {
     }
     if (!Array.isArray(values)) return undefined;
     const tags = values.filter((tag): tag is string => typeof tag === "string")
-        .map(tag => tag.trim().replace(/^"|"$/g, ""))
+        .map(tag => tag.trim().replace(/^"|"$/g, "").trim())
         .filter(Boolean);
     return values.length > 0 && tags.length === 0 ? undefined : tags;
 };
