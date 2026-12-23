@@ -2732,13 +2732,8 @@ class OmnichannelChatSDK {
                     if (postedMessages.has(id)) {
                         continue;
                     }
-                    const customerMessage = isCustomerMessage(message);
-                    const customerVersion = customerMessage ? getMessageVersion(message) : undefined;
-                    if (customerMessage) {
-                        message.role = Role.User;
-                    } else {
-                        message.role ??= getMessageRole(message, customerId);
-                    }
+                    message.role ??= getMessageRole(message, customerId);
+                    const customerVersion = message.role === Role.User ? getMessageVersion(message) : undefined;
 
                     postedMessages.add(id);
                     onNewMessageCallback(message);
@@ -2795,7 +2790,7 @@ class OmnichannelChatSDK {
                         return;
                     }
 
-                    const customerMessage = isCustomerMessage(omnichannelMessage);
+                    const customerMessage = omnichannelMessage.role === Role.User;
                     if (customerMessage && !isMessageEdited(event)) {
                         return;
                     }
@@ -2803,10 +2798,6 @@ class OmnichannelChatSDK {
                     if (customerMessage && customerVersion === undefined) {
                         return;
                     }
-                    if (customerMessage) {
-                        omnichannelMessage.role = Role.User;
-                    }
-
                     // send callback for new messages or edited existent messages
                     if (customerMessage || !postedMessages.has(id) || isChatMessageEditedEvent) {
                         onNewMessageCallback(omnichannelMessage);

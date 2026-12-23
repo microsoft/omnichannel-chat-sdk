@@ -5197,6 +5197,26 @@ describe('Omnichannel Chat SDK, Sequential', () => {
                 expect(callback).toHaveBeenCalledTimes(1);
             });
 
+            it("uses FromCustomer without a sender name to suppress echoes and deduplicate edits across replay", async () => {
+                const callback = jest.fn();
+                const edit = editEvent();
+                Reflect.deleteProperty(edit, "senderDisplayName");
+                const history = createOmnichannelMessage(edit, { liveChatVersion: LiveChatVersion.V2 });
+                const dispatch = await subscribe(callback, [history]);
+                const original = { ...edit, id: "new-customer-message" };
+                Reflect.deleteProperty(original, "editedOn");
+
+                dispatch(original);
+                dispatch(edit);
+                dispatch({ ...edit, version: "9007199254740992" });
+                const next = { ...edit, version: "9007199254740994", message: "Latest correction" };
+                dispatch(next);
+                dispatch(next);
+
+                expect(callback.mock.calls.map(([message]) => [message.role, message.content]))
+                    .toEqual([["user", edit.message], ["user", next.message]]);
+            });
+
             it("preserves agent arrivals and identifies their edits", async () => {
                 const callback = jest.fn();
                 const dispatch = await subscribe(callback);
