@@ -75,7 +75,11 @@ class AMSFileManager {
         this.omnichannelChatToken = null;
 
         if (this.options.fileScan?.disabled === false) {
-            const options = {...this.options.fileScan};
+            const options = {
+                ...this.options.fileScan,
+                onByteRetriesExhausted: () => this.logger?.recordRejectedOperation(
+                    AMSFileManagerEvent.AMSDownload, "FileScanByteRetriesExhausted")
+            };
             this.fileScanner = new AMSFileScanner(this.amsClient, options, this.operations);
         }
     }

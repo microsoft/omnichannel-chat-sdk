@@ -1127,10 +1127,134 @@ describe("direct attachments after the AMS handshake", () => {
         await sdk.endChat({ isSessionEnded: true });
     });
 
+    it("bounds refused bytes per file without stopping another scan or publishing a false verdict", async () => {
+        const { sdk, requests, replies } = await setup();
+        jest.spyOn(platform, "isNode").mockReturnValue(false);
+        jest.mocked(createACSAdapter).mockReturnValueOnce({ end: jest.fn() });
+        const rejected = jest.spyOn(sdk["acsAdapterLogger"]!, "recordRejectedOperation");
+        await sdk.createChatAdapter({ ACSAdapter: { fileScan: { disabled: false } } });
+        const scanner: AMSFileScanner = jest.mocked(createACSAdapter).mock.calls[0][4].fileScanner;
+        const add = (id: string) => {
+            const name = `${id}.txt`;
+            const next = jest.fn();
+            const activity = { attachments: [{ name }], channelData: { fileScan: [{ status: "in progress" }], attachmentSizes: [0] } };
+            scanner.addOrUpdateFile(id, { ...metadata, id, name }, { status: "in progress" });
+            scanner.addNext(id, next);
+            scanner.addActivity(id, activity);
+            return { next, activity };
+        };
+        const refused = add("refused");
+        const reply = async (index: number, success: boolean, status = "passed") => {
+            replies[index](success, status);
+            await jest.advanceTimersByTimeAsync(0);
+        };
+        await jest.advanceTimersByTimeAsync(7000);
+        await reply(0, true);
+        await reply(1, false);
+        await jest.advanceTimersByTimeAsync(7000);
+        await reply(2, true, "in progress");
+        await jest.advanceTimersByTimeAsync(7000);
+        await reply(3, true);
+        expect(rejected).not.toHaveBeenCalled();
+        await reply(4, false);
+        const other = add("other");
+        jest.spyOn(activityUtils, "getAttachments").mockResolvedValue([{ name: "other.txt", contentUrl: "data:text/plain,test" }]);
+        await jest.advanceTimersByTimeAsync(7000);
+        expect(requests).toEqual([GetViewStatus, GetView, GetViewStatus, GetViewStatus, GetView, GetViewStatus]);
+        await reply(5, true);
+        await reply(6, true);
+        await jest.advanceTimersByTimeAsync(21000);
+        expect(requests).toHaveLength(7);
+        expect(rejected.mock.calls).toEqual([["AMSDownload", "FileScanByteRetriesExhausted"]]);
+        expect(refused.next).not.toHaveBeenCalled();
+        expect(refused.activity.channelData.fileScan).toEqual([{ status: "in progress" }]);
+        expect(other.next).toHaveBeenCalledTimes(1);
+        expect(other.activity.channelData.fileScan).toEqual([{ status: "passed" }]);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it.each([
+        ["end", "status"], ["close", "status"], ["end", "bytes"], ["close", "bytes"], ["end", "render"], ["close", "render"]
+    ] as const)("stops adapter %s during %s without retiring the shared chat", async (method, stage) => {
+        const { sdk, requests, replies } = await setup();
+        jest.spyOn(platform, "isNode").mockReturnValue(false);
+        const teardown = jest.fn();
+        jest.mocked(createACSAdapter).mockReturnValueOnce({
+            get fileManager() { return undefined; },
+            end: teardown, close: teardown
+        });
+        const adapter = await sdk.createChatAdapter({ ACSAdapter: { fileScan: { disabled: false } } }) as { end(): void; close(): void };
+        const scanner: AMSFileScanner = jest.mocked(createACSAdapter).mock.calls[0][4].fileScanner;
+        const poll = jest.spyOn(scanner, "scanFiles");
+        const next = jest.fn();
+        const activity = { attachments: [{ name: "scan.txt" }], channelData: { fileScan: [{ status: "in progress" }], attachmentSizes: [0] } };
+        const original = JSON.stringify(activity);
+        scanner.addOrUpdateFile("file", { ...metadata, name: "scan.txt" }, { status: "in progress" });
+        scanner.addNext("file", next);
+        scanner.addActivity("file", activity);
+        const render = gate();
+        const read = jest.spyOn(activityUtils, "getAttachments").mockImplementation(async () => {
+            await render.promise;
+            return [{ name: "scan.txt", contentUrl: "data:text/plain,test" }];
+        });
+        await jest.advanceTimersByTimeAsync(7000);
+        if (stage !== "status") {
+            replies[0]();
+            await jest.advanceTimersByTimeAsync(0);
+        }
+        if (stage === "render") {
+            replies[1]();
+            await jest.advanceTimersByTimeAsync(0);
+            expect(read).toHaveBeenCalledTimes(1);
+        }
+        adapter[method]();
+        expect(teardown).toHaveBeenCalledTimes(1);
+        if (stage !== "render") replies[stage === "status" ? 0 : 1]();
+        render.release();
+        await jest.advanceTimersByTimeAsync(14000);
+        expect(poll).toHaveBeenCalledTimes(1);
+        expect(requests).toEqual(stage === "status" ? [GetViewStatus] : [GetViewStatus, GetView]);
+        expect(next).not.toHaveBeenCalled();
+        expect(JSON.stringify(activity)).toBe(original);
+        expect(sdk["attachmentOperations"].isRetired).toBe(false);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it.each(["status", "bytes", "render"])("discards late scanner work after retirement during %s", async stage => {
+        const { sdk, requests, replies } = await setup();
+        const scanner = new AMSFileScanner(client, {}, sdk["attachmentOperations"]);
+        const next = jest.fn();
+        const activity = { attachments: [{ name: "scan.txt" }], channelData: { fileScan: [{ status: "in progress" }], attachmentSizes: [0] } };
+        scanner.addOrUpdateFile("file", { ...metadata, name: "scan.txt" }, { status: "in progress" });
+        scanner.addNext("file", next);
+        scanner.addActivity("file", activity);
+        const render = gate();
+        jest.spyOn(activityUtils, "getAttachments").mockImplementation(async () => {
+            await render.promise;
+            return [{ name: "scan.txt", contentUrl: "data:text/plain,test" }];
+        });
+        await jest.advanceTimersByTimeAsync(7000);
+        if (stage !== "status") {
+            replies[0]();
+            await jest.advanceTimersByTimeAsync(0);
+        }
+        if (stage === "render") {
+            replies[1]();
+            await jest.advanceTimersByTimeAsync(0);
+        }
+        await sdk.endChat({ isSessionEnded: true });
+        if (stage !== "render") replies[stage === "status" ? 0 : 1]();
+        render.release();
+        await jest.advanceTimersByTimeAsync(14000);
+        expect(requests).toEqual(stage === "status" ? [GetViewStatus] : [GetViewStatus, GetView]);
+        expect(next).not.toHaveBeenCalled();
+        expect(activity.channelData.fileScan).toEqual([{ status: "in progress" }]);
+        expect(activity.channelData.attachmentSizes).toEqual([0]);
+    });
+
     it.each(["timeout", "rejection", "malware on retry"])("rechecks the verdict after a failed byte request and renders once (%s)", async outcome => {
         const { sdk, requests, frame, replies, handshake, send } = await setup();
-        const scanner = new AMSFileScanner(client, {}, sdk["attachmentOperations"]);
-        scanner.end();
+        const scanner = new AMSFileScanner(client, { pollingInterval: 700000 }, sdk["attachmentOperations"]);
         const next = jest.fn();
         const activity = { attachments: [{ name: "scan.txt" }], channelData: { fileScan: [{ status: "in progress" }], attachmentSizes: [0] } };
         const render = jest.spyOn(activityUtils, "getAttachments").mockResolvedValue([{ name: "scan.txt", contentUrl: "data:text/plain,test" }]);

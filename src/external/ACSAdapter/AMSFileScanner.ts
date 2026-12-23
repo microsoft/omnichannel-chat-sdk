@@ -20,10 +20,12 @@ interface FileScanResult {
 
 const defaultScanPollingInterval = 7 * 1000;
 const defaultScanStatusRetrievalDelay = 1000;
+const maxByteAttempts = 2;
 
 interface AMSFileScannerOptions {
     pollingInterval?: number;
     scanStatusRetrievalDelay?: number;
+    onByteRetriesExhausted?: () => void;
 }
 
 class AMSFileScanner {
@@ -33,6 +35,7 @@ class AMSFileScanner {
     private test: boolean;
     private options: AMSFileScannerOptions;
     private readonly pendingScans = new Set<string>();
+    private readonly byteFailures = new Map<string, number>();
 
     constructor(amsClient: AmsClient, options: AMSFileScannerOptions = {}, private readonly operations = new AttachmentOperations()) {
         this.amsClient = amsClient;
@@ -83,11 +86,12 @@ class AMSFileScanner {
         }
     }
 
+    private get stopped(): boolean {
+        return !this.shouldQueueScan || this.operations.isRetired;
+    }
+
     public async scanFileCallback(scanResult: FileScanResult, id: string): Promise<void> {
-        if (this.operations.isRetired) {
-            this.end();
-            return;
-        }
+        if (this.stopped || (this.byteFailures.get(id) ?? 0) >= maxByteAttempts) return;
         // Keep one poll per file while its verdict and bytes are still pending.
         if (this.operations.isResetPending || this.pendingScans.has(id)) return;
         this.pendingScans.add(id);
@@ -105,10 +109,11 @@ class AMSFileScanner {
             try {
                 const response = await this.operations.waitForResponse(this.amsClient, "AMSGetViewStatus",
                     this.amsClient.getViewStatus(fileMetadata)) as AMSViewStatusResponse & { scan: FileScanResponse };
+                if (this.stopped) return;
                 const { view_location, scan } = response;
 
                 if (scan.status === AMSViewScanStatus.PASSED) {
-                    // A failed byte request must leave the entry eligible for a fresh verdict next poll.
+                    // A retry must use a fresh verdict, never the previous view location.
                     if (next && activity) await this.renderAttachmentActivity(scanResult, view_location, response, id);
                 } else {
                     this.addOrUpdateFile(id, fileMetadata, scan);
@@ -138,7 +143,8 @@ class AMSFileScanner {
 
     private async addAttachmentToActivity(activity: any, file: File) { // eslint-disable-line @typescript-eslint/no-explicit-any
         const attachmentData = await activityUtils.getAttachments([file]);
-        const attachmentSizes = await activityUtils.getAttachmentSizes([file]);
+        if (this.stopped) return;
+        const attachmentSizes = activityUtils.getAttachmentSizes([file]);
         const index = activity.attachments.findIndex((attachment: any) => (attachment.name === file.name)); // eslint-disable-line @typescript-eslint/no-explicit-any
         activity.attachments[index] = attachmentData[0];
         activity.channelData.attachmentSizes[index] = attachmentSizes[0];
@@ -148,11 +154,25 @@ class AMSFileScanner {
         status?: AMSViewStatusResponse & { scan?: FileScanResponse }, id = scanResult.fileMetadata.id): Promise<void> {
         const { fileMetadata, next, activity } = scanResult;
         if (!this.amsClient) throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
-        const blob = await this.operations.waitForResponse(this.amsClient, "AMSGetView",
-            this.amsClient.getView(fileMetadata, view_location), { size: fileMetadata.size, status }) as Blob;
+        let blob: Blob;
+        try {
+            blob = await this.operations.waitForResponse(this.amsClient, "AMSGetView",
+                this.amsClient.getView(fileMetadata, view_location), { size: fileMetadata.size, status }) as Blob;
+        } catch (error) {
+            // A download failure is not a scan verdict. Stop polling only this attachment.
+            if (!this.stopped) {
+                const failures = (this.byteFailures.get(id) ?? 0) + 1;
+                this.byteFailures.set(id, failures);
+                if (failures === maxByteAttempts) this.options.onByteRetriesExhausted?.();
+            }
+            throw error;
+        }
+        if (this.stopped) return;
+        this.byteFailures.delete(id);
         const file = new File([blob], fileMetadata.name as string, { type: fileMetadata.type });
 
         await this.addAttachmentToActivity(activity, file);
+        if (this.stopped) return;
 
         const index = activity.attachments.findIndex((attachment: any) => (attachment.name === file.name)); // eslint-disable-line @typescript-eslint/no-explicit-any
         activity.channelData.fileScan[index] = { status: AMSViewScanStatus.PASSED };
