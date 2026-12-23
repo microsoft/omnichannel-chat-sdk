@@ -1129,7 +1129,11 @@ describe("direct attachments after the AMS handshake", () => {
 
     it("bounds refused bytes per file without stopping another scan or publishing a false verdict", async () => {
         const { sdk, requests, replies } = await setup();
-        const scanner = new AMSFileScanner(client, {}, sdk["attachmentOperations"]);
+        jest.spyOn(platform, "isNode").mockReturnValue(false);
+        jest.mocked(createACSAdapter).mockReturnValueOnce({ end: jest.fn() });
+        const rejected = jest.spyOn(sdk["acsAdapterLogger"]!, "recordRejectedOperation");
+        await sdk.createChatAdapter({ ACSAdapter: { fileScan: { disabled: false } } });
+        const scanner: AMSFileScanner = jest.mocked(createACSAdapter).mock.calls[0][4].fileScanner;
         const add = (id: string) => {
             const name = `${id}.txt`;
             const next = jest.fn();
@@ -1151,6 +1155,7 @@ describe("direct attachments after the AMS handshake", () => {
         await reply(2, true, "in progress");
         await jest.advanceTimersByTimeAsync(7000);
         await reply(3, true);
+        expect(rejected).not.toHaveBeenCalled();
         await reply(4, false);
         const other = add("other");
         jest.spyOn(activityUtils, "getAttachments").mockResolvedValue([{ name: "other.txt", contentUrl: "data:text/plain,test" }]);
@@ -1160,6 +1165,7 @@ describe("direct attachments after the AMS handshake", () => {
         await reply(6, true);
         await jest.advanceTimersByTimeAsync(21000);
         expect(requests).toHaveLength(7);
+        expect(rejected.mock.calls).toEqual([["AMSDownload", "FileScanByteRetriesExhausted"]]);
         expect(refused.next).not.toHaveBeenCalled();
         expect(refused.activity.channelData.fileScan).toEqual([{ status: "in progress" }]);
         expect(other.next).toHaveBeenCalledTimes(1);
@@ -1167,7 +1173,9 @@ describe("direct attachments after the AMS handshake", () => {
         await sdk.endChat({ isSessionEnded: true });
     });
 
-    it.each(["end", "close"] as const)("stops a pending scan on adapter %s before the adapter exposes its file manager", async method => {
+    it.each([
+        ["end", "status"], ["close", "status"], ["end", "bytes"], ["close", "bytes"], ["end", "render"], ["close", "render"]
+    ] as const)("stops adapter %s during %s without retiring the shared chat", async (method, stage) => {
         const { sdk, requests, replies } = await setup();
         jest.spyOn(platform, "isNode").mockReturnValue(false);
         const teardown = jest.fn();
@@ -1178,16 +1186,36 @@ describe("direct attachments after the AMS handshake", () => {
         const adapter = await sdk.createChatAdapter({ ACSAdapter: { fileScan: { disabled: false } } }) as { end(): void; close(): void };
         const scanner: AMSFileScanner = jest.mocked(createACSAdapter).mock.calls[0][4].fileScanner;
         const poll = jest.spyOn(scanner, "scanFiles");
-        scanner.addOrUpdateFile("file", metadata, { status: "in progress" });
-        scanner.addNext("file", jest.fn());
-        scanner.addActivity("file", { attachments: [] });
+        const next = jest.fn();
+        const activity = { attachments: [{ name: "scan.txt" }], channelData: { fileScan: [{ status: "in progress" }], attachmentSizes: [0] } };
+        const original = JSON.stringify(activity);
+        scanner.addOrUpdateFile("file", { ...metadata, name: "scan.txt" }, { status: "in progress" });
+        scanner.addNext("file", next);
+        scanner.addActivity("file", activity);
+        const render = gate();
+        const read = jest.spyOn(activityUtils, "getAttachments").mockImplementation(async () => {
+            await render.promise;
+            return [{ name: "scan.txt", contentUrl: "data:text/plain,test" }];
+        });
         await jest.advanceTimersByTimeAsync(7000);
+        if (stage !== "status") {
+            replies[0]();
+            await jest.advanceTimersByTimeAsync(0);
+        }
+        if (stage === "render") {
+            replies[1]();
+            await jest.advanceTimersByTimeAsync(0);
+            expect(read).toHaveBeenCalledTimes(1);
+        }
         adapter[method]();
         expect(teardown).toHaveBeenCalledTimes(1);
-        replies[0]();
+        if (stage !== "render") replies[stage === "status" ? 0 : 1]();
+        render.release();
         await jest.advanceTimersByTimeAsync(14000);
         expect(poll).toHaveBeenCalledTimes(1);
-        expect(requests).toEqual([GetViewStatus]);
+        expect(requests).toEqual(stage === "status" ? [GetViewStatus] : [GetViewStatus, GetView]);
+        expect(next).not.toHaveBeenCalled();
+        expect(JSON.stringify(activity)).toBe(original);
         expect(sdk["attachmentOperations"].isRetired).toBe(false);
         await sdk.endChat({ isSessionEnded: true });
     });

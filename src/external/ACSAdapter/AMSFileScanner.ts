@@ -25,6 +25,7 @@ const maxByteAttempts = 2;
 interface AMSFileScannerOptions {
     pollingInterval?: number;
     scanStatusRetrievalDelay?: number;
+    onByteRetriesExhausted?: () => void;
 }
 
 class AMSFileScanner {
@@ -159,7 +160,11 @@ class AMSFileScanner {
                 this.amsClient.getView(fileMetadata, view_location), { size: fileMetadata.size, status }) as Blob;
         } catch (error) {
             // A download failure is not a scan verdict. Stop polling only this attachment.
-            if (!this.stopped) this.byteFailures.set(id, (this.byteFailures.get(id) ?? 0) + 1);
+            if (!this.stopped) {
+                const failures = (this.byteFailures.get(id) ?? 0) + 1;
+                this.byteFailures.set(id, failures);
+                if (failures === maxByteAttempts) this.options.onByteRetriesExhausted?.();
+            }
             throw error;
         }
         if (this.stopped) return;
