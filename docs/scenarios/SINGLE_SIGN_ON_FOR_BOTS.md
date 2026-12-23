@@ -8,118 +8,21 @@
 | --- | --- |
 | [Authenticated chat](../../README.md#authenticated-chat) | `chatSDKConfig.getAuthToken` authenticates the customer to an Omnichannel workstream configured for authenticated chat. Enabling authentication only on the bot doesn't cause the SDK to call this provider. |
 | Live Chat Widget | [`setBotAuthTokenProvider`](https://learn.microsoft.com/en-us/dynamics365/customer-service/develop/reference/methods/setBotAuthTokenProvider) is a widget API, not a Chat SDK method. |
-| Custom Chat SDK client | The bot (agent) requests sign-in with a card. The SDK doesn't automatically exchange a token. Your UI can use interactive sign-in or implement SSO if the bot supplies a trusted `content.tokenPostResource.sasUrl` and accepts a token for the signed-in customer. |
-
-If you need SSO but the URL is missing, check the bot's OAuth connection and token-post support with the bot owner. For Azure Bot Service on .NET, use `Microsoft.Bot.Builder.Dialogs` and `Microsoft.Bot.Builder.Integration.AspNet.Core` version **4.17.2 or later**.
+| Custom Chat SDK client | The bot (agent) requests sign-in with a card. The SDK doesn't automatically exchange a token. Your UI can use interactive sign-in or implement SSO if the bot supports it. |
 
 ## Using Bot Framework Web Chat Control
 
-For interactive sign-in, use the [standard Web Chat setup](../../README.md#using-botframework-webchat) without intercepting the card. If you customize attachment rendering, [pass OAuth and sign-in cards to Web Chat](../DEVELOPMENT_GUIDE.md#render-adaptive-cards-using-attachment-middleware) so their buttons still work.
+Use the [standard Web Chat setup](../../README.md#using-botframework-webchat) for interactive sign-in. Pass the adapter returned by `await chatSDK.createChatAdapter()` directly to Web Chat as `directLine`. No bot token provider or custom sign-in middleware is needed.
 
-For optional SSO, add the following browser middleware to that setup. It intercepts a standalone bot sign-in card **before** Web Chat queues it. On failure, the original queue action reaches Web Chat so it can update both the transcript and suggested actions. Messages with other content pass through unchanged.
+If you customize attachment rendering, [pass OAuth and sign-in cards to Web Chat](../DEVELOPMENT_GUIDE.md#render-adaptive-cards-using-attachment-middleware). Keep the entire activity, including any text, buttons and suggested actions. The customer can then follow the bot's sign-in instructions.
 
-Supply these **application functions**, not SDK options:
+## Prerequisites for optional bot SSO
 
-- `getCurrentSession()` returns the same immutable object for the current conversation and signed-in account. Include the account and conversation identifiers, `signal` from a fresh `AbortController`, `oauthOrigin` and `isNewConversation`. **Abort the controller before sign-out, account or conversation changes, or store disposal.** Never reuse the object, even if the same customer returns.
-- `isTrustedPrompt(session, activity, signInId, sasUrl)` must return `true` synchronously only after verifying the sender, connection and signed URL belong to this bot, customer, conversation and prompt. Use trusted configuration to check the exact HTTPS origin and allowed path. Card fields alone aren't proof of trust. If you can't verify them, use interactive sign-in.
-- `getBotToken(session, signal)` obtains a token for the **captured account** and configured bot connection from your trusted identity provider, or returns `null` if interaction is required. Honor the abort signal. Don't use a mutable default account or assume the workstream JWT is valid for the bot. Never log tokens, signed URLs, card payloads or raw errors.
+For the token-post flow, check the bot's OAuth connection and token-post support with the bot owner. For Azure Bot Service on .NET, use `Microsoft.Bot.Builder.Dialogs` and `Microsoft.Bot.Builder.Integration.AspNet.Core` version **4.17.2 or later**.
 
-Set `oauthOrigin` from the bot's trusted configuration, for example `https://token.botframework.com` or `https://europe.token.botframework.com` for a [regional endpoint](https://learn.microsoft.com/en-us/azure/bot-service/ref-oauth-redirect-urls?view=azure-bot-service-4.0). This is the sign-in button origin, not authorization to post a token.
+Your application needs both a trusted `attachment.content.tokenPostResource.sasUrl` and a token for the signed-in customer that the bot's connection accepts. Don't assume the workstream JWT is valid for the bot.
 
-Set `isNewConversation` to `true` only for the first store of a new chat. On [reconnect or restore](../../README.md#reconnect-to-existing-chat), including a reload or store replacement, set it to `false` to use interactive sign-in. The in-memory set prevents duplicate posts for a sign-in ID within one store, not across reloads.
-
-```js
-function readPrompt(session, activity, isTrustedPrompt) {
-    const cards = activity?.attachments;
-    if (activity?.type !== "message" || activity.from?.role !== "bot" ||
-        activity.text || activity.speak || activity.summary || activity.suggestedActions ||
-        !Array.isArray(cards) || cards.length !== 1) {
-        return null;
-    }
-
-    const card = cards[0];
-    const buttons = card?.content?.buttons;
-    const sasUrl = card?.content?.tokenPostResource?.sasUrl;
-    if (!["application/vnd.microsoft.card.oauth", "application/vnd.microsoft.card.signin"].includes(card?.contentType) ||
-        !Array.isArray(buttons) || buttons.length !== 1 || buttons[0]?.type !== "signin" ||
-        typeof buttons[0].value !== "string" || typeof sasUrl !== "string") {
-        return null;
-    }
-
-    try {
-        const signIn = new URL(buttons[0].value);
-        const post = new URL(sasUrl);
-        const ids = signIn.searchParams.getAll("signin");
-        if (signIn.protocol !== "https:" || signIn.origin !== session.oauthOrigin ||
-            signIn.pathname !== "/api/oauth/signin" ||
-            signIn.username || signIn.password || signIn.hash || ids.length !== 1 || !ids[0].trim() ||
-            post.protocol !== "https:" || post.username || post.password || post.hash || !post.search) {
-            return null;
-        }
-        return isTrustedPrompt(session, activity, ids[0], post.href) === true
-            ? { signInId: ids[0], sasUrl: post.href }
-            : null;
-    } catch {
-        console.warn("Could not validate the bot sign-in prompt.");
-        return null;
-    }
-}
-
-function botSignInMiddleware(getCurrentSession, isTrustedPrompt, getBotToken) {
-    const session = getCurrentSession();
-    const isCurrent = () => session?.signal?.aborted === false && getCurrentSession() === session;
-    const handled = new Set();
-
-    async function handlePrompt({ signInId, sasUrl }, action, next) {
-        if (handled.has(signInId)) {
-            return;
-        }
-        handled.add(signInId); // Reserve before awaiting the token or a replay could post twice.
-
-        try {
-            const signal = AbortSignal.any([session.signal, AbortSignal.timeout(10000)]);
-            const token = await getBotToken(session, signal);
-            if (typeof token === "string" && token.trim() && !signal.aborted && isCurrent()) {
-                const response = await fetch(sasUrl, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ token }),
-                    credentials: "omit",
-                    redirect: "error",
-                    referrerPolicy: "no-referrer",
-                    signal
-                });
-                if (response.status === 200) {
-                    return;
-                }
-            }
-        } catch {
-            if (isCurrent()) {
-                console.warn("Bot SSO failed. Using interactive sign-in.");
-            }
-        }
-        if (isCurrent()) {
-            return next(action);
-        }
-    }
-
-    return () => next => action => {
-        const prompt = action.type === "DIRECT_LINE/QUEUE_INCOMING_ACTIVITY" &&
-            session?.isNewConversation === true && isCurrent() &&
-            readPrompt(session, action.payload?.activity, isTrustedPrompt);
-        return prompt ? handlePrompt(prompt, action, next) : next(action);
-    };
-}
-```
-
-Create the store once for that session, not on every render. Keep the [required message tags middleware](../DEVELOPMENT_GUIDE.md#send-default-channel-message-tags-using-store-middleware). Pass `store` and the unmodified adapter from `await chatSDK.createChatAdapter()` as the `store` and `directLine` props of `ReactWebChat`.
-
-```js
-const store = createStore(
-    {},
-    sendDefaultMessagingTagsMiddleware,
-    botSignInMiddleware(getCurrentSession, isTrustedPrompt, getBotToken)
-);
-```
-
-To check the fallback, try a card with an empty `tokenPostResource`, then simulate a rejected token request or a non-200 response. In each case the original Sign In button should remain usable. HTTP 200 should leave no sign-in prompt. Switch accounts while a token request is pending: the old attempt must not post or show its card in the new session.
+- Verify the bot, connection, prompt and signed HTTPS endpoint against trusted configuration before obtaining or posting a token. The sign-in button can use a [regional OAuth origin](https://learn.microsoft.com/en-us/azure/bot-service/ref-oauth-redirect-urls?view=azure-bot-service-4.0). That origin does not authorize a token post.
+- Bind the token request to the original account and conversation. Cancel pending work on sign-out, conversation changes or disposal, and recheck the session before posting. Don't repeat a token post for a replayed or restored prompt.
+- Send the token only to the verified `sasUrl` as a JSON `POST` with a `token` field. Don't follow redirects or log tokens, signed URLs or card payloads.
+- Keep interactive sign-in available if the URL or token is missing, the card is unsupported or malformed, or the token post fails. Don't hide the card while deciding whether SSO is possible.
