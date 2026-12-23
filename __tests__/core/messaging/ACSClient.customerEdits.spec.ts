@@ -236,6 +236,27 @@ describe("ACSConversation customer edits", () => {
         await conversation.disconnect();
     });
 
+    it("does not replay a polled version as a realtime final or suppress a later edit", async () => {
+        const { conversation, messages } = await createConversation();
+        const callback = jest.fn();
+        const streaming = jest.fn();
+        const final = {
+            ...edited("Complete"), sender: { kind: "communicationUser" as const, communicationUserId: "other" },
+            senderDisplayName: "Agent", metadata: { tags: "public" },
+            streamingMetadata: { streamingMessageType: "final" as const, streamingSequenceNumber: 2 }
+        };
+        messages.mockResolvedValueOnce([snapshot(final)]);
+        await conversation.registerOnNewMessage(callback);
+        await conversation.registerOnStreamingMessage(streaming);
+        conversation["eventListeners"].chatMessageReceived[0](final);
+        expect(streaming).toHaveBeenCalledTimes(1);
+        expect(callback).toHaveBeenCalledTimes(1);
+        conversation["eventListeners"].chatMessageEdited[0]({ ...final, version: "1720000000002", message: "Correction" });
+        expect(callback).toHaveBeenCalledTimes(2);
+        expect(callback.mock.calls[1][0].message).toBe("Correction");
+        await conversation.disconnect();
+    });
+
     it("captures a realtime edit during the initial poll and rejects its older response", async () => {
         const { conversation, messages } = await createConversation();
         const callback = jest.fn();

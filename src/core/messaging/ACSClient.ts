@@ -231,14 +231,13 @@ export class ACSConversation {
 
     public async registerOnNewMessage(onNewMessageCallback: CallableFunction, optionalParams: ACSRegisterOnNewMessageOptionalParams = { disablePolling: false }): Promise<void> {
         this.logger?.startScenario(ACSClientEvent.RegisterOnNewMessage);
-        const postedMessages = new Map<string, "message" | "final">();
+        const postedMessages = new Map<string, { polledVersion?: string; final?: boolean }>();
         const customerMessageUpdates = new MessageUpdateTracker();
         let initialPollPending = optionalParams.disablePolling === false;
         const pendingRealtimeMessages: {
             event: ChatMessageReceivedEvent | ChatMessageEditedEvent;
             isEditEvent: boolean;
         }[] = [];
-        const initialPollMessageVersions = new Map<string, string>();
         const isCustomer = ({ sender, senderDisplayName, metadata }: ChatMessage | ChatMessageReceivedEvent | ChatMessageEditedEvent): boolean => {
             const id = (sender as CommunicationUserIdentifier | undefined)?.communicationUserId;
             return getMessageRole({ sender: { id, displayName: senderDisplayName }, tags: metadata?.tags }, this.sessionInfo?.id) === Role.User;
@@ -293,13 +292,7 @@ export class ACSConversation {
                                     if (customerVersion !== undefined) {
                                         customerMessageUpdates.markDelivered(id, customerVersion);
                                     }
-                                    postedMessages.set(id, "message");
-                                    if (initialPollPending) {
-                                        const version = getMessageVersion(message);
-                                        if (version !== undefined) {
-                                            initialPollMessageVersions.set(id, version);
-                                        }
-                                    }
+                                    postedMessages.set(id, { polledVersion: getMessageVersion(message) });
                                 }
                             } catch (error) {
                                 // Surface message-processing failures instead of
@@ -416,7 +409,9 @@ export class ACSConversation {
                 // ACS can repeat a chunk final as a received message carrying editedOn, not an edit.
                 const receivedFinal = streamingType === "final" && !isEditEvent;
                 const previous = postedMessages.get(id);
-                if (!customerMessageCondition && previous && (!isChatMessageEditedEvent || (receivedFinal && previous === "final"))) {
+                const duplicateFinal = receivedFinal && (previous?.final ||
+                    (previous?.polledVersion !== undefined && previous.polledVersion === getMessageVersion(event)));
+                if (!customerMessageCondition && previous && (!isChatMessageEditedEvent || duplicateFinal)) {
                     return;
                 }
                 // Always deliver to onNewMessage for backward compatibility
@@ -424,7 +419,7 @@ export class ACSConversation {
                 if (customerVersion !== undefined) {
                     customerMessageUpdates.markDelivered(id, customerVersion);
                 }
-                postedMessages.set(id, receivedFinal ? "final" : previous ?? "message");
+                postedMessages.set(id, receivedFinal ? { ...previous, final: true } : previous ?? {});
                 const printableMessage = customerMessageCondition
                     ? { id, bot: false, card: false, content: "", created: event.createdOn }
                     : MessagePrinterFactory.printifyMessage(event, PrinterType.WebSocket);
@@ -446,7 +441,7 @@ export class ACSConversation {
                 if (this.disconnected) {
                     break;
                 }
-                const polledVersion = initialPollMessageVersions.get(event.id);
+                const polledVersion = postedMessages.get(event.id)?.polledVersion;
                 const eventVersion = getMessageVersion(event);
                 if (isEditEvent && polledVersion !== undefined && eventVersion !== undefined
                     && !isNewerMessageVersion(eventVersion, polledVersion)) {
@@ -462,7 +457,6 @@ export class ACSConversation {
                 }
             }
             pendingRealtimeMessages.length = 0;
-            initialPollMessageVersions.clear();
             this.logger?.completeScenario(ACSClientEvent.RegisterOnNewMessage);
         } catch (error) {
             const exceptionDetails = {
