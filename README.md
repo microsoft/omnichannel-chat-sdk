@@ -648,7 +648,7 @@ It downloads the file attachment of the incoming message as a Blob response.
 
 With the V2 AMS iframe, the SDK waits up to **2 minutes** for view status and uses the [size-based deadline](#upload-file-attachment) for file bytes. A missing reply rejects with `DownloadFileAttachmentFailed` and no scan failure `reason`. A late status reply cannot start a download. Retry the download explicitly if the chat still has access.
 
-Web Chat file transfers and scan polling use the same deadlines for replies from the shared AMS iframe. A timeout does not cancel another transfer or count as a passed scan. The iframe resets after outstanding work finishes and reloads on demand. These deadlines do not cover frameless HTTP requests, local file preparation, or the adapter's final message send.
+Web Chat file transfers and scan polling use the same deadlines for replies from the shared AMS iframe. A timeout does not cancel another transfer or count as a passed scan. If Web Chat gets a passed verdict but cannot retrieve the bytes, the next scan poll checks the verdict again before retrying the download. The iframe resets after outstanding work finishes and reloads on demand. These deadlines do not cover frameless HTTP requests, local file preparation, or the adapter's final message send.
 
 In V2, you can download attachments from the last joined chat after `endChat()` only if the SDK knows the token's absolute expiry. The SDK uses the numeric JWT `exp` and the renewal response's `ExpiresOn`, whichever comes first. It does not restart `ExpiresIn`. If the expiry is unknown, the SDK now discards the download credential at chat end. Download these files before you end the chat.
 

@@ -88,8 +88,7 @@ class AMSFileScanner {
             this.end();
             return;
         }
-        if (!this.amsClient || !("dispose" in this.amsClient)) return this.operations.run(() => this.scanFile(scanResult, id));
-        // Overlapping polls must not keep a stalled frame busy indefinitely.
+        // Keep one poll per file while its verdict and bytes are still pending.
         if (this.operations.isResetPending || this.pendingScans.has(id)) return;
         this.pendingScans.add(id);
         try {
@@ -108,14 +107,14 @@ class AMSFileScanner {
                     this.amsClient.getViewStatus(fileMetadata)) as AMSViewStatusResponse & { scan: FileScanResponse };
                 const { view_location, scan } = response;
 
-                this.addOrUpdateFile(id, scanResult.fileMetadata, scan);
-
-                if (scan.status === AMSViewScanStatus.PASSED && next && activity) {
-                    await this.renderAttachmentActivity(scanResult, view_location, response);
-                }
-
-                if (scan.status === AMSViewScanStatus.MALWARE && next && activity) {
-                    await this.renderMalwareActivity(scanResult);
+                if (scan.status === AMSViewScanStatus.PASSED) {
+                    // A failed byte request must leave the entry eligible for a fresh verdict next poll.
+                    if (next && activity) await this.renderAttachmentActivity(scanResult, view_location, response, id);
+                } else {
+                    this.addOrUpdateFile(id, fileMetadata, scan);
+                    if (scan.status === AMSViewScanStatus.MALWARE && next && activity) {
+                        await this.renderMalwareActivity(scanResult);
+                    }
                 }
             } catch (e) {
                 console.error(e);
@@ -145,7 +144,8 @@ class AMSFileScanner {
         activity.channelData.attachmentSizes[index] = attachmentSizes[0];
     }
 
-    public async renderAttachmentActivity(scanResult: FileScanResult, view_location: string, status?: AMSViewStatusResponse): Promise<void> {
+    public async renderAttachmentActivity(scanResult: FileScanResult, view_location: string,
+        status?: AMSViewStatusResponse & { scan?: FileScanResponse }, id = scanResult.fileMetadata.id): Promise<void> {
         const { fileMetadata, next, activity } = scanResult;
         if (!this.amsClient) throw new ChatSDKError(ChatSDKErrorName.AttachmentClientNotLoaded);
         const blob = await this.operations.waitForResponse(this.amsClient, "AMSGetView",
@@ -166,6 +166,8 @@ class AMSFileScanner {
             });
         }
 
+        // Commit before notifying Web Chat so a throwing subscriber cannot repeat delivery.
+        if (status?.scan) this.addOrUpdateFile(id, fileMetadata, status.scan);
         next(activity); // Send updated activity to webchat
     }
 

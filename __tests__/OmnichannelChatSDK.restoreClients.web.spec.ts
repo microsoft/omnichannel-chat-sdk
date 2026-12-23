@@ -19,6 +19,7 @@ import LiveChatVersion from "../src/core/LiveChatVersion";
 import WebUtils from "../src/utils/WebUtils";
 import platform from "../src/utils/platform";
 import AMSFileScanner from "../src/external/ACSAdapter/AMSFileScanner";
+import activityUtils from "../src/external/ACSAdapter/activityUtils";
 import AttachmentOperations from "../src/utils/AttachmentOperations";
 import { ACSConversation } from "../src/core/messaging/ACSClient";
 import AriaTelemetry from "../src/telemetry/AriaTelemetry";
@@ -878,7 +879,7 @@ describe("direct attachments after the AMS handshake", () => {
             jest.requireActual<typeof import("@microsoft/omnichannel-amsclient")>("@microsoft/omnichannel-amsclient").default
         );
         const requests: PostMessageEventName[] = [];
-        const replies: Array<(success?: boolean) => void> = [];
+        const replies: Array<(success?: boolean, verdict?: string) => void> = [];
         const handshake = () => {
             const iframe = document.head.querySelector("iframe");
             if (!iframe?.contentWindow) throw new Error("Missing AMS iframe");
@@ -891,9 +892,11 @@ describe("direct attachments after the AMS handshake", () => {
             jest.spyOn(source, "postMessage").mockImplementation(data => {
                 if (data.eventName === PostMessageEventName.SkypeTokenAuth) return void respond(data);
                 requests.push(data.eventName);
-                const response = data.eventName === GetView ? blob : data.eventName === GetViewStatus
-                    ? { view_location: "view", scan: { status: "passed" }, ...lengths } : metadata;
-                replies.push((success = true) => { respond({ ...data, response, error: { status: 403 } }, success); });
+                replies.push((success = true, verdict = "passed") => {
+                    const response = data.eventName === GetView ? blob : data.eventName === GetViewStatus
+                        ? { view_location: "view", scan: { status: verdict }, ...lengths } : metadata;
+                    respond({ ...data, response, error: { status: 403 } }, success);
+                });
             });
             respond({ clientId: url.searchParams.get("clientId"), eventName: PostMessageEventName.IframeLoaded });
             return iframe;
@@ -1124,25 +1127,55 @@ describe("direct attachments after the AMS handshake", () => {
         await sdk.endChat({ isSessionEnded: true });
     });
 
-    it("does not render a passed attachment when the scanner never gets file bytes", async () => {
-        const { sdk, requests, frame, replies } = await setup();
+    it.each(["timeout", "rejection", "malware on retry"])("rechecks the verdict after a failed byte request and renders once (%s)", async outcome => {
+        const { sdk, requests, frame, replies, handshake, send } = await setup();
         const scanner = new AMSFileScanner(client, {}, sdk["attachmentOperations"]);
         scanner.end();
         const next = jest.fn();
         const activity = { attachments: [{ name: "scan.txt" }], channelData: { fileScan: [{ status: "in progress" }], attachmentSizes: [0] } };
-        const poll = scanner.scanFileCallback({
-            fileMetadata: { ...metadata, name: "scan.txt" }, scan: { status: "in progress" }, next, activity
-        }, "file");
+        const render = jest.spyOn(activityUtils, "getAttachments").mockResolvedValue([{ name: "scan.txt", contentUrl: "data:text/plain,test" }]);
+        scanner.addOrUpdateFile("file", { ...metadata, name: "scan.txt" }, { status: "in progress" });
+        scanner.addActivity("file", activity);
+        scanner.addNext("file", next);
+        await scanner.scanFiles();
         await jest.advanceTimersByTimeAsync(0);
         replies[0]();
-        await jest.advanceTimersByTimeAsync(601000);
+        await jest.advanceTimersByTimeAsync(0);
+        if (outcome !== "timeout") replies[1](false);
+        await jest.advanceTimersByTimeAsync(outcome === "timeout" ? 601000 : 1000);
         expect(requests).toEqual([GetViewStatus, GetView]);
-        expect(frame.isConnected).toBe(false);
-        await poll;
+        expect(frame.isConnected).toBe(outcome !== "timeout");
+        expect(scanner.retrieveFileScanResult("file")?.scan.status).toBe("in progress");
         replies[1]();
         await jest.advanceTimersByTimeAsync(0);
         expect(next).not.toHaveBeenCalled();
         expect(activity.channelData.fileScan[0].status).toBe("in progress");
+        await scanner.scanFiles();
+        await jest.advanceTimersByTimeAsync(0);
+        if (outcome === "timeout") handshake();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(requests).toEqual([GetViewStatus, GetView, GetViewStatus]);
+        const malware = outcome === "malware on retry";
+        const verdict = malware ? "malware" : "passed";
+        replies[2](true, verdict);
+        await jest.advanceTimersByTimeAsync(0);
+        if (!malware) {
+            await scanner.scanFiles();
+            expect(next).not.toHaveBeenCalled();
+            replies[3]();
+        }
+        await jest.advanceTimersByTimeAsync(1000);
+        await scanner.scanFiles();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(requests.filter(stage => stage === GetView)).toHaveLength(malware ? 1 : 2);
+        expect(requests.filter(stage => stage === GetViewStatus)).toHaveLength(2);
+        expect(scanner.retrieveFileScanResult("file")?.scan.status).toBe(verdict);
+        expect(activity.channelData.fileScan[0].status).toBe(verdict);
+        expect(activity.channelData.attachmentSizes[0]).toBe(malware ? 0 : blob.size);
+        expect(render).toHaveBeenCalledTimes(malware ? 0 : 1);
+        expect(next).toHaveBeenCalledTimes(1);
+        expect(next).toHaveBeenCalledWith(activity);
+        expect(send).not.toHaveBeenCalled();
         await sdk.endChat({ isSessionEnded: true });
     });
 
