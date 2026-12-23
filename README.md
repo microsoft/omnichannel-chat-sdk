@@ -636,7 +636,9 @@ In V2, an accepted upload stays with its original chat and sign-in through the f
 
 In a browser using the V2 AMS iframe, the SDK waits up to **2 minutes** to create the file reference and **10 minutes** to upload the bytes. These are separate deadlines, not inactivity timers. AMS does not report progress. A missing reply rejects with `AttachmentClientNotLoaded` and `exceptionDetails.cancellationReason` set to `timeout`. The SDK does not send the attachment message after that timeout. The iframe resets once other transfers finish and reloads on demand.
 
-If the final V2 message send fails, `uploadFileAttachment()` rejects with `ChatSDKSendMessageFailed` instead of resolving with an empty object. Check `httpResponseStatusCode` for a service refusal. If the send has not settled after **2 minutes**, `code` is `AttachmentSendTimeout`. If the response lacks a usable message ID, `code` is `AttachmentSendUnconfirmed`. In both cases **delivery is unknown**: check the original conversation before retrying. Aborting the request cannot recall a message already accepted by the service.
+If the final V2 message send fails, `uploadFileAttachment()` rejects with `ChatSDKSendMessageFailed` instead of resolving with an empty object. **Check `exceptionDetails.deliveryUnknown` before retrying.** When true, check the original conversation first to avoid duplicates. This includes a lost connection, HTTP 408, 499 or 5xx, a missing reply after **2 minutes** (`AttachmentSendTimeout`), and a response without a usable message ID (`AttachmentSendUnconfirmed`). A network error may have a transport `code` or no code at all. Aborting a request cannot recall a message already accepted by the service.
+
+For a refusal such as HTTP 400, `deliveryUnknown` is false. The SDK preserves `httpResponseStatusCode`, `code` and `retryAfterMs` when available. Without `AbortController`, the SDK rejects with code `AttachmentSendUnavailable` before sending the final chat message. The file may already have uploaded to AMS.
 
 ### Download File Attachment
 

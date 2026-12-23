@@ -670,9 +670,15 @@ export class ACSConversation {
         }
 
         const timeout = { code: "AttachmentSendTimeout" };
-        const controller = timeoutMs && typeof AbortController !== "undefined" ? new AbortController() : undefined;
+        let controller: AbortController | undefined;
         try {
-            if (timeoutMs && !thread) throw new Error("Missing attachment thread");
+            if (timeoutMs) {
+                // A send waiting on credentials must remain cancellable until the deadline.
+                if (!thread || typeof AbortController !== "function") {
+                    throw Object.assign(new Error("Attachment send unavailable"), { code: "AttachmentSendUnavailable" });
+                }
+                controller = new AbortController();
+            }
             const send = thread?.sendMessage(sendMessageRequest, controller ? { ...sendMessageOptions, abortSignal: controller.signal } : sendMessageOptions);
             const response = timeoutMs && send ? await withTimeout(send, timeoutMs, timeout) : await send;
             if (timeoutMs && (typeof response?.id !== "string" || !response.id.trim())) {

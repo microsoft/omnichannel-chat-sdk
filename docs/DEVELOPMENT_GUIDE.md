@@ -526,7 +526,7 @@ fileSelector.onchange = async (event) => {
         try {
             await chatSDK.uploadFileAttachment(file);
         } catch (error) {
-            console.error(['AttachmentSendTimeout', 'AttachmentSendUnconfirmed'].includes(error?.code)
+            console.error(error?.exceptionDetails?.deliveryUnknown
                 ? 'Delivery unknown. Check the conversation before trying again.'
                 : 'Attachment upload failed.');
             return;

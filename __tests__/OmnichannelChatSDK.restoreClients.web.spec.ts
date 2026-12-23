@@ -1001,7 +1001,7 @@ describe("direct attachments after the AMS handshake", () => {
         const { sdk, upload, replies, send, failure, completion } = await setup();
         send.mockResolvedValueOnce(response);
         const pending = expect(upload()).rejects.toMatchObject({
-            message: "ChatSDKSendMessageFailed", code: "AttachmentSendUnconfirmed"
+            message: "ChatSDKSendMessageFailed", code: "AttachmentSendUnconfirmed", exceptionDetails: { deliveryUnknown: true }
         });
         await jest.advanceTimersByTimeAsync(0);
         replies[0]();
@@ -1012,6 +1012,51 @@ describe("direct attachments after the AMS handshake", () => {
         expect(failure.mock.calls.filter(([data]) => data?.Event === failEvent(TelemetryEvent.UploadFileAttachment))).toHaveLength(1);
         expect(completion.mock.calls.some(([data]) => data?.Event === completeEvent(TelemetryEvent.UploadFileAttachment))).toBe(false);
         await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it.each([
+        { error: { code: "ERR_NETWORK", retryAfterMs: 500 }, diagnostics: { code: "ERR_NETWORK", retryAfterMs: 500 } },
+        { error: new Error("connection closed"), diagnostics: {} },
+        { error: { statusCode: 504 }, diagnostics: { httpResponseStatusCode: 504 } },
+        { error: { statusCode: 408 }, diagnostics: { httpResponseStatusCode: 408 } }
+    ])("flags ambiguous delivery and preserves transport diagnostics (%#)", async ({ error, diagnostics }) => {
+        const { sdk, upload, replies, send, failure } = await setup();
+        send.mockRejectedValueOnce(error);
+        const pending = expect(upload()).rejects.toMatchObject({
+            message: "ChatSDKSendMessageFailed", exceptionDetails: { deliveryUnknown: true }, ...diagnostics
+        });
+        await jest.advanceTimersByTimeAsync(0);
+        replies[0]();
+        await jest.advanceTimersByTimeAsync(0);
+        replies[1]();
+        await pending;
+        expect(send).toHaveBeenCalledTimes(1);
+        const errors = failure.mock.calls.filter(([data]) => data?.Event === failEvent(TelemetryEvent.UploadFileAttachment));
+        expect(errors).toHaveLength(1);
+        expect(JSON.stringify(errors)).not.toMatch(/ERR_NETWORK|connection closed/);
+        await sdk.endChat({ isSessionEnded: true });
+    });
+
+    it("does not dispatch an uncancellable send without AbortController", async () => {
+        const { sdk, upload, replies, send } = await setup();
+        const controller = Object.getOwnPropertyDescriptor(globalThis, "AbortController");
+        Object.defineProperty(globalThis, "AbortController", { value: undefined, configurable: true });
+        try {
+            const pending = expect(upload()).rejects.toMatchObject({
+                message: "ChatSDKSendMessageFailed", code: "AttachmentSendUnavailable", exceptionDetails: { deliveryUnknown: false }
+            });
+            await jest.advanceTimersByTimeAsync(0);
+            replies[0]();
+            await jest.advanceTimersByTimeAsync(0);
+            replies[1]();
+            await pending;
+            expect(send).not.toHaveBeenCalled();
+            expect(sdk["conversation"]).toHaveProperty("pendingUploads", 0);
+        } finally {
+            if (controller) Object.defineProperty(globalThis, "AbortController", controller);
+            else Reflect.deleteProperty(globalThis, "AbortController");
+            await sdk.endChat({ isSessionEnded: true });
+        }
     });
 
     it.each(["AMS failure", "ACS 400", "ACS timeout", "ACS abort"])("rejects %s once without retrying a send", async outcome => {
@@ -1034,6 +1079,7 @@ describe("direct attachments after the AMS handshake", () => {
             : { message: "ChatSDKSendMessageFailed", ...(outcome === "ACS 400" ? { httpResponseStatusCode: 400 } : { code: "AttachmentSendTimeout" }) };
         expect(rejected).toHaveBeenCalledWith(expect.objectContaining(expected));
         await pending;
+        if (outcome !== "AMS failure") expect(rejected.mock.calls[0][0].exceptionDetails.deliveryUnknown).toBe(timeout);
         if (timeout) expect(send.mock.calls[0][1].abortSignal.aborted).toBe(true);
         late.release();
         await jest.advanceTimersByTimeAsync(0);

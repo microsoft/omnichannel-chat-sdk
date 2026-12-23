@@ -3411,17 +3411,20 @@ class OmnichannelChatSDK {
                 await (conversation as ACSConversation).sendMessage(sendMessageRequest, thread, attachmentRequestTimeoutMs);
             } catch (error) {
                 const diagnostics = getSendErrorDiagnostics(error);
+                const status = diagnostics.httpResponseStatusCode;
+                // A lost response (including a gateway timeout) is not evidence that ACS refused the send.
+                const refused = status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 499;
                 const details: ChatSDKExceptionDetails = {
                     response: ChatSDKErrorName.ChatSDKSendMessageFailed,
+                    deliveryUnknown: diagnostics.code !== "AttachmentSendUnavailable" && !refused,
                     cancellationReason: diagnostics.code === "AttachmentSendTimeout" ? "timeout" : undefined
                 };
                 scenarioMarker.failScenario(TelemetryEvent.UploadFileAttachment, {
                     ...telemetryData,
-                    HttpStatus: String(diagnostics.httpResponseStatusCode ?? "None"),
+                    HttpStatus: String(status ?? "None"),
                     ExceptionDetails: JSON.stringify(details)
                 });
-                throw new ChatSDKError(ChatSDKErrorName.ChatSDKSendMessageFailed,
-                    diagnostics.httpResponseStatusCode, details, diagnostics);
+                throw new ChatSDKError(ChatSDKErrorName.ChatSDKSendMessageFailed, status, details, diagnostics);
             }
 
             scenarioMarker.completeScenario(TelemetryEvent.UploadFileAttachment, telemetryData);
