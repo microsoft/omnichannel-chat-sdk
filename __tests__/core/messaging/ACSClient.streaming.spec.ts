@@ -122,16 +122,15 @@ describe('ACSClient - Streaming', () => {
             expect(msg.streamingMetadata.streamingMessageType).toBe('streaming');
         });
 
-        it('should fire-through to chatMessageReceived listeners on final', async () => {
+        it('delivers a logged final with array tags to both streaming and chatMessageReceived listeners', async () => {
             const { client, conversation } = await createConversation();
             const streamCallback = jest.fn();
             const newMessageCallback = jest.fn();
+            const recordIndividualEvent = jest.fn();
+            conversation.logger = { startScenario: jest.fn(), completeScenario: jest.fn(), failScenario: jest.fn(), recordIndividualEvent };
 
             // Register onNewMessage first (which subscribes to chatMessageReceived)
-            conversation.keepPolling = true;
-            jest.spyOn(conversation, 'getMessages').mockResolvedValue([{ id: 'id', sender: { displayName: 'name' } }]);
-            (global as any).setTimeout = jest.fn();
-            await conversation.registerOnNewMessage(newMessageCallback);
+            await conversation.registerOnNewMessage(newMessageCallback, { disablePolling: true });
 
             // Now register streaming
             await conversation.registerOnStreamingMessage(streamCallback);
@@ -151,7 +150,7 @@ describe('ACSClient - Streaming', () => {
                 recipient: { communicationUserId: 'user', kind: 'communicationUser' },
                 type: 'text',
                 version: '1',
-                metadata: {},
+                metadata: { tags: ['public'] },
                 streamingMetadata: {
                     streamingMessageType: 'final',
                     streamEndReason: 'completed',
@@ -164,9 +163,26 @@ describe('ACSClient - Streaming', () => {
             // Streaming callback should be called
             expect(streamCallback).toHaveBeenCalledTimes(1);
             expect(streamCallback.mock.calls[0][0].streamingMetadata.streamingMessageType).toBe('final');
+            expect(streamCallback.mock.calls[0][0].role).toBe('agent');
+            expect(recordIndividualEvent).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({
+                streamingMessageType: 'final', tags: ['public'], content: `${fakeFinalEvent.message.length} chars`
+            }));
 
             // Fire-through: newMessageCallback should also be called
+            expect(newMessageCallback).toHaveBeenCalledTimes(1);
             expect(newMessageCallback).toHaveBeenCalledWith(fakeFinalEvent);
+        });
+
+        it('does not mistake a previous non-final arrival for an already delivered final', async () => {
+            const { conversation } = await createConversation();
+            const incoming = jest.fn();
+            await conversation.registerOnNewMessage(incoming, { disablePolling: true });
+            await conversation.registerOnStreamingMessage(jest.fn());
+            const receive = conversation.eventListeners.chatMessageReceived[0];
+            const message = { id: "progress", sender: { communicationUserId: "bot" }, editedOn: new Date() };
+            receive({ ...message, message: "Partial", streamingMetadata: { streamingMessageType: "streaming" } });
+            receive({ ...message, message: "Complete", streamingMetadata: { streamingMessageType: "final" } });
+            expect(incoming.mock.calls.map(([event]) => event.message)).toEqual(["Partial", "Complete"]);
         });
 
         it('should not crash when callback throws synchronously', async () => {

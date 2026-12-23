@@ -44,6 +44,17 @@ describe('Utilities', () => {
         expect(isSystemMessage(message)).toBe(false);
     });
 
+    it.each([
+        ['"system",queueposition', true],
+        ['subsystem,systematic', false],
+        ['notpublic,private', false]
+    ])("matches only complete IC3 role tags in %s", (tags, system) => {
+        const message = { messageType: MessageType.UserMessage, properties: { tags } };
+        expect(isSystemMessage(message)).toBe(system);
+        expect(getMessageRole(message)).toBe(system ? Role.System : Role.Unknown);
+        expect(isSystemMessage({ tags })).toBe(system);
+    });
+
     it('utilities.isSystemMessage() should not break if `properties.tags` property does not exist', () => {
         const message = {
             content: 'sample',
@@ -76,6 +87,18 @@ describe('Utilities', () => {
         }
 
         expect(isCustomerMessage(message)).toBe(false);
+    });
+
+    it("normalizes direct IC3 tags before applying system precedence", () => {
+        const message = { tags: ["public", ' "system" '] };
+        expect(isSystemMessage(message)).toBe(true);
+        expect(getMessageRole(message)).toBe(Role.System);
+    });
+
+    it("recognizes customers from whole tags or an already resolved role", () => {
+        expect(isCustomerMessage({ tags: ["ChannelId-lcw", " FromCustomer "] })).toBe(true);
+        expect(isCustomerMessage({ role: Role.User })).toBe(true);
+        expect(isCustomerMessage({ tags: ["NotFromCustomer"] })).toBe(false);
     });
 
     it('utilities.isClientIdNotFoundErrorMessage() should return true if error has UserId Not Found error', () => {

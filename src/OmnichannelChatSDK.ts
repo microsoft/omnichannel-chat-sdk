@@ -15,7 +15,7 @@ import { createCoreServicesOrgUrl, getCoreServicesGeoName, isCoreServicesOrgUrl,
 import { defaultLocaleId, getLocaleStringFromId, getRegionalLocaleStringFromId } from "./utils/locale";
 import exceptionThrowers, { throwAMSLoadFailure } from "./utils/exceptionThrowers";
 import { classifyNetworkError } from "./utils/errorClassifier";
-import { getRuntimeId, isClientIdNotFoundErrorMessage, isCustomerMessage } from "./utils/utilities";
+import { getMessageRole, getRuntimeId, isClientIdNotFoundErrorMessage, isCustomerMessage } from "./utils/utilities";
 import { getMessageVersion, isMessageEdited, MessageUpdateTracker } from "./utils/messageUpdates";
 import { loadScript, removeElementById } from "./utils/WebUtils";
 import { retrieveRegionBasedUrl, shouldUseFramedMode } from "./utils/AMSClientUtils";
@@ -2593,7 +2593,10 @@ class OmnichannelChatSDK {
         }
 
         try {
-            const messages = await (this.conversation as (IConversation | ACSConversation))?.getMessages();
+            const messages = this.liveChatVersion === LiveChatVersion.V1
+                ? (await (this.conversation as IConversation)?.getMessages())?.map(message =>
+                    createOmnichannelMessage(message, { liveChatVersion: LiveChatVersion.V1 }))
+                : await (this.conversation as ACSConversation)?.getMessages();
             this.recordMessages(messages);
 
             this.scenarioMarker.completeScenario(TelemetryEvent.GetMessages, {
@@ -2722,6 +2725,7 @@ class OmnichannelChatSDK {
 
         if (this.liveChatVersion === LiveChatVersion.V2) {
             const postedMessages = new Set();
+            const customerId = this.chatToken.visitorId || 'teamsvisitor';
             const customerMessageUpdates = new MessageUpdateTracker();
             const getNewCustomerVersion = (message: { id: string }): string | undefined => {
                 const version = getMessageVersion(message);
@@ -2745,11 +2749,8 @@ class OmnichannelChatSDK {
                     if (postedMessages.has(id)) {
                         continue;
                     }
-                    const customerMessage = isCustomerMessage(message);
-                    const customerVersion = customerMessage ? getMessageVersion(message) : undefined;
-                    if (customerMessage) {
-                        message.role = Role.User;
-                    }
+                    message.role ??= getMessageRole(message, customerId);
+                    const customerVersion = message.role === Role.User ? getMessageVersion(message) : undefined;
 
                     postedMessages.add(id);
                     onNewMessageCallback(message);
@@ -2794,6 +2795,7 @@ class OmnichannelChatSDK {
                     try {
                         omnichannelMessage = createOmnichannelMessage(event, {
                             liveChatVersion: this.liveChatVersion,
+                            customerId,
                             debug: (this.detailedDebugEnabled ? this.debugACS : this.debug),
                         });
                     } catch (error) {
@@ -2805,7 +2807,7 @@ class OmnichannelChatSDK {
                         return;
                     }
 
-                    const customerMessage = isCustomerMessage(omnichannelMessage);
+                    const customerMessage = omnichannelMessage.role === Role.User;
                     if (customerMessage && !isMessageEdited(event)) {
                         return;
                     }
@@ -2813,10 +2815,6 @@ class OmnichannelChatSDK {
                     if (customerMessage && customerVersion === undefined) {
                         return;
                     }
-                    if (customerMessage) {
-                        omnichannelMessage.role = Role.User;
-                    }
-
                     // send callback for new messages or edited existent messages
                     if (customerMessage || !postedMessages.has(id) || isChatMessageEditedEvent) {
                         onNewMessageCallback(omnichannelMessage);

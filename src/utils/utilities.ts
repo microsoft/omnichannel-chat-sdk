@@ -1,42 +1,48 @@
 import ACSParticipantDisplayName from "../core/messaging/ACSParticipantDisplayName";
+import LiveChatVersion from "../core/LiveChatVersion";
 import MessageType from "@microsoft/omnichannel-ic3core/lib/model/MessageType";
-import { uuidv4 } from "@microsoft/ocsdk";
 import { Role } from "../core/messaging/OmnichannelMessage";
+import { customerMessageTag, parseMessageTags } from "../core/messaging/MessageTags";
+import { uuidv4 } from "@microsoft/ocsdk";
 
-export const isSystemMessage = (message: any): boolean => { // eslint-disable-line @typescript-eslint/no-explicit-any
-    const {messageType, properties} = message;
-
-    const conditionV1 = messageType === MessageType.UserMessage
-    && properties
-    && properties.tags
-    && properties.tags.includes("system");
-
-    const conditionV2 = message.tags && message.tags.includes("system");
-    return conditionV1 || conditionV2 || false;
+interface MessageRoleSource {
+    liveChatVersion?: LiveChatVersion;
+    messageType?: MessageType;
+    role?: string;
+    properties?: Record<string, unknown>;
+    tags?: string[] | string;
+    sender?: { id?: string; displayName?: string };
 }
 
-export const isCustomerMessage = (message: any): boolean => { // eslint-disable-line @typescript-eslint/no-explicit-any
-    const {sender} = message;
+const roleTags = ({ liveChatVersion, messageType, properties, tags }: MessageRoleSource): string[] | undefined => {
+    const direct = parseMessageTags(tags);
+    // Converted ACS messages already carry the normalized metadata. IC3 may supply either field.
+    if (liveChatVersion === LiveChatVersion.V2 && direct?.length) return direct;
+    if (messageType !== MessageType.UserMessage || properties?.tags === undefined) return direct;
+    const propertyTags = parseMessageTags(properties.tags);
+    if (!direct?.length) return propertyTags;
+    return propertyTags ? direct.concat(propertyTags) : direct;
+};
 
-    const conditionV1 = sender && sender.id && sender.id.includes('contacts/8:');
-    const conditionV2 = sender && sender.displayName && sender.displayName === ACSParticipantDisplayName.Customer;
+export const isSystemMessage = (message: any): boolean => roleTags(message)?.includes("system") ?? false; // eslint-disable-line @typescript-eslint/no-explicit-any
 
-    return conditionV1 || conditionV2 || false;
-}
+const hasCustomerIdentity = ({ role, sender }: MessageRoleSource, tags: string[] | undefined, customerId?: string): boolean =>
+    role === Role.User || sender?.displayName === ACSParticipantDisplayName.Customer ||
+    (typeof sender?.id === "string" && (sender.id.includes("contacts/8:") || (Boolean(customerId) && sender.id === customerId))) ||
+    tags?.includes(customerMessageTag) === true;
 
-export const getMessageRole = (message: any): string => { // eslint-disable-line @typescript-eslint/no-explicit-any
-    const { messageType, properties, tags } = message;
+export const isCustomerMessage = (message: any): boolean => hasCustomerIdentity(message, roleTags(message)); // eslint-disable-line @typescript-eslint/no-explicit-any
 
-    const isBotMessage = (messageType === MessageType.UserMessage && (!properties.tags || Object.keys(properties.tags).length === 0)) &&
-        (tags && tags.length === 0);
-
-    const isAgentMessage = (messageType === MessageType.UserMessage && properties?.tags?.includes("public")) ||
-        (tags && tags.includes("public"));
-
-    if (isBotMessage) return Role.Bot;
-    if (isAgentMessage) return Role.Agent;
-    if (isSystemMessage(message)) return Role.System;
-    if (isCustomerMessage(message)) return Role.User;
+export const getMessageRole = (message: MessageRoleSource, customerId?: string): Role => {
+    const tags = roleTags(message);
+    if (hasCustomerIdentity(message, tags, customerId)) return Role.User;
+    if (tags?.includes("system")) return Role.System;
+    if (tags?.includes("public")) return Role.Agent;
+    // ACS also creates an empty tag list for history with no sender name or role evidence.
+    if (message.liveChatVersion === LiveChatVersion.V2 && !message.sender?.displayName) return Role.Unknown;
+    if (message.messageType === MessageType.UserMessage && message.tags?.length === 0 && tags?.length === 0) {
+        return Role.Bot;
+    }
     return Role.Unknown;
 };
 
