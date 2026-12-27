@@ -19,7 +19,7 @@
     "@babel/core": "^7.29.17",
     "@babel/preset-env": "^7.28.6",
     "@playwright/test": "^1.28.1",
-    "esbuild": "^0.25.12",
+    "esbuild": "^0.28.2",
     "esbuild-plugin-polyfill-node": "^0.3.0",
     "yaml": "^2.9.1"
   },
