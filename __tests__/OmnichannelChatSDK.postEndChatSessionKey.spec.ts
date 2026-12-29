@@ -248,6 +248,56 @@ describe('Chat session key', () => {
 
     const contextWithoutKey = { requestId: 'request-B', chatToken: { chatId: 'chat-B', token: 'token-B', regionGTMS: {} } };
 
+    it.each(['completed', 'pending'])('closes A with a %s saved B lookup and keeps both transcript targets', async phase => {
+        const sdk = await createStartedChatSDK({}, undefined, true);
+        await sdk.authenticateChat('auth-A');
+        const ended = contextWithoutSessionId(sdk);
+        const saved = { ...contextWithoutKey, sessionId: 'session-B' };
+        const nonce = sdk.OCClient.configuration.authCodeNonce;
+        if (phase === 'pending') heldValidation = 'getliveworkitemdetails';
+        const details = sdk.getConversationDetails({ liveChatContext: saved });
+        try {
+            if (phase === 'pending') {
+                await waitForRequests('getliveworkitemdetails', 1);
+                expect(heldResponses).toHaveLength(1);
+            } else {
+                await details;
+            }
+            expect(await sdk.getCurrentLiveChatContext()).toMatchObject({ ...ended, sessionId: 'session-A' });
+
+            await sdk.endChat();
+            expect(await sdk.getCurrentLiveChatContext()).toEqual({});
+        } finally {
+            heldValidation = '';
+            releaseHeldResponses();
+        }
+
+        await expect(details).resolves.toEqual({ state: 'Active', conversationId: 'conversation-id' });
+        const lookups = requestsMatching('getliveworkitemdetails');
+        expect(lookups).toHaveLength(1);
+        expect(new URL(lookups[0].url).pathname).toBe('/livechatconnector/auth/getliveworkitemdetails/org-id/widget-id/request-B');
+        expect(lookups[0].headers).toMatchObject({ 'oc-sessionid': 'session-B', authenticatedusertoken: 'auth-A' });
+        const closes = requestsMatching('/sessionclose/');
+        expect(closes).toHaveLength(1);
+        expect(new URL(closes[0].url).pathname).toBe(`/livechatconnector/auth/sessionclose/org-id/widget-id/${ended.requestId}`);
+        expect(closes[0].headers).toMatchObject({ 'oc-sessionid': 'session-A', authenticatedusertoken: 'auth-A' });
+        expect(closes[0].headers.authcodenonce).toBe(nonce);
+        expect(await sdk.getCurrentLiveChatContext()).toEqual({});
+        expect(sdk.OCClient.sessionId).toBeNull();
+        expect(sdk.OCClient.configuration.authCodeNonce).toBe(nonce);
+
+        await sdk.getLiveChatTranscript({ liveChatContext: saved });
+        await sdk.getLiveChatTranscript({ liveChatContext: ended });
+        const transcripts = requestsMatching('getchattranscripts');
+        expect(transcripts.map(request => new URL(request.url).pathname)).toEqual([
+            '/livechatconnector/v2/auth/getchattranscripts/chat-B/request-B',
+            `/livechatconnector/v2/auth/getchattranscripts/chat-A/${ended.requestId}`
+        ]);
+        expect(transcripts[0].headers).toMatchObject({ authorization: 'token-B', 'oc-sessionid': 'session-B' });
+        expect(transcripts[1].headers).toMatchObject({ authorization: 'token-A', 'oc-sessionid': 'session-A' });
+        expect(sdk.OCClient.sessionId).toBeNull();
+    });
+
     it.each([false, true])('reads the saved context without restoring its credentials when the active chat ends during preflight (renewal: %s)', async renew => {
         const sdk = await createStartedChatSDK({ getAuthToken: async () => renewedToken });
         sdk.authenticatedUserToken = 'auth-A';

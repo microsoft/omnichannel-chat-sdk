@@ -12,6 +12,7 @@ import { defaultLocaleId, getLocaleStringFromId } from "../src/utils/locale";
 import { AWTLogManager } from "../src/external/aria/webjs/AriaSDK";
 import AriaTelemetry from "../src/telemetry/AriaTelemetry";
 import ScenarioMarker from "../src/telemetry/ScenarioMarker";
+import TelemetryEvent from "../src/telemetry/TelemetryEvent";
 import ChatAdapterProtocols from "../src/core/messaging/ChatAdapterProtocols";
 import ConversationMode from '../src/core/ConversationMode';
 import FileSharingProtocolType from "@microsoft/omnichannel-ic3core/lib/model/FileSharingProtocolType";
@@ -4994,6 +4995,44 @@ describe('Omnichannel Chat SDK, Sequential', () => {
 
             expect(chatSDK.conversation.registerOnNewMessage.mock.calls[0][1].disablePolling).toBe(false);
             expect(chatSDK.conversation.registerOnNewMessage).toHaveBeenCalledTimes(1);
+        });
+
+        it.each([0, 1])("distinguishes a V2 history failure after %i messages from an empty result", async count => {
+            const sdk = new OmnichannelChatSDK(omnichannelConfig, { telemetry: { disable: true } });
+            sdk.getChatConfig = jest.fn();
+            await sdk.initialize();
+
+            const next = jest.fn().mockRejectedValue(new Error("History unavailable"));
+            if (count === 1) {
+                next.mockResolvedValueOnce({
+                    done: false,
+                    value: {
+                        id: "partial", type: "text", content: { message: "Partial history" }, createdOn: new Date(0),
+                        sender: { kind: "communicationUser", communicationUserId: "other" }, metadata: {}
+                    }
+                });
+            }
+            const listMessages = jest.fn().mockReturnValueOnce({ next }).mockReturnValueOnce([].values());
+            sdk.ACSClient.chatClient = {
+                getChatThreadClient: () => ({ listMessages }), startRealtimeNotifications: jest.fn(), on: jest.fn()
+            };
+            sdk.conversation = await sdk.ACSClient.joinConversation({ id: "customer", threadId: "thread" });
+            const started = jest.spyOn(sdk.scenarioMarker, "startScenario");
+            const failed = jest.spyOn(sdk.scenarioMarker, "failScenario");
+            const completed = jest.spyOn(sdk.scenarioMarker, "completeScenario");
+
+            await expect(sdk.getMessages()).resolves.toBeUndefined();
+            expect(next).toHaveBeenCalledTimes(count + 1);
+            expect(listMessages).toHaveBeenCalledTimes(1);
+            expect(started).toHaveBeenNthCalledWith(1, TelemetryEvent.GetMessages, expect.any(Object));
+            expect(failed).toHaveBeenCalledWith(TelemetryEvent.GetMessages, expect.any(Object));
+            expect(completed).not.toHaveBeenCalled();
+
+            await expect(sdk.getMessages()).resolves.toStrictEqual([]);
+            expect(listMessages).toHaveBeenCalledTimes(2);
+            expect(started).toHaveBeenNthCalledWith(2, TelemetryEvent.GetMessages, expect.any(Object));
+            expect(completed).toHaveBeenCalledWith(TelemetryEvent.GetMessages, expect.any(Object));
+            expect(failed).toHaveBeenCalledTimes(1);
         });
 
         it.each(["customer", undefined])("keeps V2 message roles consistent across history and realtime for visitorId %p", async visitorId => {
