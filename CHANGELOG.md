@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [2.2.0] - 2026-12-23
+## [2.2.0] - 2026-12-29
 
 This release uses 2.2.0 because it retains existing entry points and error names and corrects how the SDK classifies saved-chat lookup failures. A transient failure does not invalidate a saved chat. Review the error mappings and the download limits after `endChat()` before upgrading.
 
@@ -19,6 +19,7 @@ Error-name summary for hosts that match `ChatSDKError` names. No error name is r
 
 ### Changed
 
+- OCSDK 1.0.0 uses a 30-second total retry budget for `getChatConfig`. Time spent on the initial request counts against the budget, but the budget does not cap that request's timeout.
 - **V2 attachments:** Direct calls, Web Chat transfers and scan polling now bound AMS iframe replies, allowing extra time for large or unknown-size files. After a passed scan and failed download, the opt-in Web Chat scanner rechecks the verdict before one automatic retry, then stops polling that file if the bytes still cannot be retrieved. Catch `AttachmentClientNotLoaded` on a direct iframe upload timeout and `DownloadFileAttachmentFailed` on a download timeout. The final direct message disables automatic transport retries and rejects with `ChatSDKSendMessageFailed` instead of resolving with `{}` on failure. If `exceptionDetails.deliveryUnknown` is true (including network errors, timeouts or missing message IDs), check the original conversation before retrying to avoid duplicates. Without `AbortController`, the SDK rejects with code `AttachmentSendUnavailable` before sending the chat message.
 - If an explicit sign-in change cancels `emailLiveChatTranscript` before dispatch, the promise rejects with `AuthenticationFailure`. The SDK sends no request. After dispatch, an HTTP error can still resolve the promise. OCSDK can retry transport failures such as HTTP 503.
 - **Breaking change for hosts with a restrictive Content Security Policy (CSP):** AMS Client 1.0.0 loads `livechatwidget/amsclient/1.0.0/iframe.html` from the supported regional widget snippet origin. Standard Live Chat Widget hosts that already allow that origin in `frame-src` need no change for this iframe. Permission in `script-src` alone does not permit the iframe. Before upgrading, allow that origin in `frame-src`. For missing or unsupported snippets or `disableAMSRegionBasedUrl: true`, allow `https://oc-cdn-ocprod.azureedge.net` instead. The old `comms.omnichannelengagementhub.com` origin alone no longer works. A blocked iframe can cause sequential SDK initialization to fail. Parallel initialization continues and records the attachment client failure.
