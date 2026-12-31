@@ -16,8 +16,8 @@ describe('Omnichannel Chat SDK, chat token renewal', () => {
     AWTLogManager.initialize = jest.fn();
 
     const omnichannelConfig = {
-        orgUrl: '[data-org-url]',
-        orgId: '[data-org-id]',
+        orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+        orgId: 'org',
         widgetId: '[data-app-id]'
     };
 

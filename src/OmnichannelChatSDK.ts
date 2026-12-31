@@ -18,6 +18,7 @@ import { classifyNetworkError } from "./utils/errorClassifier";
 import { getMessageRole, getRuntimeId, isClientIdNotFoundErrorMessage, isCustomerMessage } from "./utils/utilities";
 import { getMessageVersion, isMessageEdited, MessageUpdateTracker } from "./utils/messageUpdates";
 import { loadScript, removeElementById } from "./utils/WebUtils";
+import { getTrustedCallingOrigin, isTrustedOrgUrl } from "./utils/trustedHosts";
 import { retrieveRegionBasedUrl, shouldUseFramedMode } from "./utils/AMSClientUtils";
 import validateSDKConfig, { defaultChatSDKConfig } from "./validators/SDKConfigValidators";
 
@@ -601,7 +602,14 @@ class OmnichannelChatSDK {
             return this.liveChatConfig;
         }
 
-        this.useCoreServicesOrgUrlIfNotSet();
+        try {
+            this.useCoreServicesOrgUrlIfNotSet();
+        } catch (error) {
+            this.scenarioMarker.failScenario(TelemetryEvent.InitializeChatSDK, {
+                ExceptionDetails: JSON.stringify({ response: "InvalidOrganizationOrigin" })
+            });
+            throw error;
+        }
 
         const useCoreServices = isCoreServicesOrgUrl(this.omnichannelConfig.orgUrl);
         try {
@@ -3778,6 +3786,17 @@ class OmnichannelChatSDK {
             exceptionThrowers.throwFeatureDisabled(this.scenarioMarker, TelemetryEvent.GetVoiceVideoCalling, message);
         }
 
+        if (!this.widgetSnippetBaseUrl) {
+            const exceptionDetails = {
+                response: "VoiceVideoCallingLoadFailed",
+                message: "No approved VoiceVideoCalling deployment origin"
+            };
+            this.scenarioMarker.failScenario(TelemetryEvent.GetVoiceVideoCalling, {
+                ExceptionDetails: JSON.stringify(exceptionDetails)
+            });
+            throw new Error(exceptionDetails.response);
+        }
+
         if (this.widgetSnippetBaseUrl && this.widgetSnippetBaseUrl.length) {
             return new Promise(async (resolve) => { // eslint-disable-line no-async-promise-executor
                 // When there is new calling version, release new omni-channel chat sdk version with updated calling version
@@ -4439,14 +4458,7 @@ class OmnichannelChatSDK {
     }
 
     private async setWidgetSnippetBaseUrl(liveWSAndLiveChatEngJoin: LiveWSAndLiveChatEngJoin): Promise<void> {
-        const widgetSnippetSourceRegex = new RegExp(`src="(https:\\/\\/[\\w-.]+)[\\w-.\\/]+"`);
-        const { msdyn_widgetsnippet } = liveWSAndLiveChatEngJoin;
-        if (msdyn_widgetsnippet) { // Find src attribute with its url in code snippet
-            const result = msdyn_widgetsnippet.match(widgetSnippetSourceRegex);
-            if (result && result.length) {
-                this.widgetSnippetBaseUrl = result[1];
-            }
-        }
+        this.widgetSnippetBaseUrl = getTrustedCallingOrigin(liveWSAndLiveChatEngJoin.msdyn_widgetsnippet);
     }
 
     /**
@@ -4467,6 +4479,9 @@ class OmnichannelChatSDK {
     }
 
     private async getChatConfig(optionalParams: GetLiveChatConfigOptionalParams = {}): Promise<ChatConfig> {
+        if (!isTrustedOrgUrl(this.omnichannelConfig.orgUrl)) {
+            throw new Error("Invalid Omnichannel organization origin");
+        }
         const { sendCacheHeaders } = optionalParams;
         const { prefetchedLiveChatConfig, prefetchedConfigAttestation } = optionalParams as InternalPrefetchedConfigParams;
         const bypassCache = sendCacheHeaders === true;
@@ -4689,6 +4704,10 @@ class OmnichannelChatSDK {
     }
 
     private useCoreServicesOrgUrlIfNotSet(): void {
+        if (!isTrustedOrgUrl(this.omnichannelConfig.orgUrl) ||
+            !/^[a-z0-9](?:[a-z0-9-]{0,59}[a-z0-9])?$/i.test(this.omnichannelConfig.orgId)) {
+            throw new Error("Invalid Omnichannel organization origin");
+        }
         /* Perform orgUrl conversion to CoreServices only if orgUrl is not a CoreServices orgUrl.
          * Feature should be enabled by default. `createCoreServicesOrgUrlAtRuntime` set to `false`
          * would disable the orgUrl conversion and should only be used as fallback only.

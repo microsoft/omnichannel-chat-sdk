@@ -22,8 +22,8 @@ describe('Omnichannel Chat SDK (Node) Parallel initialization', () => {
     }
 
     const omnichannelConfig = {
-        orgUrl: '[data-org-url]',
-        orgId: '[data-org-id]',
+        orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+        orgId: 'org',
         widgetId: '[data-app-id]'
     };
 
