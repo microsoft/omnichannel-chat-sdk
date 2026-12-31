@@ -24,8 +24,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
     AWTLogManager.initialize = jest.fn();
 
     const omnichannelConfigGlobal = {
-        orgUrl: '[data-org-url]',
-        orgId: '[data-org-id]',
+        orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+        orgId: 'org',
         widgetId: '[data-app-id]'
     };
 
@@ -51,8 +51,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it('ChatSDK should throw an error if a required omnichannelConfig property is missing', () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
-                orgId: '[data-org-id]'
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+                orgId: 'org'
             };
 
             try {
@@ -65,8 +65,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it('ChatSDK should throw an error if a required omnichannelConfig value is just blank spaces', () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
-                orgId: '[data-org-id]',
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+                orgId: 'org',
                 widgetId: '   '
             };
 
@@ -81,8 +81,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it('ChatSDK should throw an error if a required omnichannelConfig value is missing', () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
-                orgId: '[data-org-id]',
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+                orgId: 'org',
                 widgetId: undefined
             };
 
@@ -97,8 +97,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it('ChatSDK should throw an error if a required omnichannelConfig value is declared as undefined', () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
-                orgId: '[data-org-id]',
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+                orgId: 'org',
                 widgetId: undefined
             };
             try {
@@ -112,7 +112,7 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it('ChatSDK should not throw an error if a required omnichannelConfig value is not string', () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
                 orgId: 1234,
                 widgetId: true
             };
@@ -122,8 +122,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it('ChatSDK should throw an error if a required omnichannelConfig value is a string with blank space', () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
-                orgId: '[data-org-id]',
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+                orgId: 'org',
                 widgetId: ' '
             };
 
@@ -350,8 +350,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it('ChatSDK should be able to pick up the custom chat reconnect config if set', () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
-                orgId: '[data-org-id]',
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+                orgId: 'org',
                 widgetId: '[data-app-id]'
             };
 
@@ -368,8 +368,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it("ChatSDK.initialize() should pass default 'omnichannel-chat-sdk' user agent", async () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
-                orgId: '[data-org-id]',
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+                orgId: 'org',
                 widgetId: '[data-app-id]'
             };
 
@@ -387,8 +387,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it("ChatSDK.initialize() with additional user agent should be added as part of oc user agent", async () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
-                orgId: '[data-org-id]',
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+                orgId: 'org',
                 widgetId: '[data-app-id]'
             };
 
@@ -411,8 +411,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
     describe('Functionalities', () => {
         const omnichannelConfig = {
-            orgUrl: '[data-org-url]',
-            orgId: '[data-org-id]',
+            orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+            orgId: 'org',
             widgetId: '[data-app-id]'
         };
 
@@ -1449,8 +1449,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it("ChatSDK.startChat() with an unsupported locale should throw an exception", async () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
-                orgId: '[data-org-id]',
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+                orgId: 'org',
                 widgetId: '[data-app-id]',
             };
 
@@ -2355,8 +2355,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it("chatSDK.emailLiveChatTranscript() with liveChatContext should email transcript from liveChatContext", async () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
-                orgId: '[data-org-id]',
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+                orgId: 'org',
                 widgetId: '[data-app-id]'
             };
 
@@ -2510,8 +2510,8 @@ describe('Omnichannel Chat SDK, Parallel initialization', () => {
 
         it("ChatSDK.getLiveChatTranscript() with liveChatContext should fetch transcript from liveChatContext", async () => {
             const omnichannelConfig = {
-                orgUrl: '[data-org-url]',
-                orgId: '[data-org-id]',
+                orgUrl: 'https://m-org.us.omnichannelengagementhub.com',
+                orgId: 'org',
                 widgetId: '[data-app-id]'
             };
 

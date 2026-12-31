@@ -16,7 +16,7 @@ describe('Chat session key', () => {
     AWTLogManager.initialize = jest.fn();
 
     const omnichannelConfig = {
-        orgUrl: 'https://org.test',
+        orgUrl: 'https://org.omnichannelengagementhub.com',
         orgId: 'org-id',
         widgetId: 'widget-id'
     };
