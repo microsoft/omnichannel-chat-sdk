@@ -61,7 +61,7 @@ function attachmentClient(uploads: string[][], beforeInitialize?: (token: string
 }
 
 async function startChatA(useParallelLoad = false) {
-    const sdk = new OmnichannelChatSDK({ orgUrl: "https://m-org.us.omnichannelengagementhub.com", orgId: "org", widgetId: "widget" }, { telemetry: { disable: true } });
+    const sdk = new OmnichannelChatSDK({ orgUrl: "https://org.omnichannelengagementhub.com", orgId: "org", widgetId: "widget" }, { telemetry: { disable: true } });
     sdk["getChatConfig"] = jest.fn();
     sdk["isAMSClientAllowed"] = true;
     await sdk.initialize({ useParallelLoad });
@@ -85,7 +85,7 @@ async function setupAttachmentRestore(parallel: boolean, onJoin: () => Promise<v
         this.stopRealtimeNotifications = jest.fn();
         return this;
     });
-    const sdk = new OmnichannelChatSDK({ orgUrl: "https://m-org.us.omnichannelengagementhub.com", orgId: "org", widgetId: "widget" }, { telemetry: { disable: true } });
+    const sdk = new OmnichannelChatSDK({ orgUrl: "https://org.omnichannelengagementhub.com", orgId: "org", widgetId: "widget" }, { telemetry: { disable: true } });
     sdk["getChatConfig"] = jest.fn();
     sdk["isAMSClientAllowed"] = true;
     await sdk.initialize({ useParallelLoad: parallel });
@@ -375,7 +375,7 @@ it.each(["initial", "catch-up", "failed join"])("retires the failed shared AMS c
 });
 
 it.each(["validation", "join", "success"])("keeps the V1 adapter token paired with the in-place IC3 client (%s)", async outcome => {
-    const sdk = new OmnichannelChatSDK({ orgUrl: "https://m-org.us.omnichannelengagementhub.com", orgId: "org", widgetId: "widget" }, { telemetry: { disable: true } });
+    const sdk = new OmnichannelChatSDK({ orgUrl: "https://org.omnichannelengagementhub.com", orgId: "org", widgetId: "widget" }, { telemetry: { disable: true } });
     sdk["liveChatVersion"] = LiveChatVersion.V1;
     sdk["getChatConfig"] = jest.fn();
     await sdk.initialize();
